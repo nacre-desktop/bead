@@ -401,7 +401,9 @@ impl Session {
         if changes.is_empty() {
             return Ok(None);
         }
-        self.update(changes)
+        let scene = self.update(changes)?;
+        self.scroll_trace(id, scene.as_ref(), true);
+        Ok(scene)
     }
     /// A wheel or finger delta along y, or along x when `horizontal` (B0419 U5a): a viewport takes
     /// only its own axis; scroll actions and graphs take y only, as before.
@@ -467,6 +469,7 @@ impl Session {
         let Some(node) = node else {
             return Ok(None);
         };
+        let id = node.id.clone();
         // A node's own scroll action wins over a store it only inherits.
         let stores = if node.scroll.is_none()
             && let Some(id) = &node.scroll_store
@@ -491,7 +494,9 @@ impl Session {
         } else {
             return Ok(None);
         };
-        self.stage_state(stores)
+        let scene = self.stage_state(stores)?;
+        self.scroll_trace(&id, scene.as_ref(), false);
+        Ok(scene)
     }
     pub fn drag(&mut self, x: f32, y: f32) -> Result<Option<Scene>, Diagnostic> {
         if let Some(scene) = self.scrollbar_drag(x, y)? {

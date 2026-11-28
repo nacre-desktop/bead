@@ -1461,6 +1461,15 @@ impl Planes {
                 clips.push(p.clip);
             }
             e.shifted = shift != 0.;
+            if bead_core::profile::frame_trace() {
+                bead_core::profile::eline(format_args!(
+                    "SCROLL_TRACE side=main view={} store={} shown={} mono_ns={}",
+                    l.id,
+                    p.offset,
+                    p.offset - shift,
+                    bead_core::profile::monotonic_ns()
+                ));
+            }
             if e.shifted {
                 shifts.push((l.own.end..l.subtree_end, p.clip, (0., shift)));
             }

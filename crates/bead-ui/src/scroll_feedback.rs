@@ -196,6 +196,37 @@ impl Feedback {
 }
 
 impl Session {
+    /// B0446: one `SCROLL_TRACE` line per applied scroll sync and settle (`BEAD_FRAME_TRACE`): the
+    /// view's synced offset and the thumb rect of the scene staged for it.
+    pub(super) fn scroll_trace(&self, id: &str, scene: Option<&Scene>, settled: bool) {
+        if !bead_core::profile::frame_trace() {
+            return;
+        }
+        let offset = (self.current_nodes.iter().find(|n| n.id == id))
+            .and_then(|n| n.scroll_store.as_ref())
+            .and_then(|s| self.staged_stores().get(s).cloned());
+        let layer = scene.and_then(|s| {
+            let l = s
+                .layers
+                .iter()
+                .find(|l| l.id == format!("@scrollbar:{id}"))?;
+            Some(
+                s.primitives[l.own.clone()]
+                    .iter()
+                    .map(bead_render::tree::rect),
+            )
+        });
+        let rects: Vec<_> = layer
+            .into_iter()
+            .flatten()
+            .map(|r| format!("{},{},{},{}", r.x, r.y, r.w, r.h))
+            .collect();
+        bead_core::profile::eline(format_args!(
+            "SCROLL_TRACE side=worker view={id} offset={offset:?} thumb=[{}] final={settled} mono_ns={}",
+            rects.join(";"),
+            bead_core::profile::monotonic_ns()
+        ));
+    }
     /// Scroll keys target the focused viewport, or the pointer viewport with no focus.
     /// Editing inputs retain their own cursor navigation. These keys are vertical, so they
     /// skip `axis="x"` viewports for the nearest y one (B0419 U5a).
