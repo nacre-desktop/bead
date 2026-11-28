@@ -27,6 +27,9 @@ pub(super) fn tick() -> Duration {
 const FLING_DECELERATION: f64 = 96. * 2.7559e-5 * 1_000_000.;
 const FLING_DURATION_DECELERATION: f64 = 2300.;
 const FLING_MIN_VELOCITY: f64 = 100.;
+/// B0446: a finger stream with no event for this long has ended, though its axis_stop never came
+/// (niri sends a synthetic horizontal stop and a final Continuous frame with stop=false).
+const PIXEL_IDLE: Duration = Duration::from_millis(150);
 const WHEEL_DURATION: f64 = 0.125;
 /// Shared launcher and Widgets wheel token, retained at 100 logical pixels per notch.
 const WHEEL_STEP: f64 = 100.;
@@ -727,6 +730,61 @@ mod plane_tests {
         assert!(state.settle(&KEY.0, t0).is_empty(), "once");
     }
 
+    /// B0446: a finger stream whose axis_stop never comes (niri) is released once it idles; the
+    /// remainder syncs and settles, and a stream still within the fling window is left alone.
+    #[test]
+    fn a_finger_stream_without_a_stop_is_released_after_the_idle_and_settles() {
+        let (mut state, t0) = (State::default(), Instant::now());
+        step(&mut state, &layers(300., true), 40., t0);
+        let finger = Pixels {
+            last: t0,
+            velocity: 500.,
+            samples: 3,
+            point: AT,
+            at: 340.,
+        };
+        state.pixels.insert(KEY, finger);
+        assert!(!state.ended(&KEY.0), "the stream holds the motion open");
+        assert!(
+            state
+                .idle_pixels(&KEY.0, t0 + Duration::from_millis(120))
+                .is_empty()
+        );
+        let idle = state.idle_pixels(&KEY.0, t0 + Duration::from_millis(200));
+        assert!(idle == vec![KEY]);
+        // `release_pixels` removes it and, this late, starts no fling.
+        state.pixels.remove(&KEY);
+        assert!(state.ended(&KEY.0) && state.flings.is_empty());
+        let sync = format!(
+            "{:?}",
+            UiEvent::Scroll {
+                x: AT.0,
+                y: AT.1,
+                delta: 40.
+            }
+        );
+        let out = state.settle(&KEY.0, t0 + Duration::from_millis(200));
+        assert_eq!(
+            kinds(&out),
+            [sync, r#"ScrollSettled { id: "list" }"#.into()]
+        );
+    }
+
+    #[test]
+    fn a_stop_inside_the_fling_window_still_flings() {
+        let p = Pixels {
+            last: Instant::now(),
+            velocity: 500.,
+            samples: 3,
+            point: AT,
+            at: 340.,
+        };
+        assert_eq!(release(&p, true, 200., 0.), Some((500., 200.)));
+        let mut state = State::default();
+        state.pixels.insert(KEY, p);
+        assert!(state.idle_pixels(&KEY.0, Instant::now()).is_empty());
+    }
+
     #[test]
     fn a_close_flush_settles_only_its_own_target() {
         let (mut state, t0) = (State::default(), Instant::now());
@@ -1241,6 +1299,15 @@ impl State {
     fn animating(&self, target: &Target) -> bool {
         self.motions.keys().any(|(t, _)| t == target)
             || self.flings.keys().any(|(t, _)| t == target)
+            || self.pixels.keys().any(|(t, _)| t == target)
+    }
+    /// B0446: the finger streams of `target` idle past `PIXEL_IDLE`, to release as a stop would.
+    fn idle_pixels(&self, target: &Target, now: Instant) -> Vec<(Target, bool)> {
+        let idle = |p: &Pixels| now.saturating_duration_since(p.last) > PIXEL_IDLE;
+        let all = self.pixels.iter();
+        all.filter(|(k, p)| k.0 == *target && idle(p))
+            .map(|(k, _)| k.clone())
+            .collect()
     }
     /// Mutate existing entries in place; no timer registration or per-frame key clones.
     fn step(
@@ -1744,6 +1811,10 @@ impl App {
     }
     pub(super) fn scroll_frame(&mut self, target: &Target, now: Instant) {
         self.scrolls.in_frame = true;
+        // shortcut: no snap glide for a released-by-idle stream (pitch 0); keep its pitch if a snap view needs it.
+        for key in self.scrolls.idle_pixels(target, now) {
+            self.release_pixels(&key, 0.);
+        }
         for horizontal in [false, true] {
             if let Some((delta, point)) = self.scrolls.step(target, horizontal, now) {
                 self.content_scroll(target, horizontal, point, delta, now);
@@ -2123,6 +2194,7 @@ impl App {
                 && !bead_core::animation::reduced_motion()
             {
                 self.track_pixels(key.clone(), point, delta, v.map_or(0., |v| v.offset.into()));
+                self.request_scroll_frame(&target);
                 if axis.stop {
                     self.release_pixels(&key, pitch);
                 }
