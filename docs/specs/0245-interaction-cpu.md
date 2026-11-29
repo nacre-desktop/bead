@@ -454,6 +454,23 @@ already band-only (`clip_difference`, `grown_band`).
   running during a slide costs about 4-5 times more per tick at rest afterwards (72-81 vs 14-17
   ms/s) than one started after the slide settles.
 
+### A closed panel bakes at its draw scale (B0451)
+- Cause: `transaction_scales(true)` took the configured panel surfaces, then bar surfaces on the
+  panel's output, else 1. A panel process without a bar (an app's sidebar) baked every scene staged
+  while closed, parked or reopening before its configure at 1, so the scene had no frame for the 1.5
+  it draws at. A reopen then waited at the scale gate (`scale_relayout_pending`) with nothing left to
+  re-stage it (a missed open); when it did draw, main could not take the worker frame and prepared
+  each slide pose itself, rastering the host's per-pose reveal art every frame (PANEL_SLIDE
+  `main_builds` about one per frame, prepare 11-12 ms; the plain-fill fallback shows none).
+- Fix: the app keeps the panel surface's last scale and output (`panel_scale`, from the preferred and
+  integer scale events, kept when the surface goes); `bake_scales` takes it after configured and bar
+  surfaces, before 1.
+- Tests: `a_panel_without_a_configured_surface_or_bar_bakes_at_its_last_surface_scale`;
+  `a_host_art_slide_builds_on_main_only_without_a_worker_frame_at_its_scale` (a host-shaped art panel
+  over a scroll list: 0 main builds per pose with a frame at its scale, one or more without).
+- Memory: a closed or parked panel's stagings bake at its draw scale instead of 1.
+- Not done: configure re-staging a gated scene that lacks its scale (stagings now carry it).
+
 ### Bound Arc angles (B0448)
 
 A numeric `ui.bind` on `ui.Arc` `start_angle` or `sweep_angle` is a patch slot like bound text: a store change rewrites the Arc primitive's angle with zero Luau runs and one patch hit, and equals a full layout at that value. A value outside -360..360 (or NaN) misses the patch, so the relayout reports the literal's error.

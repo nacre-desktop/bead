@@ -264,6 +264,10 @@ impl CompositorHandler for App {
             && self.surfaces[i].fractional.is_none()
         {
             self.surfaces[i].scale120 = scale.max(1) as u32 * 120;
+            if self.surfaces[i].companion {
+                self.panel_scale =
+                    Some((self.surfaces[i].output.clone(), self.surfaces[i].scale120));
+            }
             if self.options.primary_factory.is_some() && !self.surfaces[i].companion {
                 let id = self.surfaces[i].output_name.clone();
                 if let Some(session) = self.output_sessions.get(&id) {
@@ -483,6 +487,9 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
         {
             let changed = state.surfaces[i].scale120 != scale;
             state.surfaces[i].scale120 = scale;
+            if state.surfaces[i].companion {
+                state.panel_scale = Some((state.surfaces[i].output.clone(), scale));
+            }
             let relayout = if state.surfaces[i].companion {
                 state.panel_runtime.as_ref().map(|source| {
                     (

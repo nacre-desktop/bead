@@ -43,6 +43,8 @@ pub(super) struct App {
     pub(super) panel_close_heard: bool,
     /// B0412: the current view's last open content extent; None until it has shown content.
     pub(super) panel_open_extent: Option<(u32, u32)>,
+    /// B0451: the panel surface's last scale120 and its output, kept when the surface goes.
+    pub(super) panel_scale: Option<(wl_output::WlOutput, u32)>,
     /// A validated app snapshot can be shown while its live panel worker starts.
     pub(super) panel_fallback_ready: bool,
     pub(super) panel_reload_pending: bool,
@@ -434,6 +436,7 @@ pub fn run_runtime(
         panel_resuming: false,
         panel_close_heard: false,
         panel_open_extent: None,
+        panel_scale: None,
         panel_fallback_ready: false,
         panel_reload_pending: false,
         panel_target: false,

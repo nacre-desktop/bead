@@ -8015,6 +8015,165 @@ mod tests {
             }
         }
     }
+    /// B0451: a host chat panel's shape: the joined-frame art is the reveal part, with a clip of its
+    /// own (the host leaves the frame strips to them), over an overflowing scroll list (icons, texts,
+    /// radial dots) and a scrollbar thumb last. Its worker frame is baked at `baked`.
+    fn host_panel(baked: f32) -> Scene {
+        let (w, h) = (360., 480.);
+        let body = Rect::new(0., 0., w, h);
+        let draw: Arc<dyn Fn(Rect, Option<Rect>) -> crate::RevealFrame + Send + Sync> = Arc::new(
+            move |rev, crop| {
+                let r =
+                    crop.unwrap_or(Rect::new(rev.x - 32., rev.y - 2., rev.w + 64., rev.h + 34.));
+                let svg = format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='{}' height='{}' viewBox='{} {} {} {}'>\
+                     <rect x='{}' y='{}' width='{}' height='{}' rx='12' fill='#1e1e28'/></svg>",
+                    r.w, r.h, r.x, r.y, r.w, r.h, rev.x, rev.y, rev.w, rev.h
+                );
+                (r, Arc::from(svg.into_bytes()))
+            },
+        );
+        let (open_rect, open_svg) = draw(body, None);
+        let icon = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>\
+                    <circle cx='8' cy='8' r='6' fill='#80c0f0'/></svg>";
+        let text = |rect, text: String| Primitive::Text {
+            rect,
+            text,
+            family: "IBM Plex Sans".into(),
+            size: 11.,
+            color: [230, 230, 240, 255],
+            weight: 400,
+            align: None,
+            shadow: None,
+            features: Vec::new(),
+        };
+        let mut primitives = vec![
+            Primitive::image(open_rect, "open.svg"),
+            text(Rect::new(16., 20., 200., 20.), "Chats".into()),
+        ];
+        let clip = Rect::new(16., 80., w - 32., 320.);
+        let offset = 120.5;
+        for i in 0..16_u8 {
+            let y = clip.y + 48. * f32::from(i) - offset;
+            primitives.push(Primitive::image(
+                Rect::new(20., y + 12., 16., 16.),
+                "icon.svg",
+            ));
+            primitives.push(text(Rect::new(44., y + 6., 220., 16.), format!("Chat {i}")));
+            primitives.push(text(
+                Rect::new(44., y + 24., 220., 14.),
+                format!("{i} min ago"),
+            ));
+            primitives.push(Primitive::Rounded {
+                rect: Rect::new(w - 44., y + 18., 12., 12.),
+                radius: 6.,
+                fill: [0; 4],
+                border: None,
+                radial: Some(Arc::from(vec![layer(0.5, 0.5, 0.5, 0.5, RED, RED_CLEAR)])),
+            });
+        }
+        let end = primitives.len();
+        let thumb = Rect::new(w - 22., clip.y + 40., 4., 120.);
+        primitives.push(Primitive::rounded(thumb, 2., [200, 200, 210, 160]));
+        let mut scene = Scene::empty(w + 64., h + 64.);
+        (scene.bounds, scene.offset, scene.width) =
+            (Rect::new(-32., -32., w + 64., h + 64.), (32., 32.), w);
+        scene.font_files = vec![
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bead-test/fonts/IBMPlexSans.ttf"),
+        ];
+        scene.asset_data = BTreeMap::from([
+            ("open.svg".into(), open_svg),
+            ("icon.svg".into(), Arc::from(icon.as_bytes())),
+        ]);
+        scene.resource_revision = 1;
+        scene.clips = (2..=end).map(|index| (index, clip)).collect();
+        scene.clips.insert(0, Rect::new(2., 2., 4000., 4000.));
+        let plane = crate::ScrollPlane {
+            offset,
+            limit: 48. * 16. - clip.h,
+            clip,
+            interest: clip,
+            ready: (offset, offset + clip.h),
+        };
+        let scene_layer =
+            |id: &str, parent: Option<&str>, own, subtree_end, bounds, scroll| crate::SceneLayer {
+                id: id.into(),
+                parent: parent.map(Into::into),
+                own,
+                subtree_end,
+                bounds,
+                scroll,
+            };
+        let content = Rect::new(clip.x, clip.y - offset, clip.w, 48. * 16.);
+        scene.layers = vec![
+            scene_layer("panel", None, 0..2, 2, body, None),
+            scene_layer("list", None, 2..2, end, clip, Some(plane)),
+            scene_layer("rows", Some("list"), 2..end, end, content, None),
+            scene_layer("@scrollbar:list", None, end..end + 1, end + 1, thumb, None),
+        ];
+        scene.primitives = primitives;
+        scene.motion = Some(crate::Motion {
+            id: "chat".into(),
+            open: true,
+            duration: 0.24,
+            return_duration: None,
+            return_curve: None,
+            auto_open: false,
+            spring: false,
+            curve: None,
+            edge: bead_core::Edge::Left,
+            slide_distance: None,
+            scale_from: None,
+            fade: false,
+            reveal: true,
+            progress: 1.,
+            parts: vec![(0, scene.primitives[0].clone())],
+            art: Some(crate::RevealArt {
+                body,
+                index: 0,
+                contour: None,
+                draw,
+            }),
+            body: Some(body),
+        });
+        scene.reveal(1.);
+        let mut worker = TreeCache::default();
+        worker.prepare(&scene, baked).unwrap();
+        scene
+            .prepared
+            .insert(baked.to_bits(), worker.frame.unwrap());
+        scene
+    }
+    /// B0451: `host_panel` staged on main at rest, then 12 opening poses posed in place as the
+    /// presenter poses them; main's raster builds per pose.
+    fn host_slide(scale: f32, baked: f32) -> Vec<usize> {
+        let mut renderer = TreeCpuRenderer::default();
+        let mut posed = host_panel(baked);
+        // Without a frame at this scale the staging waits for an off-main CPU preparation.
+        let _ = renderer.prepare_on_ui(&posed, scale);
+        (1..=12_u16)
+            .map(|step| {
+                let builds = renderer.raster_builds();
+                posed.panel_offset(f32::from(step) / 13., true);
+                renderer.prepare_on_ui(&posed, scale).unwrap();
+                renderer.raster_builds().saturating_sub(builds)
+            })
+            .collect()
+    }
+    #[test]
+    fn a_host_art_slide_builds_on_main_only_without_a_worker_frame_at_its_scale() {
+        for (scale, other) in [(1_f32, 1.5), (1.5, 1.)] {
+            let builds = host_slide(scale, scale);
+            assert_eq!(
+                builds, [0; 12],
+                "s{scale}: the worker frame serves every pose"
+            );
+            // A scene baked at another scale (B0451: a reopening panel's, at 1): main prepares each
+            // pose itself, and the art drawn for that pose is a new raster every frame.
+            let builds = host_slide(scale, other);
+            assert!(builds[1..].iter().all(|b| *b >= 1), "s{scale}: {builds:?}");
+        }
+    }
     #[test]
     fn a_scene_changing_mid_slide_repairs_only_its_changed_content_in_the_layer() {
         let (w, h) = (396u32, 246 + 120);

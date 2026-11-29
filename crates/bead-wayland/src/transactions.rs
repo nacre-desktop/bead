@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: MIT
 //! Validated worker candidates and IME synchronization.
 use super::*;
+/// A transaction's bake scales from tiers of scale120 values: the first tier that has any, else 1.
+/// B0451: a closed or reopening panel without a bar has only its last surface scale; at 1 its scene
+/// had no frame for the scale it draws at (a reopen gated forever, a slide prepared on main).
+fn bake_scales(tiers: [Vec<u32>; 3]) -> Vec<f32> {
+    let tier = tiers.into_iter().find(|tier| !tier.is_empty());
+    let mut scales: Vec<f32> =
+        tier.map_or(vec![1.], |t| t.iter().map(|s| *s as f32 / 120.).collect());
+    scales.sort_by(f32::total_cmp);
+    scales.dedup();
+    scales
+}
 fn panel_event_belongs_to_host(event: &UiEvent) -> bool {
     matches!(
         event,
@@ -1224,32 +1235,29 @@ impl App {
         true
     }
     /// The scales a transaction bakes for: the view's configured surfaces, or for a panel whose
-    /// surface is not configured yet, its output's (B0390: its off-main fallback bakes the same).
+    /// surface is not configured yet, its output's (B0390: its off-main fallback bakes the same),
+    /// else (B0451) the scale its surface last had there.
     pub(super) fn transaction_scales(&self, panel: bool) -> Vec<f32> {
-        let mut scales: Vec<_> = self
+        let own = self.surfaces.iter().filter(|s| {
+            s.configured
+                && s.companion == panel
+                && output_scope_matches(self.active_output.as_deref(), &s.output_name)
+        });
+        let on_panel_output =
+            |output: &wl_output::WlOutput| panel && self.panel_output.as_ref() == Some(output);
+        let bar = self
             .surfaces
             .iter()
-            .filter(|s| {
-                s.configured
-                    && s.companion == panel
-                    && output_scope_matches(self.active_output.as_deref(), &s.output_name)
-            })
-            .map(|s| s.scale120 as f32 / 120.)
-            .collect();
-        scales.sort_by(f32::total_cmp);
-        scales.dedup();
-        if scales.is_empty() && panel {
-            scales.extend(
-                self.surfaces
-                    .iter()
-                    .filter(|s| !s.companion && self.panel_output.as_ref() == Some(&s.output))
-                    .map(|s| s.scale120 as f32 / 120.),
-            );
-        }
-        if scales.is_empty() {
-            scales.push(1.);
-        }
-        scales
+            .filter(|s| !s.companion && on_panel_output(&s.output));
+        let last = self
+            .panel_scale
+            .iter()
+            .filter(|(output, _)| on_panel_output(output));
+        bake_scales([
+            own.map(|s| s.scale120).collect(),
+            bar.map(|s| s.scale120).collect(),
+            last.map(|(_, scale120)| *scale120).collect(),
+        ])
     }
 
     pub(super) fn sync_ime(&mut self) {
@@ -1337,6 +1345,19 @@ impl App {
 mod panel_event_routing_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_panel_without_a_configured_surface_or_bar_bakes_at_its_last_surface_scale() {
+        // B0451: closed, parked or reopening before its configure, the panel's scene still gets a
+        // frame for the scale it draws at; a configured surface or a bar on its output comes first.
+        assert_eq!(bake_scales([vec![], vec![], vec![180]]), [1.5]);
+        assert_eq!(bake_scales([vec![], vec![240], vec![180]]), [2.]);
+        assert_eq!(
+            bake_scales([vec![180, 120, 180], vec![240], vec![]]),
+            [1., 1.5]
+        );
+        assert_eq!(bake_scales([vec![], vec![], vec![]]), [1.]);
+    }
 
     #[test]
     fn panel_selection_keeps_its_output_unless_explicitly_overridden() {
