@@ -448,7 +448,7 @@ mod tests {
             Some(
                 "SCROLL_FRAMES surface=panel axis=y frames=4 duration_ms=33.000 \
                  interval_mean=11.000 p95=17.000 max=17.000 tick_ms=8.333 worker_frames=4 \
-                 plane=- main_steps=0 syncs=0 stalls=0"
+                 plane=- main_steps=0 syncs=0 stalls=0 view=-"
             )
         );
         assert_eq!(panel(&x), None);
@@ -572,7 +572,7 @@ mod plane_tests {
             line(&state),
             "SCROLL_FRAMES surface=panel axis=y frames=2 duration_ms=8.000 interval_mean=8.000 \
              p95=8.000 max=8.000 tick_ms=8.000 worker_frames=1 plane=list main_steps=1 syncs=0 \
-             stalls=1"
+             stalls=1 view=-"
         );
         let b = &rest.bursts[&KEY];
         assert_eq!((b.worker, b.main, b.stalls), (1, 0, 0));
@@ -981,7 +981,9 @@ mod plane_tests {
         }
         assert!(state.planes.0.is_empty() && state.syncs(None, true, t0).is_empty());
         assert!(state.take_starts().is_empty() && state.settle(&KEY.0, t0).is_empty());
-        assert!(line(&state).ends_with("worker_frames=3 plane=- main_steps=0 syncs=0 stalls=0"));
+        assert!(
+            line(&state).ends_with("worker_frames=3 plane=- main_steps=0 syncs=0 stalls=0 view=-")
+        );
     }
 
     #[test]
@@ -1032,6 +1034,8 @@ pub(super) struct State {
     flings: std::collections::BTreeMap<(Target, bool), Fling>,
     steps: std::collections::BTreeMap<(Target, String), Steps>,
     bursts: std::collections::BTreeMap<(Target, bool), Burst>,
+    /// The innermost scroll viewport the last content event of a (target, axis) was over.
+    views: std::collections::BTreeMap<(Target, bool), String>,
     planes: Planes,
     /// B0419: planes the worker was told are moving (`bead.scrolling`), until their settle.
     named: std::collections::BTreeSet<(Target, String)>,
@@ -1050,6 +1054,7 @@ struct Burst {
     syncs: u32,
     stalls: u32,
     plane: Option<String>,
+    view: Option<String>,
 }
 /// Nearest-rank 95th percentile of a sorted slice (0 when empty).
 fn p95(sorted: &[f64]) -> f64 {
@@ -1066,7 +1071,7 @@ impl Burst {
         Some(format!(
             "SCROLL_FRAMES surface={surface} axis={} frames={} duration_ms={duration:.3} \
              interval_mean={:.3} p95={:.3} max={:.3} tick_ms={:.3} worker_frames={} plane={} \
-             main_steps={} syncs={} stalls={}",
+             main_steps={} syncs={} stalls={} view={}",
             if horizontal { 'x' } else { 'y' },
             gaps.len() + 1,
             duration / gaps.len() as f64,
@@ -1078,6 +1083,7 @@ impl Burst {
             self.main,
             self.syncs,
             self.stalls,
+            self.view.as_deref().unwrap_or("-"),
         ))
     }
 }
@@ -1189,6 +1195,7 @@ impl State {
                 syncs: 0,
                 stalls: 0,
                 plane: None,
+                view: None,
             });
             if burst.worker + burst.main > 0 {
                 burst
@@ -1205,6 +1212,7 @@ impl State {
             if let Some((id, ..)) = &hit {
                 burst.plane = Some(id.clone());
             }
+            burst.view = self.views.get(key).cloned();
         }
         hit.map_or(Some(delta), |(_, worker, _)| worker)
     }
@@ -2173,6 +2181,9 @@ impl App {
         let (horizontal, v, delta) = feel(&viewports, horizontal, wheel, point, delta);
         let pitch = v.map_or(0., |v| f64::from(v.snap));
         let key = (target.clone(), horizontal);
+        if let Some(v) = v {
+            self.scrolls.views.insert(key.clone(), v.id.clone());
+        }
         if delta == 0. {
             if axis.stop {
                 self.release_pixels(&key, pitch);
