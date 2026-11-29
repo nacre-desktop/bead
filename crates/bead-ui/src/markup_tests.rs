@@ -4970,7 +4970,8 @@ return ui.Column{id="gallery",width=420,height=520,gap=6,
     let (on, off) = (node(".chip-on"), node(".chip-off"));
     assert_eq!((on.h, off.h), (36., 36.));
     let (radius, fill, _) = rounded(on).expect("chip-on pill");
-    assert_eq!((radius, fill), (18., [0x30, 0x40, 0x50, 255]));
+    // Rule C: an ON chip paints primaryVivid, which falls back to `primary` in this palette.
+    assert_eq!((radius, fill), (18., [0x90, 0xc0, 0xf0, 255]));
     assert_eq!(
         rounded(off).expect("chip-off pill").1,
         [0x30, 0x30, 0x30, 255]

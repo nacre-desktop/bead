@@ -3096,8 +3096,17 @@ impl Palette {
     pub fn get(&self, name: &str) -> Result<[u8; 4]> {
         #[cfg(feature = "test-counters")]
         PALETTE_GETS.set(PALETTE_GETS.get() + 1);
+        // Vivid graphic roles are optional: an older palette paints with the base role.
+        let base = match name {
+            "primaryVivid" => "primary",
+            "secondaryVivid" => "secondary",
+            "tertiaryVivid" => "tertiary",
+            "onPrimaryVivid" => "onPrimary",
+            _ => name,
+        };
         self.0
             .get(name)
+            .or_else(|| self.0.get(base))
             .copied()
             .ok_or_else(|| format!("missing palette role {name}").into())
     }
@@ -4583,6 +4592,50 @@ mod tests {
             .unwrap();
         assert_eq!(&bytes[0..4], &[255, 0, 0, 255]);
         assert_eq!(&bytes[12..16], &[0, 255, 0, 255]);
+    }
+    #[test]
+    fn vivid_roles_fall_back_to_base_roles() {
+        let base: HashMap<String, [u8; 4]> = [
+            ("primary", [1, 0, 0, 255]),
+            ("secondary", [2, 0, 0, 255]),
+            ("tertiary", [3, 0, 0, 255]),
+            ("onPrimary", [4, 0, 0, 255]),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let mut vivid = base.clone();
+        for (k, v) in [
+            ("primaryVivid", 11),
+            ("secondaryVivid", 12),
+            ("tertiaryVivid", 13),
+            ("onPrimaryVivid", 14),
+        ] {
+            vivid.insert(k.into(), [v, 0, 0, 255]);
+        }
+        let json = |m: &HashMap<String, [u8; 4]>| {
+            let c: Vec<String> = m
+                .iter()
+                .map(|(k, v)| format!(r#""{k}":"{:02x}0000""#, v[0]))
+                .collect();
+            format!(r#"{{"formatVersion":1,"colours":{{{}}}}}"#, c.join(","))
+        };
+        for (map, vivid_on) in [(&base, false), (&vivid, true)] {
+            let direct = Palette(std::sync::Arc::new(map.clone()));
+            let parsed = Palette::parse(json(map).as_bytes()).unwrap();
+            for p in [direct, parsed] {
+                for (v, b) in [
+                    ("primaryVivid", "primary"),
+                    ("secondaryVivid", "secondary"),
+                    ("tertiaryVivid", "tertiary"),
+                    ("onPrimaryVivid", "onPrimary"),
+                ] {
+                    let want = if vivid_on { map[v] } else { map[b] };
+                    assert_eq!(p.get(v).unwrap(), want);
+                }
+            }
+        }
+        assert!(Palette(Default::default()).get("primaryVivid").is_err());
     }
     #[test]
     fn rejects_invalid_palette_versions_and_colors() {

@@ -4,9 +4,9 @@ Owner-approved review components, mostly pure kit Luau (`crates/bead-kit/assets/
 
 ## Components
 
-- `kit.Segment { options, value?, enabled?, aria_label?, on_change }`: 34 px `surfaceContainerHigh` pill track, one full-radius option each (caption text, weight 500), selected option `primary`/`onPrimary`. `options` are `{id, label, selected?, enabled?}`; `value` selects by id. Same call shape as the Nacre stand-in's `Segment`.
+- `kit.Segment { options, value?, enabled?, aria_label?, on_change }`: 34 px `surfaceContainerHigh` pill track, one full-radius option each (caption text, weight 500), selected option `primaryVivid`/`onPrimaryVivid`. `options` are `{id, label, selected?, enabled?}`; `value` selects by id. Same call shape as the Nacre stand-in's `Segment`.
 - `kit.LinkRow { title|label, subtitle|description?, icon?, enabled?, on_activate }`: 56 px row-wide button, title and caption on the left, `chevron_right` at the end, 6 % hover tint, radius `metrics.radius.row`.
-- `kit.Chip { text, icon?, on, on_activate }`: 36 px pill, radius 18, label 13/500; `on` is `primaryContainer` with `onPrimaryContainer` ink, else `surfaceContainerHigh`.
+- `kit.Chip { text, icon?, on, on_activate }`: 36 px pill, radius 18, label 13/500; `on` is `primaryVivid` with `onPrimaryVivid` ink, else `surfaceContainerHigh`.
 - `kit.Tag { text }`: 20 px high, 11 px mono text, 1 px `outline` border, radius 6.
 - `kit.SliderTile` end slot: `end_icon`, `on_end`, `end_label`, `end_color` add a 28 px round icon button 8 px from the tile edge (before the details chevron when both are set); the slider and value text shrink to make room.
 - `kit.metrics` (frozen): radius `panel` 24, `tile` 18, `row` 12, `chip` 18; text `caption` 12, `label` 13, `body` 14, `title` 16 (logical px). Tiles and `SliderTile` read their radius and type from it; the control tile is now radius 18 (was 24; stacked 20), title 14/600, caption 12. Hosts that need other values keep using `tokens`.

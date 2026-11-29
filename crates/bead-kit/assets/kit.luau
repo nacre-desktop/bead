@@ -44,9 +44,9 @@ return function(ui, tokens)
             radius=16,hover_fill="transparent",selected_fill="transparent",clip_children=true,
             aria_label=checked and "On" or "Off"},{checked=true})
         out[1]=ui.Box{id="track",position="absolute",left=4,top=5,width=38,height=22,radius=11,
-            fill=ui.alpha(checked and "primaryContainer" or "surfaceContainerHighest",opacity),
+            fill=ui.alpha(checked and "primaryVivid" or "surfaceContainerHighest",opacity),
             ui.Box{id="thumb",position="absolute",left=checked and 19 or 3,top=3,width=16,height=16,radius=8,
-                fill=ui.alpha(checked and "onPrimaryContainer" or "onSurfaceVariant",opacity)}}
+                fill=ui.alpha(checked and "onPrimaryVivid" or "onSurfaceVariant",opacity)}}
         return kit.Button(out)
     end
     -- A rounded track, filled part, and handle, all inset 6 px.
@@ -140,8 +140,8 @@ return function(ui, tokens)
         return ui.Box{id=p.id,width=width,height=height,position=p.position,left=p.left,top=p.top,
             ui.Box{id="track",position="absolute",left=inset,top=12,width=avail,height=6,radius=3,fill="surfaceContainerHighest"},
             kit.Fill{id="level",position="absolute",left=inset,top=12,width=4+fraction*(avail-8),height=6,radius=3,
-                from="primary",to="secondary",opacity=opacity},
-            ui.Box{id="thumb",metadata={{pointer_motion={key=key,origin=inset,argument=p.pointer_format,label=p.local_label,travel=avail-8,fraction=fraction,fill={id="level",minimum=4,radius=3,gradient_min=16,from=ui.alpha("primary",opacity),to=ui.alpha(tokens.gradients~=false and "secondary" or "primary",opacity)}}}},position="absolute",left=inset+fraction*(avail-8),top=7,width=8,height=16,radius=3,fill=ui.alpha("primary",opacity)},
+                from="primaryVivid",to="secondaryVivid",opacity=opacity},
+            ui.Box{id="thumb",metadata={{pointer_motion={key=key,origin=inset,argument=p.pointer_format,label=p.local_label,travel=avail-8,fraction=fraction,fill={id="level",minimum=4,radius=3,gradient_min=16,from=ui.alpha("primaryVivid",opacity),to=ui.alpha(tokens.gradients~=false and "secondaryVivid" or "primaryVivid",opacity)}}}},position="absolute",left=inset+fraction*(avail-8),top=7,width=8,height=16,radius=3,fill=ui.alpha("primaryVivid",opacity)},
             live and ui.Row(props(children,{id="hits",width="100%",height=height,gap=0})) or nil}
     end
     function kit.Tile(p)
@@ -315,15 +315,15 @@ return function(ui, tokens)
         for i,o in ipairs(p.options) do
             local live=on and o.enabled~=false
             local chosen=o.selected or (current~=nil and o.id==current)
-            local base=chosen and "primary" or "surfaceContainerHigh"
-            local ink=chosen and "onPrimary" or (live and "onSurfaceVariant" or "onSurface")
+            local base=chosen and "primaryVivid" or "surfaceContainerHigh"
+            local ink=chosen and "onPrimaryVivid" or (live and "onSurfaceVariant" or "onSurface")
             local width=math.ceil(ui.text_width(o.label,ui.default_font_family,size,500))+2*tokens.spacing.md+tokens.spacing.hairline
             local option_h=height-2*tokens.spacing.xs
             total=total+width+tokens.spacing.hairline
             pill[#pill+1]=kit.Button{id="option-"..i,width=width,height=option_h,padding=0,padding_top=(option_h-20)/2,shrink=0,
                 radius=tokens.radii.full,selected=chosen,justify="center",align="center",
-                fill=chosen and "primary" or "transparent",
-                hover_fill=live and hover_tint(base) or (chosen and "primary" or "transparent"),pressed_fill=live and press_tint(base) or nil,
+                fill=chosen and "primaryVivid" or "transparent",
+                hover_fill=live and hover_tint(base) or (chosen and "primaryVivid" or "transparent"),pressed_fill=live and press_tint(base) or nil,
                 aria_label=(p.aria_label or "")..": "..o.label,on_activate=live and ui.action(p.on_change,o.id) or nil,
                 ui.Text{id="label",text=o.label,width=width,height=20,text_align="center",
                     font_size=size,font_weight=500,color=ui.alpha(ink,live and 1 or .4)}}
@@ -418,9 +418,9 @@ return function(ui, tokens)
         local height=p.height or 36
         local armed=p.on_activate~=nil
         return kit.Button{id=p.id,height=height,grow=1,padding=0,padding_top=(height-24)/2,radius=tokens.radii.full,justify="center",align="center",
-            fill=ui.alpha(p.primary and "primary" or "surfaceContainerHigh",armed and 1 or .4),aria_label=p.label,on_activate=p.on_activate,
+            fill=ui.alpha(p.primary and "primaryVivid" or "surfaceContainerHigh",armed and 1 or .4),aria_label=p.label,on_activate=p.on_activate,
             ui.Text{id=p.id.."-label",text=p.label,height=24,grow=1,font_size=tokens.text.body*4/3,text_align="center",
-                color=p.primary and armed and "onPrimary" or (armed and "onSurface" or "onSurfaceVariant")}}
+                color=p.primary and armed and "onPrimaryVivid" or (armed and "onSurface" or "onSurfaceVariant")}}
     end
     -- Row button that asks again in place: while `confirming` it shows `confirm_label` in the error
     -- colour with the same glyph and runs `on_confirm`; otherwise `label` runs `on_activate`.
@@ -431,7 +431,7 @@ return function(ui, tokens)
         local size=(compact and tokens.text.caption or tokens.text.body)*4/3
         local icon=(compact and tokens.icons.small or tokens.icons.medium)*4/3
         local alpha=p.on_activate and 1 or .4
-        local ink=ui.alpha(p.selected and "onPrimary" or "onSurface",alpha)
+        local ink=ui.alpha(p.selected and "onPrimaryVivid" or "onSurface",alpha)
         -- Fractional-scale shaping can round the painted advance up by a pixel.
         local label_width=label~="" and math.ceil(p.label_width or #label*size*.55)+tokens.spacing.hairline or 0
         local children={}
@@ -446,7 +446,7 @@ return function(ui, tokens)
         local has_icon=p.glyph and p.glyph~=""
         local extra=compact and (icon+tokens.spacing.xs+tokens.spacing.hairline) or (icon+tokens.spacing.xs+tokens.spacing.hairline/2)
         local width=padding+text_width+(has_icon and extra or 0)
-        local base=p.selected and "primary" or "surfaceContainerHigh"
+        local base=p.selected and "primaryVivid" or "surfaceContainerHigh"
         local out=props(p,{width=width,height=math.max(34,size+tokens.spacing.md),padding=0,radius=tokens.radii.full,activate_on_release=true,focus_ring=false,
             fill=ui.alpha(base,alpha),hover_fill=p.on_activate and hover_tint(base) or ui.alpha(base,alpha),
             pressed_fill=p.on_activate and press_tint(base) or nil,aria_label=p.label},
@@ -506,15 +506,15 @@ return function(ui, tokens)
     function kit.Chip(p)
         local text=tostring(value(p.text,"") or "")
         local on=value(p.on,false)
-        local ink=on and "onPrimaryContainer" or "onSurface"
-        local base=on and "primaryContainer" or "surfaceContainerHigh"
+        local ink=on and "onPrimaryVivid" or "onSurface"
+        local base=on and "primaryVivid" or "surfaceContainerHigh"
         local glyph_px=tokens.icons.large*4/3
         local label_w=math.ceil(ui.text_width(text,ui.default_font_family,metrics.text.label,500))+tokens.spacing.hairline
         local pad=tokens.spacing.lg
         local kids={}
         if p.icon then
             kids[#kids+1]=ui.Text{id="icon",text=p.icon,family=tokens.fonts.icon,font_size=glyph_px,width=glyph_px+2,height=24,shrink=0,
-                color=on and "onPrimaryContainer" or "onSurfaceVariant"}
+                color=on and "onPrimaryVivid" or "onSurfaceVariant"}
         end
         kids[#kids+1]=ui.Text{id="label",text=text,width=label_w,height=label_h(metrics.text.label),shrink=0,font_size=metrics.text.label,font_weight=500,color=ink}
         local width=2*pad+label_w+(p.icon and glyph_px+2+tokens.spacing.sm or 0)
@@ -643,7 +643,7 @@ return function(ui, tokens)
     function kit.LevelMeter(p)
         local level=math.clamp(value(p.value,0),0,1)
         return ui.Box{id=p.id,width=p.width or 160,height=p.height or 8,radius=tokens.radii.full,fill=p.track or "surfaceContainerHigh",aria_label=p.label,
-            ui.Box{id="level",width=(level*100).."%",height="100%",radius=tokens.radii.full,fill=p.ink or "primary"}}
+            ui.Box{id="level",width=(level*100).."%",height="100%",radius=tokens.radii.full,fill=p.ink or "primaryVivid"}}
     end
     -- Form kit (B0045). Generic rows over plain data; callers pass labels, values and
     -- ready-made actions, so no product or setting id lives here. Sizes and colours are tokens.
@@ -827,7 +827,7 @@ return function(ui, tokens)
     function kit.ApplyBar(p)
         local function button(id,label,action,primary)
             return kit.Button{id=id,text=label,width=96,height=32,shrink=0,padding=sp.xs,radius=tokens.radii.full,
-                fill=primary and "primary" or "surfaceContainerHigh",color=primary and "onPrimary" or "onSurface",
+                fill=primary and "primaryVivid" or "surfaceContainerHigh",color=primary and "onPrimaryVivid" or "onSurface",
                 aria_label=label,on_activate=action}
         end
         return ui.Row{id=p.id,width="fill",height=40,shrink=0,gap=sp.sm,align="center",padding_left=sp.sm,padding_right=sp.sm,
@@ -848,7 +848,7 @@ return function(ui, tokens)
         local width=value(p.width,sp.huge*8)
         local field=kit.Button{id="field",width=width,height=SELECT_ROW,padding=0,shrink=0,radius=tokens.radii.small,
             fill="surfaceContainer",hover_fill=on and "surfaceContainerHigh" or "surfaceContainer",border_width=1,
-            border_color=open and "primary" or "outline",aria_label=p.aria_label or p.label,on_activate=maybe(p.on_toggle,on),
+            border_color=open and "primaryVivid" or "outline",aria_label=p.aria_label or p.label,on_activate=maybe(p.on_toggle,on),
             ui.Row{id="field-row",width=width,height=SELECT_ROW,align="center",padding_left=sp.md,padding_right=sp.sm,
                 ui.Text{id="value",text=p.text or "",grow=1,shrink=1,height=24,font_size=tx.body*4/3,color=on and "onSurface" or "onSurfaceVariant"},
                 ui.Text{id="indicator",text="expand_more",family=tokens.fonts.icon,font_size=tokens.icons.medium*4/3,
@@ -863,7 +863,7 @@ return function(ui, tokens)
         for i,o in ipairs(p.options) do
             local picked=o.selected==true
             rows[i]=kit.Button{id="option-"..i,width=inner,height=SELECT_ROW,padding=0,shrink=0,radius=tokens.radii.small,
-                selected=picked,fill=picked and "primary" or "transparent",hover_fill=picked and "primary" or ui.alpha("primary",.15),
+                selected=picked,fill=picked and "primaryVivid" or "transparent",hover_fill=picked and "primaryVivid" or ui.alpha("primaryVivid",.15),
                 aria_label=o.label,on_activate=maybe(ui.action(p.on_change,o.id),on and o.enabled~=false),
                 ui.Row{id="option-row",width=inner,height=SELECT_ROW,align="center",padding_left=sp.md,padding_right=sp.md,
                     ui.Text{id="label",text=o.label,grow=1,shrink=1,height=24,font_size=tx.body*4/3,color=picked and "onPrimary" or "onSurface"}}}
@@ -961,7 +961,7 @@ return function(ui, tokens)
     -- lock button pins or releases the slot (`on_lock`). `armed` rings the slot, waiting for a sample.
     function kit.ColorTarget(p)
         return ui.Row{id=p.id,width="fill",height=54,shrink=0,gap=0,align="center",radius=12,fill="surfaceContainer",
-            border_width=p.armed and 2 or 1,border_color=p.armed and "primary" or "outline",
+            border_width=p.armed and 2 or 1,border_color=p.armed and "primaryVivid" or "outline",
             kit.Button{id="main",grow=1,height=52,padding=0,padding_left=12,radius=12,fill="transparent",hover_fill=ui.alpha("onSurface",.06),
                 aria_label=p.aria_label or p.label,on_activate=p.on_arm,
                 ui.Row{id="main-row",grow=1,height=52,gap=10,align="center",
@@ -980,7 +980,7 @@ return function(ui, tokens)
                 ui.Column{id=item.id.."-col",height=42,justify="end",align="center",
                     ui.Text{id="label",text=item.label,height=38,width=item.label and (#item.label*8+4) or 40,font_size=tokens.text.caption*4/3,text_align="center",
                         color=item.selected and "onSurface" or "onSurfaceVariant"},
-                    ui.Box{id="line",width="100%",height=2,radius=1,fill=item.selected and "primary" or "transparent"}}}
+                    ui.Box{id="line",width="100%",height=2,radius=1,fill=item.selected and "primaryVivid" or "transparent"}}}
         end
         return ui.Row(props(kids,{id=p.id,height=42,gap=sp.xl,align="center"}))
     end

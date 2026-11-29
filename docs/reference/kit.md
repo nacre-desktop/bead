@@ -11,7 +11,7 @@
 - `SegmentedControl`: exclusive choices; `items` (`{id, label}`), `value`, `on_change`.
 - `Segment`: pill segment control (spec 0274); `options` (`{id, label, selected?, enabled?}`), `value` (marks the selected id when options do not), `enabled`, `aria_label`, `on_change` (action name, receives the option id).
 - `LinkRow`: settings row that navigates; `title` (or `label`), optional `subtitle` (or `description`) and `icon`, `enabled`, `on_activate`; chevron at the end.
-- `Chip`: 36 px pill; `text`, optional `icon`, `on` (primaryContainer fill), `on_activate`; presses to .97 with the hover tint one step deeper. `Tag`: 11 px mono tag with an outline border; `text`.
+- `Chip`: 36 px pill; `text`, optional `icon`, `on` (primaryVivid fill), `on_activate`; presses to .97 with the hover tint one step deeper. `Tag`: 11 px mono tag with an outline border; `text`.
 - `EmptyState`: centred hero outline glyph, `title`, optional `detail` and at most one `chip` pill; `glyph`, `title`, `detail`, `chip`, `chip_glyph`, `on_chip`, `width`, `height`, optional `left`/`top` (absolute placement) (spec 0276).
 - `NoticeRow`: 72 px notification row; `id`, `icon` (host icon name; a bell glyph when empty), `caption`, `title`, `body`, `on_dismiss` (nil disables the button), `dismiss_label`, `width`, `fill` (spec 0276); the dismiss button shows only while the row is hovered or keyboard-focused (spec 0280).
 - `VirtualGrid`: virtualized keyed model; `model`, `key`, `render`, `scroll`.
