@@ -326,6 +326,7 @@ impl CompositorHandler for App {
             } else {
                 self.animations.active(now_seconds)
             };
+            #[cfg(feature = "native-gl")]
             if self.surfaces[i].companion && !animation_active {
                 self.prime_after_slide();
             }
