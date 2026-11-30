@@ -326,6 +326,9 @@ impl CompositorHandler for App {
             } else {
                 self.animations.active(now_seconds)
             };
+            if self.surfaces[i].companion && !animation_active {
+                self.prime_after_slide();
+            }
             let s = &mut self.surfaces[i];
             if bead_core::profile::frame_trace() {
                 println!(

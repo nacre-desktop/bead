@@ -207,7 +207,7 @@ mod retained_gl_open_tests {
         // Warm-off ends the resting runs; the kept panel renderer still holds the transport, and a
         // later warm-on primes on that same context (ensure_transport reuses it).
         assert!(!closed_transport_releasable(Some(FemtovgGl)));
-        assert!(prime_wanted(true, false, false, false, true));
+        assert!(prime_wanted(true, false, false, false, true, false));
     }
 
     #[cfg(feature = "native-gl")]

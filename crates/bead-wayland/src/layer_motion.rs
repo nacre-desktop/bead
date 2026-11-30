@@ -551,6 +551,7 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
                 return;
             }
             state.surfaces[index].layer_motion_active = false;
+            state.prime_after_slide();
             let surface = state.surfaces[index].layer.wl_surface().clone();
             if let Some(motion) = state.surfaces[index].layer_motion.as_mut() {
                 motion.take_events();

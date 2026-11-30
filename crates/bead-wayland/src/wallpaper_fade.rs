@@ -464,14 +464,16 @@ pub(crate) fn upload_current(waiting: Option<u64>, token: u64) -> bool {
 }
 /// B0325: an output is primed (its resting run built from the shown image) while warm mode may
 /// use the upload thread, it has no run yet and shows an image the SHM buffer still holds.
+/// B0455: not while a panel slide animates (the prime's main-thread turn would be a gap in it).
 pub(crate) fn prime_wanted(
     warm: bool,
     gl_failed: bool,
     worker_failed: bool,
     has_run: bool,
     shown: bool,
+    sliding: bool,
 ) -> bool {
-    worker_wanted(warm, gl_failed, worker_failed) && !has_run && shown
+    worker_wanted(warm, gl_failed, worker_failed) && !has_run && shown && !sliding
 }
 /// B0325: a primed run that never presented holds no CPU pixels: the SHM buffer it replaced is
 /// still attached, so releasing it attaches nothing.
@@ -1513,6 +1515,7 @@ impl App {
 
     /// The next output to prime, if warm mode wants one.
     pub(super) fn prime_target(&self) -> Option<usize> {
+        let sliding = self.panel_sliding();
         self.wallpaper_surfaces.iter().position(|s| {
             prime_wanted(
                 self.warm.on,
@@ -1520,8 +1523,26 @@ impl App {
                 self.warm.failed,
                 s.fade.is_some(),
                 s.attached.is_some() && s.transition.is_none(),
+                sliding,
             )
         })
+    }
+
+    /// B0455: a panel slide animates, on the client path or as compositor motion.
+    fn panel_sliding(&self) -> bool {
+        self.panel_animations
+            .active(self.started.elapsed().as_secs_f64())
+            || self
+                .surfaces
+                .iter()
+                .any(|s| s.companion && s.layer_motion_active)
+    }
+
+    /// B0455: a slide settled; the prime it deferred goes on.
+    pub(super) fn prime_after_slide(&self) {
+        if self.prime_target().is_some() {
+            self.schedule_prime();
+        }
     }
 
     /// B0398: a preparation's poll ended (`adopt_ms`: its main-thread ms); a prime that waited
@@ -2480,15 +2501,31 @@ mod tests {
     #[test]
     fn only_a_surface_without_a_run_but_with_a_shown_image_is_primed_while_warm() {
         // (warm, gl_failed, worker_failed, has_run, shown)
-        assert!(prime_wanted(true, false, false, false, true));
-        assert!(!prime_wanted(false, false, false, false, true), "warm off");
-        assert!(!prime_wanted(true, true, false, false, true), "GL failed");
-        assert!(!prime_wanted(true, false, true, false, true), "no thread");
+        assert!(prime_wanted(true, false, false, false, true, false));
         assert!(
-            !prime_wanted(true, false, false, true, true),
+            !prime_wanted(true, false, false, false, true, true),
+            "a panel slide animates"
+        );
+        assert!(
+            !prime_wanted(false, false, false, false, true, false),
+            "warm off"
+        );
+        assert!(
+            !prime_wanted(true, true, false, false, true, false),
+            "GL failed"
+        );
+        assert!(
+            !prime_wanted(true, false, true, false, true, false),
+            "no thread"
+        );
+        assert!(
+            !prime_wanted(true, false, false, true, true, false),
             "has a run (also a cold fade that is still running: it rests resident at its end)"
         );
-        assert!(!prime_wanted(true, false, false, false, false), "no image");
+        assert!(
+            !prime_wanted(true, false, false, false, false, false),
+            "no image"
+        );
     }
     #[test]
     fn a_frame_during_a_prime_cancels_it_so_nothing_is_created_twice_or_lost() {
