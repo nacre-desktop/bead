@@ -1517,7 +1517,23 @@ impl App {
     /// B0392: a settled close (its surface unmapped) parks the panel PANEL_PARK_GRACE later,
     /// once its worker is dormant and fits the budget; until then the keep-alive still applies.
     /// B0456: tell the resident source its slide completed, once per slide.
+    /// B0457: an open counts only on a commit drawn by the renderer the panel wants (a cold GL
+    /// panel's CPU stand-in frames don't); the skipped open is reported by the
+    /// first commit after the switch to GL.
     pub(super) fn panel_slide_finished(&mut self, open: bool) {
+        let current = self.companion.as_ref().map(|(_, _, kind)| *kind);
+        let desired = self.options.companion.as_ref().map(|(_, kind)| *kind);
+        if open && !open_counts(current, desired) {
+            // GL still preparing: its adoption timer draws (rendering.rs gl_preparation poll) and
+            // promotes. GL ready but held back by a running slide: one draw after it settles.
+            #[cfg(feature = "native-gl")]
+            if self.gl.is_some() {
+                for surface in self.surfaces.iter_mut().filter(|s| s.companion) {
+                    surface.redraw = true;
+                }
+            }
+            return;
+        }
         if let Some(source) = self.panel_runtime.as_deref_mut() {
             report_slide(&mut self.panel_slide_reported, open, |o| {
                 source.slide_finished(o)
@@ -1948,6 +1964,10 @@ impl App {
     }
 }
 
+fn open_counts(current: Option<RendererKind>, desired: Option<RendererKind>) -> bool {
+    current == desired
+}
+
 fn report_slide(reported: &mut Option<bool>, open: bool, report: impl FnOnce(bool)) {
     if reported.replace(open) != Some(open) {
         report(open);
@@ -1974,6 +1994,70 @@ mod slide_finished_tests {
         reported = None;
         report_slide(&mut reported, false, |o| seen.push(o));
         assert_eq!(seen, [false]);
+    }
+
+    /// One commit through the same gate `panel_slide_finished` applies.
+    fn commit(
+        reported: &mut Option<bool>,
+        seen: &mut Vec<bool>,
+        current: RendererKind,
+        desired: RendererKind,
+    ) {
+        if open_counts(Some(current), Some(desired)) {
+            report_slide(reported, true, |o| seen.push(o));
+        }
+    }
+
+    #[test]
+    fn a_cold_gl_panel_reports_its_open_on_the_gl_commit_only() {
+        let (mut reported, mut seen) = (None, Vec::new());
+        commit(
+            &mut reported,
+            &mut seen,
+            RendererKind::Cpu,
+            RendererKind::FemtovgGl,
+        );
+        assert!(seen.is_empty(), "the CPU stand-in commit is not the open");
+        commit(
+            &mut reported,
+            &mut seen,
+            RendererKind::FemtovgGl,
+            RendererKind::FemtovgGl,
+        );
+        commit(
+            &mut reported,
+            &mut seen,
+            RendererKind::FemtovgGl,
+            RendererKind::FemtovgGl,
+        );
+        assert_eq!(seen, [true]);
+    }
+
+    #[test]
+    fn a_cpu_panel_or_a_gl_fallback_reports_on_its_cpu_commit() {
+        let (mut reported, mut seen) = (None, Vec::new());
+        commit(
+            &mut reported,
+            &mut seen,
+            RendererKind::Cpu,
+            RendererKind::Cpu,
+        );
+        assert_eq!(seen, [true], "CPU-only panel");
+        let (mut reported, mut seen) = (None, Vec::new());
+        commit(
+            &mut reported,
+            &mut seen,
+            RendererKind::Cpu,
+            RendererKind::FemtovgGl,
+        );
+        // The GPU fallback sets the desired kind to Cpu.
+        commit(
+            &mut reported,
+            &mut seen,
+            RendererKind::Cpu,
+            RendererKind::Cpu,
+        );
+        assert_eq!(seen, [true], "fallback");
     }
 }
 
