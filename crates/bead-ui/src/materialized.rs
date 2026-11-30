@@ -74,7 +74,8 @@ pub(super) fn patch_hits() -> usize {
 }
 /// A `ui.animated` marker in the view and what its sampled value patches.
 struct Animated {
-    marker: layout::Marker,
+    /// A store-picked target (B0439) retargets this from `&self` patches, so it is interior state.
+    marker: std::cell::RefCell<layout::Marker>,
     kind: Animate,
 }
 enum Animate {
@@ -504,7 +505,10 @@ impl Cached {
                             property: property.clone(),
                         },
                     };
-                    cached.animated.push(Animated { marker, kind });
+                    cached.animated.push(Animated {
+                        marker: marker.into(),
+                        kind,
+                    });
                     continue;
                 }
                 if let Some(marker) = value.get("alpha").and_then(layout::marker) {
@@ -559,7 +563,10 @@ impl Cached {
                             property: property.clone(),
                         },
                     };
-                    cached.animated.push(Animated { marker, kind });
+                    cached.animated.push(Animated {
+                        marker: marker.into(),
+                        kind,
+                    });
                     continue;
                 }
                 let mut names = BTreeSet::new();
@@ -693,6 +700,16 @@ impl Cached {
             .animated
             .iter()
             .any(|a| matches!(a.kind, Animate::Translate { .. } | Animate::Scale { .. }));
+        // A bound target's store is a value the patch watches, not a structural dependency.
+        for animated in &cached.animated {
+            let mut marker = animated.marker.borrow_mut();
+            marker.retarget(resolve, cached.built_ns, true);
+            if let Some(bound) = &marker.bound
+                && let Ok(value) = resolve(&bound.name)
+            {
+                cached.values.insert(bound.name.clone(), value);
+            }
+        }
         if moving || !cached.scroll.is_empty() || !cached.scales.is_empty() {
             let Some(topology) = Topology::new(view, scene, nodes, &cached.floating) else {
                 return Ok(None);
@@ -715,7 +732,7 @@ impl Cached {
             + cached
                 .animated
                 .iter()
-                .map(|a| std::mem::size_of::<Animated>() + a.marker.points() * 16)
+                .map(|a| std::mem::size_of::<Animated>() + a.marker.borrow().points() * 16)
                 .sum::<usize>()
             + cached
                 .scene
@@ -833,7 +850,9 @@ impl Cached {
         let now_ns = layout::marker_clock(bead_core::animation::clock_ns());
         // A layout-affecting motion still running when this scene was built: relayout (no Luau).
         if let Some(property) = self.animated.iter().find_map(|a| match &a.kind {
-            Animate::Layout { property } if a.marker.active(self.built_ns) => Some(property),
+            Animate::Layout { property } if a.marker.borrow().active(self.built_ns) => {
+                Some(property)
+            }
             _ => None,
         }) {
             if bead_core::profile::enabled() {
@@ -854,6 +873,13 @@ impl Cached {
                             || ((scroll_binding || self.angles.iter().any(|a| &a.binding == name))
                                 && matches!(value, Value::Number(_)))
                             || (panel_open_binding && matches!(value, Value::Bool(_)))
+                            || self.animated.iter().any(|a| {
+                                a.marker
+                                    .borrow()
+                                    .bound
+                                    .as_ref()
+                                    .is_some_and(|b| &b.name == name)
+                            })
                     }
                 };
                 if self.structural.contains(name) || !typed {
@@ -1005,7 +1031,12 @@ impl Cached {
         }
         let mut dimmed = vec![];
         for animated in &self.animated {
-            let value = animated.marker.sample(now_ns);
+            animated.marker.borrow_mut().retarget(
+                resolve,
+                now_ns,
+                bead_core::animation::reduced_motion(),
+            );
+            let value = animated.marker.borrow().sample(now_ns);
             match animated.kind {
                 Animate::Radius { rounded, shadow } => {
                     for index in [rounded, shadow].into_iter().flatten() {

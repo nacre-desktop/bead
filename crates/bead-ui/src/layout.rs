@@ -364,9 +364,15 @@ struct Build {
 }
 impl Build {
     /// A marker's value at this build's clock; its track points count toward the view's cap.
-    fn sample(&self, marker: &Json, source: &Source) -> Result<f64, Diagnostic> {
-        let marker =
+    fn sample(
+        &self,
+        marker: &Json,
+        source: &Source,
+        resolve: &Resolve<'_>,
+    ) -> Result<f64, Diagnostic> {
+        let mut marker =
             Marker::parse(marker).ok_or_else(|| source.error("invalid animation marker"))?;
+        marker.retarget(resolve, self.now_ns, true);
         let points = self.points.get() + marker.points();
         if points > TRACK_POINTS {
             return Err(source.error(format!(
@@ -469,6 +475,44 @@ pub(crate) struct Marker {
     curve: bead_core::animation::Curve,
     looping: bool,
     track: Option<Track>,
+    pub(crate) bound: Option<Bound>,
+}
+/// B0439: the target a `ui.pick(ui.bind(name), on, off)` hands `ui.animated`, read without
+/// recording the store as a Luau dependency; `key` names the motion that follows it.
+#[derive(Clone, Debug)]
+pub(crate) struct Bound {
+    pub(crate) key: String,
+    pub(crate) name: String,
+    pub(crate) on: f64,
+    pub(crate) off: f64,
+    pub(crate) duration: f64,
+    pub(crate) curve: String,
+}
+impl Bound {
+    pub(crate) fn parse(marker: &Json) -> Option<Self> {
+        let bound = marker.get("bound")?;
+        Some(Self {
+            key: bound.get("key")?.as_str()?.to_owned(),
+            name: bound.get("name")?.as_str()?.to_owned(),
+            on: bound.get("on")?.as_f64()?,
+            off: bound.get("off")?.as_f64()?,
+            duration: marker.get("duration")?.as_f64()?,
+            curve: marker.get("curve")?.as_str()?.to_owned(),
+        })
+    }
+    pub(crate) fn target(&self, resolve: &Resolve<'_>) -> f64 {
+        Self::pick(resolve, &self.name, self.on, self.off)
+    }
+    /// `on` while the store is true, non-zero or non-empty text; `off` otherwise, also when absent.
+    pub(crate) fn pick(resolve: &Resolve<'_>, name: &str, on: f64, off: f64) -> f64 {
+        let truthy = match resolve(name) {
+            Ok(Value::Bool(on)) => on,
+            Ok(Value::Number(n)) => n != 0.,
+            Ok(Value::Text(text)) => !text.is_empty(),
+            _ => false,
+        };
+        if truthy { on } else { off }
+    }
 }
 impl Marker {
     /// `None` when the marker or its track is malformed.
@@ -503,18 +547,24 @@ impl Marker {
             curve: bead_core::animation::Curve::parse(marker.get("curve")?.as_str()?)?,
             looping: marker.get("loop").and_then(Json::as_bool) == Some(true),
             track,
+            bound: Bound::parse(marker),
         })
+    }
+    /// A store flip since this marker was written: continue toward the new target from the value
+    /// at `now_ns` (a patched frame), or `snap` to it (reduced motion, a stale raw in a relayout).
+    pub(crate) fn retarget(&mut self, resolve: &Resolve<'_>, now_ns: u64, snap: bool) {
+        let Some(target) = self.bound.as_ref().map(|b| b.target(resolve)) else {
+            return;
+        };
+        if target != self.to {
+            self.from = if snap { target } else { self.driver(now_ns) };
+            (self.to, self.start) = (target, now_ns);
+        }
     }
     /// The value at `now_ns`: the driver's eased sample, mapped piecewise-linearly through the
     /// track and clamped to its first and last values. Layout and patch share this one sampler.
     pub(crate) fn sample(&self, now_ns: u64) -> f64 {
-        let mut t = now_ns.saturating_sub(self.start) as f64 / (self.duration.max(1e-9) * 1e9);
-        if self.looping {
-            t = t.rem_euclid(2.);
-            t = if t > 1. { 2. - t } else { t };
-        }
-        let d =
-            self.from + (self.to - self.from) * f64::from(self.curve.ease(t.clamp(0., 1.) as f32));
+        let d = self.driver(now_ns);
         let Some(track) = &self.track else {
             return d;
         };
@@ -526,6 +576,15 @@ impl Marker {
                 v0 + (v1 - v0) * (d - k0) / (k1 - k0)
             }
         }
+    }
+    /// The driver's eased value, before any track maps it.
+    fn driver(&self, now_ns: u64) -> f64 {
+        let mut t = now_ns.saturating_sub(self.start) as f64 / (self.duration.max(1e-9) * 1e9);
+        if self.looping {
+            t = t.rem_euclid(2.);
+            t = if t > 1. { 2. - t } else { t };
+        }
+        self.from + (self.to - self.from) * f64::from(self.curve.ease(t.clamp(0., 1.) as f32))
     }
     /// Whether the driver's motion still runs at `now_ns`.
     pub(crate) fn active(&self, now_ns: u64) -> bool {
@@ -924,7 +983,10 @@ fn resolve_nested(
             );
             changed = true;
         } else if let Some(marker) = marker(inner) {
-            out.insert(key.clone(), Json::from(host.sample(marker, source)?));
+            out.insert(
+                key.clone(),
+                Json::from(host.sample(marker, source, resolve)?),
+            );
             changed = true;
         } else if let Some(next) = resolve_nested(inner, resolve, source, host)? {
             out.insert(key.clone(), next);
@@ -967,9 +1029,10 @@ impl ViewSpec {
                         serde_json::to_value(resolve(path)?).map_err(|e| raw.source.error(e))?,
                     );
                 } else if let Some(marker) = marker(value) {
-                    props
-                        .resolved
-                        .insert(name.clone(), Json::from(host.sample(marker, &raw.source)?));
+                    props.resolved.insert(
+                        name.clone(),
+                        Json::from(host.sample(marker, &raw.source, resolve)?),
+                    );
                 } else if COLOR_PROPERTIES.contains(&name.as_str())
                     && let Some(resolved) = resolve_nested(value, resolve, &raw.source, host)?
                 {

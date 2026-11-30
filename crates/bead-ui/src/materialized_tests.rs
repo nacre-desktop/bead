@@ -2606,3 +2606,158 @@ fn staged_plane_syncs_add_up_and_the_thumb_settles_with_the_rows() {
     assert_eq!(plane_of(&settled).1.offset, plane_of(&expected).1.offset);
     assert_eq!(thumb(&settled), thumb(&expected));
 }
+
+/// B0439: a store-picked `ui.animated` target follows the store through the patch path.
+mod picked {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn view(memo: bool) -> String {
+        let box_ = "ui.Box{id='box',width=100,height=40,fill='primary',opacity=ui.animated('k',ui.pick(ui.bind('open'),.3,1),.22,'out-cubic')}";
+        let body = if memo {
+            format!("ui.memo('m',{{}},function() return {box_} end)")
+        } else {
+            box_.into()
+        };
+        format!(
+            "local ui=require('bead.ui')\nreturn ui.Row{{id='root',width=300,height=60,fill='surface',\n ui.Text{{id='t',text=tostring(ui.resolve_for_check(ui.bind('other'))),width=20,height=20}},\n {body}}}"
+        )
+    }
+    fn session(memo: bool) -> (Fixture, Session) {
+        let behavior = "return {stores={open=false,other=0},actions={},computed={}}";
+        let (fixture, mut session) = interaction_fixture(&view(memo), behavior);
+        session.set_frame_interval(Duration::from_millis(4));
+        (fixture, session)
+    }
+    fn alpha(scene: &Scene) -> f64 {
+        scene
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Rounded { rect, fill, .. } if rect.w == 100. => Some(fill[3]),
+                _ => None,
+            })
+            .map(|a| f64::from(a) / 255.)
+            .expect("box")
+    }
+    fn set(session: &mut Session, name: &str, value: Value) -> Scene {
+        session
+            .update(BTreeMap::from([(name.into(), value)]))
+            .unwrap()
+            .unwrap()
+    }
+    /// Frames to the end of the motion: every one a patch, none a Luau run.
+    fn finish(session: &mut Session, mut last: f64) -> f64 {
+        let hits = patch_hits();
+        let mut frames = 0;
+        while let Some(deadline) = session.preview_deadline() {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let Some(scene) = session.update_model(BTreeMap::new()).unwrap() else {
+                break;
+            };
+            last = alpha(&scene);
+            session.commit(scene);
+            frames += 1;
+            assert_eq!(frontend::eval_calls(), 0, "frame {frames} ran Luau");
+            assert_eq!(
+                patch_hits(),
+                hits + frames,
+                "frame {frames} was not a patch"
+            );
+            assert!(frames < 200);
+        }
+        assert!(frames > 3);
+        last
+    }
+
+    #[test]
+    fn a_flip_retargets_through_the_patch_and_back_without_a_jump() {
+        for memo in [false, true] {
+            let (_fixture, mut session) = session(memo);
+            assert_eq!(alpha(&session.current), 1.);
+            frontend::reset_eval_calls();
+            let hits = patch_hits();
+            let scene = set(&mut session, "open", Value::Bool(true));
+            assert_eq!(
+                (frontend::eval_calls(), patch_hits()),
+                (0, hits + 1),
+                "memo={memo}"
+            );
+            assert!(alpha(&scene) > 0.95, "starts at 1");
+            session.commit(scene);
+            std::thread::sleep(Duration::from_millis(100));
+            let mid = session.update_model(BTreeMap::new()).unwrap().unwrap();
+            let sampled = alpha(&mid);
+            assert!(0.3 < sampled && sampled < 0.95, "memo={memo}: {sampled}");
+            session.commit(mid);
+            // Flipping back continues from the sampled value.
+            let back = set(&mut session, "open", Value::Bool(false));
+            assert_eq!(frontend::eval_calls(), 0);
+            assert!((alpha(&back) - sampled).abs() < 0.15, "memo={memo}: jump");
+            session.commit(back);
+            assert_eq!(finish(&mut session, 0.), 1., "memo={memo}");
+            let scene = set(&mut session, "open", Value::Bool(true));
+            session.commit(scene);
+            assert!(
+                (finish(&mut session, 0.) - 0.3).abs() < 0.005,
+                "memo={memo}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrelated_store_change_reruns_luau_and_keeps_the_motion_continuous() {
+        for memo in [false, true] {
+            let (_fixture, mut session) = session(memo);
+            let scene = set(&mut session, "open", Value::Bool(true));
+            session.commit(scene);
+            std::thread::sleep(Duration::from_millis(80));
+            let before = session.update_model(BTreeMap::new()).unwrap().unwrap();
+            let sampled = alpha(&before);
+            session.commit(before);
+            frontend::reset_eval_calls();
+            let rerun = set(&mut session, "other", Value::Number(1.));
+            assert_eq!(frontend::eval_calls(), 1, "memo={memo}: the view reruns");
+            let after = alpha(&rerun);
+            assert!(
+                after <= sampled + 1e-9 && sampled - after < 0.15,
+                "memo={memo}: {sampled} -> {after}"
+            );
+            session.commit(rerun);
+            frontend::reset_eval_calls();
+            assert!(
+                (finish(&mut session, 0.) - 0.3).abs() < 0.005,
+                "memo={memo}: no replay"
+            );
+        }
+    }
+
+    #[test]
+    fn a_numeric_target_and_an_absent_store_are_plain() {
+        let marker = |bound: bool, to: f64| {
+            let mut marker = serde_json::json!({
+                "from": 1., "to": to, "start": 0, "duration": 1., "curve": "linear", "loop": false});
+            if bound {
+                marker["bound"] =
+                    serde_json::json!({"key": "k", "name": "gone", "on": 0.3, "off": 1.});
+            }
+            layout::Marker::parse(&marker).unwrap()
+        };
+        let resolve = |_: &str| Err(Diagnostic::new(Path::new("x"), 1, 1, "absent"));
+        let (mut plain, mut bound) = (marker(false, 0.3), marker(true, 0.3));
+        plain.retarget(&resolve, 0, true);
+        bound.retarget(&resolve, 0, true);
+        assert_eq!(plain.sample(0), 1.);
+        // An absent store picks `off`, without a panic.
+        assert_eq!(bound.sample(500_000_000), 1.);
+        // Reduced motion snaps a retarget to its target.
+        let on = |_: &str| Ok(Value::Bool(true));
+        let mut snapped = marker(true, 1.);
+        snapped.retarget(&on, 10, true);
+        assert_eq!(snapped.sample(10), 0.3);
+        let mut moving = marker(true, 1.);
+        moving.retarget(&on, 500_000_000, false);
+        assert_eq!(moving.sample(500_000_000), 1.);
+        assert!(moving.sample(750_000_000) < 1.);
+    }
+}

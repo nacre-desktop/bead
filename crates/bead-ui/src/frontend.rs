@@ -180,8 +180,9 @@ return function(name)
 end
 "#;
 /// Host callbacks that read the current build (stores, measurements, fragments).
-const BRIDGED: [&str; 10] = [
+const BRIDGED: [&str; 11] = [
     "__track",
+    "pick",
     "text_width",
     "text_line_height",
     "preview_value",
@@ -230,10 +231,15 @@ return function(ui, constructors, allowed, arrayMarker)
             number_arg(duration, "animation duration"), string_arg(transition, "animation transition"))
     end
     -- Opt-in sampled animation: a marker the layout/paint stage evaluates every frame.
+    -- The target may be ui.pick(ui.bind(name), on, off): a store-picked target that follows the
+    -- store without rerunning this view (the marker carries `bound`, see Bound).
     ui.animated = function(key, target, duration, transition, from)
-        return {__animate=ui.__animated(string_arg(key, "animation key"), number_arg(target, "animation target"),
+        local pick = type(target) == "table" and target.__pick or nil
+        local marker = ui.__animated(string_arg(key, "animation key"), number_arg(pick and pick.value or target, "animation target"),
             number_arg(duration, "animation duration"), string_arg(transition, "animation transition"),
-            from ~= nil and number_arg(from, "animation start value") or nil)}
+            from ~= nil and number_arg(from, "animation start value") or nil)
+        if pick then marker.bound = {key=key, name=pick.name, on=pick.on, off=pick.off} end
+        return {__animate=marker}
     end
     -- Attention loop lo -> hi -> lo every period, sampled like ui.animated.
     ui.pulse = function(key, period, lo, hi)
@@ -387,7 +393,24 @@ struct Materialized {
     reads: BTreeMap<String, Value>,
     widths: Vec<WidthDependency>,
     windows: Vec<WindowDependency>,
+    /// Store-picked `ui.animated` targets of the final tree (B0439), re-resolved on a cache hit.
+    bound: Vec<crate::layout::Bound>,
     _charge: bead_core::cache::Charge,
+}
+/// The raw tree's `ui.animated` marker objects, wherever a property nests them.
+fn markers(raw: &mut RawNode, f: &mut dyn FnMut(&mut serde_json::Value)) {
+    fn json(value: &mut serde_json::Value, f: &mut dyn FnMut(&mut serde_json::Value)) {
+        match value {
+            serde_json::Value::Object(object) => match object.get_mut("__animate") {
+                Some(marker) => f(marker),
+                None => object.values_mut().for_each(|value| json(value, f)),
+            },
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| json(item, f)),
+            _ => {}
+        }
+    }
+    raw.props.values_mut().for_each(|value| json(value, f));
+    raw.children.iter_mut().for_each(|child| markers(child, f));
 }
 fn window_index(offset: f64, pitch: f64, prefix: f64, max_offset: f64) -> u64 {
     (((offset.clamp(0., max_offset) - prefix).max(0.) / pitch).floor() as u64).saturating_sub(1)
@@ -490,6 +513,26 @@ fn animation_frame_deadline(
     started.checked_add(offset).unwrap_or(end).min(end)
 }
 impl Animations {
+    /// A store-picked marker's motion, retargeted when its store flipped (B0439).
+    fn follow(
+        &mut self,
+        bound: &crate::layout::Bound,
+        now: Instant,
+        resolve: &Resolve<'_>,
+    ) -> Result<ScalarMotion, &'static str> {
+        let (key, target) = (bound.key.clone(), bound.target(resolve));
+        let reduced = bead_core::animation::reduced_motion();
+        self.motion_as(
+            key,
+            target,
+            bound.duration,
+            &bound.curve,
+            now,
+            reduced,
+            true,
+            None,
+        )
+    }
     fn frame_interval(&self) -> Duration {
         if self.frame_interval.is_zero() {
             Duration::from_millis(16)
@@ -1117,6 +1160,11 @@ impl FrontEnd for LuauFrontEnd {
                         == dependency.index)
             })
         {
+            // A flipped store retargets its motions here, so the patch continues them.
+            let now = build_instant(&self.animations);
+            for bound in &cached.bound {
+                let _ = self.animations.borrow_mut().follow(bound, now, resolve);
+            }
             return Ok(cached.raw.clone());
         }
         let reads = RefCell::new(BTreeMap::new());
@@ -1167,6 +1215,17 @@ impl FrontEnd for LuauFrontEnd {
         let vm = &owned;
         let lua = &vm.lua;
         self.animations.borrow_mut().begin_build();
+        let topic = |lua: &Lua, name: &str| {
+            if let Some((_, grants)) = &self.plugins
+                && let Some(id) = crate::plugins::owner(&source(lua, entry).file)
+                && !grants.get(id).is_some_and(|g| g.topic(name))
+            {
+                return Err(mlua::Error::runtime(format!(
+                    "plugin {id} lacks capability topic:{name}"
+                )));
+            }
+            Ok(())
+        };
         let result = lua.scope(|scope| {
             let host = &vm.host;
             host.set(
@@ -1292,20 +1351,25 @@ impl FrontEnd for LuauFrontEnd {
                 })?,
             )?;
             host.set(
+                "pick",
+                scope.create_function(|lua, (bind, on, off): (Table, f64, f64)| {
+                    vm.bump();
+                    let name: String = bind.get("__bind")?;
+                    topic(lua, &name)?;
+                    // Untracked: the store never enters `reads`, so a flip does not rerun the view.
+                    let value = crate::layout::Bound::pick(upstream, &name, on, off);
+                    lua.to_value(&serde_json::json!({"__pick": {
+                        "name": name, "on": on, "off": off, "value": value}}))
+                })?,
+            )?;
+            host.set(
                 "resolve_for_check",
                 scope.create_function(|lua, value: mlua::Value| {
                     vm.bump();
                     if let mlua::Value::Table(table) = &value
                         && let Ok(name) = table.get::<String>("__bind")
                     {
-                        if let Some((_, grants)) = &self.plugins
-                            && let Some(id) = crate::plugins::owner(&source(lua, entry).file)
-                            && !grants.get(id).is_some_and(|g| g.topic(&name))
-                        {
-                            return Err(mlua::Error::runtime(format!(
-                                "plugin {id} lacks capability topic:{name}"
-                            )));
-                        }
+                        topic(lua, &name)?;
                         return vm
                             .bound
                             .value(lua, &resolve(&name).map_err(mlua::Error::external)?);
@@ -1658,8 +1722,23 @@ impl FrontEnd for LuauFrontEnd {
         // not-yet-collected garbage), not an allocator high-water estimate.
         self.vm_build_bytes.set(lua.used_memory());
         let animating = self.animations.borrow().eager_active(Instant::now());
+        let (now, mut bound) = (build_instant(&self.animations), vec![]);
         let result = result
-            .map(|(raw, raw_bytes)| {
+            .map(|(mut raw, raw_bytes)| {
+                // A reused memo fragment holds a stale bound marker: rewrite it from its motion.
+                markers(&mut raw, &mut |marker| {
+                    let Some(picked) = crate::layout::Bound::parse(marker) else {
+                        return;
+                    };
+                    if let Ok(motion) = self.animations.borrow_mut().follow(&picked, now, upstream)
+                    {
+                        let fresh = motion.marker(now);
+                        for field in ["from", "to", "start"] {
+                            marker[field] = fresh[field].clone();
+                        }
+                    }
+                    bound.push(picked);
+                });
                 // Windowed lists read the offset to choose rows. Between row
                 // boundaries the authored tree is identical: keep its identity
                 // so the materialized cache can update the scroll pose alone.
@@ -1717,6 +1796,7 @@ impl FrontEnd for LuauFrontEnd {
                     reads,
                     widths,
                     windows,
+                    bound,
                     _charge: charge,
                 });
             }
