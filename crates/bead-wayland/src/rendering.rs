@@ -4252,6 +4252,14 @@ impl App {
                 self.fail(error);
             }
         }
+        let no_motion = motion_clock.is_none();
+        if no_motion
+            && self.surfaces[index].companion
+            && self.panel_target
+            && self.surfaces[index].frames > previous_frames
+        {
+            self.panel_slide_finished(true); // B0456: a panel without a motion opens at once
+        }
         let motion_label = traced_frame
             .and(motion_clock.as_ref())
             .map(|(id, _, _)| id.clone());
@@ -4278,11 +4286,19 @@ impl App {
                 draw_start,
                 &bead_core::profile::splits(split_start),
             );
+            let opened = slide.as_ref().map(|s| s.opening);
             super::overlay::log_slide(&id, slide);
             let motion_active = self
                 .animations
                 .value(&id, committed_at)
                 .is_some_and(|(_, active)| active);
+            // B0456: a finished open, or one that needed no slide (from == to), is complete.
+            if self.surfaces[index].companion
+                && self.panel_target
+                && opened.unwrap_or(!motion_active)
+            {
+                self.panel_slide_finished(true);
+            }
             if self.surfaces[index].companion && self.panel_frame_until.is_none() && motion_active {
                 self.panel_frame_until = Some(committed_at + duration);
                 slide_start = Some((committed_at, duration));

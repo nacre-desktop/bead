@@ -532,6 +532,9 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
                         state.layer_motion_manager.as_ref(),
                     )
             });
+            if settled_open && state.surfaces[index].companion {
+                state.panel_slide_finished(true);
+            }
             if completed && reveal_contour_available && target_open {
                 if let Some(motion) = state.surfaces[index].layer_motion.as_mut() {
                     motion.take_events();

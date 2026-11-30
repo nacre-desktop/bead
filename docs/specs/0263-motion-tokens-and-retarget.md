@@ -67,7 +67,7 @@ panel edge in the bar strips before the slide. During the reveal the panel's own
 join in its crop; at rest both agree, and an open panel stays joined. B0421b: a revealing panel's close keeps the join while its drawn progress is above 0 (the
 dashboard's art leaves a 1 px line under the bar title otherwise) and drops it at 0, with the
 companion, or at once for a non-reveal or compositor-drawn panel; a reopen mid-close joins
-at once. The opt-in compositor reveal (`BEAD_LAYER_REVEAL=1`) never poses the client scene and
+at once. B0456: the resident panel's `SceneSource::slide_finished(open)` fires once per completed slide (open at full progress, close at unmap; an interrupted slide never fires). The opt-in compositor reveal (`BEAD_LAYER_REVEAL=1`) never poses the client scene and
 keeps joining at once. Test: `the_frame_joins_a_revealing_panel_once_its_reveal_has_drawn`.
 
 B0430: where the frame's strip tiles and a joined panel's art overlap, each pixel gets one coat. The

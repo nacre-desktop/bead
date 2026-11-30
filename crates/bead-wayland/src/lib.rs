@@ -625,6 +625,8 @@ pub trait SceneSource {
     }
     /// Set the display frame interval used by authored animations on this source.
     fn frame_interval(&mut self, _interval: Duration) {}
+    /// A panel slide has completed: `true` once an open reached full progress, `false` once a close unmapped (once per slide).
+    fn slide_finished(&mut self, _open: bool) {}
 
     /// Whether configured edge hover may start over this region.
     fn allows_edge_hover(&self, x: f32, y: f32) -> bool {

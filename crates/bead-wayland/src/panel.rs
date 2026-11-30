@@ -812,6 +812,7 @@ impl App {
         self.panel_close_epoch = self.panel_close_epoch.wrapping_add(1);
         self.panel_target = open;
         self.panel_frame_until = None;
+        self.panel_slide_reported = None;
         self.panel_open = open.then(|| protocols::PanelOpen {
             epoch: self.panel_close_epoch,
             requested,
@@ -1515,7 +1516,16 @@ impl App {
     }
     /// B0392: a settled close (its surface unmapped) parks the panel PANEL_PARK_GRACE later,
     /// once its worker is dormant and fits the budget; until then the keep-alive still applies.
+    /// B0456: tell the resident source its slide completed, once per slide.
+    pub(super) fn panel_slide_finished(&mut self, open: bool) {
+        if let Some(source) = self.panel_runtime.as_deref_mut() {
+            report_slide(&mut self.panel_slide_reported, open, |o| {
+                source.slide_finished(o)
+            });
+        }
+    }
     pub(super) fn panel_close_settled(&mut self) {
+        self.panel_slide_finished(false);
         if !self.panel_parks_early()
             || !self
                 .panel_runtime
@@ -1935,6 +1945,35 @@ impl App {
         });
         self.set_dismiss_enabled(true)?;
         Ok(())
+    }
+}
+
+fn report_slide(reported: &mut Option<bool>, open: bool, report: impl FnOnce(bool)) {
+    if reported.replace(open) != Some(open) {
+        report(open);
+    }
+}
+
+#[cfg(test)]
+mod slide_finished_tests {
+    use super::*;
+
+    #[test]
+    fn each_completed_slide_reports_once_and_a_reversal_only_its_last() {
+        let (mut reported, mut seen) = (None, Vec::new());
+        report_slide(&mut reported, true, |o| seen.push(o));
+        report_slide(&mut reported, true, |o| seen.push(o));
+        assert_eq!(seen, [true], "open reports once");
+        // A close begins (the target flips, clearing the record) and completes.
+        reported = None;
+        report_slide(&mut reported, false, |o| seen.push(o));
+        report_slide(&mut reported, false, |o| seen.push(o));
+        assert_eq!(seen, [true, false], "close reports once");
+        // An open reversed into a close mid-slide never completes: only the close reports.
+        let mut seen = Vec::new();
+        reported = None;
+        report_slide(&mut reported, false, |o| seen.push(o));
+        assert_eq!(seen, [false]);
     }
 }
 

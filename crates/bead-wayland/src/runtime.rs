@@ -173,6 +173,8 @@ pub(super) struct App {
     pub(super) panel_animations: bead_core::animation::Animations,
     /// Keep requesting compositor frame callbacks through a committed companion slide.
     pub(super) panel_frame_until: Option<f64>,
+    /// Last completed panel slide reported to the source; cleared when a new slide begins (B0456).
+    pub(super) panel_slide_reported: Option<bool>,
     /// Set while a pearl (or guide) is swapped in as the resident panel.
     pub(super) pearl: Option<pearls::Info>,
     pub(super) reserved_pearl_id: Option<u32>,
@@ -542,6 +544,7 @@ pub fn run_runtime(
         animations: Default::default(),
         panel_animations: Default::default(),
         panel_frame_until: None,
+        panel_slide_reported: None,
         pearl: None,
         reserved_pearl_id: None,
         prewarm_attempted: false,

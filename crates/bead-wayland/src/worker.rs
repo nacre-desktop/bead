@@ -188,6 +188,7 @@ enum Job {
     Presented(u64),
     Idle(bool),
     FrameInterval(std::time::Duration),
+    SlideFinished(bool),
     Stage(UiEvent, Vec<f32>),
     /// A held key's repeat (B0332): dropped while an earlier one is still queued.
     Repeat(UiEvent, Vec<f32>),
@@ -1006,6 +1007,7 @@ impl SceneSource for Source {
                             }
                         }
                         Job::FrameInterval(interval) => source.frame_interval(interval),
+                        Job::SlideFinished(open) => source.slide_finished(open),
                         Job::Viewport(w, h) => {
                             source.viewport(w, h);
                         }
@@ -1370,6 +1372,9 @@ impl SceneSource for Source {
         if self.sender.is_some() {
             let _ = self.send(Job::FrameInterval(interval));
         }
+    }
+    fn slide_finished(&mut self, open: bool) {
+        let _ = self.send(Job::SlideFinished(open));
     }
     fn set_idle(&mut self, idle: bool) {
         let _ = self.send(Job::Idle(idle));
@@ -2239,6 +2244,17 @@ mod tests {
             source.wakeup_at().is_none(),
             "settled idle view has no more callback work"
         );
+    }
+
+    #[test]
+    fn slide_finished_reaches_the_worker_as_a_job() {
+        let mut source = Source::new(Box::new(|| Err("unused".into())), scene());
+        let (sender, receiver) = mpsc::channel();
+        source.sender = Some(sender);
+        source.slide_finished(true);
+        source.slide_finished(false);
+        assert!(matches!(receiver.try_recv(), Ok(Job::SlideFinished(true))));
+        assert!(matches!(receiver.try_recv(), Ok(Job::SlideFinished(false))));
     }
 
     #[test]
