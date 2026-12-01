@@ -595,6 +595,38 @@ return ui.Column{id='root',width=200,height=200,fill='surface',
 }
 
 #[test]
+fn focus_ring_takes_the_focused_control_radius_when_built_and_when_patched() {
+    let view = r#"local ui=require('bead.ui')
+return ui.Column{id='root',width=200,height=100,fill='surface',
+ ui.Button{id='a',text='A',width=180,height=30,radius=15,fill='surfaceContainer',on_activate=ui.action('noop')},
+ ui.Button{id='b',text='B',width=180,height=30,radius=4,fill='surfaceContainer',on_activate=ui.action('noop')}}"#;
+    let behavior = "return {stores={},actions={noop=function(s) end},computed={}}";
+    let (_fixture, mut session) = interaction_fixture(view, behavior);
+    let mut hits = patch_hits();
+    // (focused, ring radius, patched): the ring appearing rebuilds, moving it patches.
+    for (id, radius, patched) in [("a", 15., false), ("b", 4., true)] {
+        let changes = BTreeMap::from([
+            ("bead.focused".into(), scoped(&session, id)),
+            ("bead.focus_visible".into(), Value::Bool(true)),
+        ]);
+        let scene = session.update(changes).unwrap().unwrap();
+        session.commit(scene.clone());
+        assert_eq!(patch_hits(), hits + usize::from(patched), "focus {id}");
+        hits = patch_hits();
+        let Some(Primitive::Rounded {
+            radius: ring,
+            fill: [0, 0, 0, 0],
+            border: Some(_),
+            ..
+        }) = scene.primitives.last()
+        else {
+            panic!("no focus ring on {id}");
+        };
+        assert_eq!(*ring, radius, "focus ring radius on {id}");
+    }
+}
+
+#[test]
 fn animation_frames_rebuild_and_the_raw_cache_hits_once_the_motion_ends() {
     let view = r#"local ui=require('bead.ui')
 return ui.Row{id='root',width=300,height=40,fill='surface',

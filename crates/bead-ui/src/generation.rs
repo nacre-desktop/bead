@@ -1023,7 +1023,7 @@ impl Generation {
                 let index = result.scene.primitives.len();
                 result.scene.primitives.push(Primitive::Rounded {
                     rect: rect(&node.draw),
-                    radius: 8.,
+                    radius: crate::ring_radius(&node.draw),
                     fill: [0, 0, 0, 0],
                     border: Some((palette.get("primary").unwrap_or([200, 200, 200, 255]), 1.)),
                     radial: None,

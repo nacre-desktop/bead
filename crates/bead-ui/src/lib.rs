@@ -201,6 +201,13 @@ pub fn rect(draw: &Primitive) -> Rect {
         | Primitive::Graph { rect, .. } => *rect,
     }
 }
+/// The focus ring's corner radius: the focused node's own, so a pill gets a pill ring.
+pub(crate) fn ring_radius(draw: &Primitive) -> f32 {
+    match draw {
+        Primitive::Rounded { radius, .. } => *radius,
+        _ => 8.,
+    }
+}
 fn rect_mut(draw: &mut Primitive) -> &mut Rect {
     match draw {
         Primitive::Rounded { rect, .. }

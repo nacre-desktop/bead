@@ -2289,7 +2289,7 @@ pub fn layout(
                 source: Some((PathBuf::from(&source.file), source.line, 1)),
                 draw: Primitive::Rounded {
                     rect: r,
-                    radius: 0.,
+                    radius: view.radius,
                     fill: [0, 0, 0, 0],
                     border: None,
                     radial: None,

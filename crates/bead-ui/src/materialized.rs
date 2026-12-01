@@ -1174,8 +1174,9 @@ impl Cached {
         follow_body(&mut scene, self.body_layer);
         if let (Some(node), Some(ring)) = (focus_target, self.floating.first()) {
             let node = &nodes[node];
-            if let Primitive::Rounded { rect, .. } = &mut scene.primitives[ring.index] {
+            if let Primitive::Rounded { rect, radius, .. } = &mut scene.primitives[ring.index] {
                 *rect = crate::rect(&node.draw);
+                *radius = crate::ring_radius(&node.draw);
             }
             match node.clip {
                 Some(clip) => scene.clips.insert(ring.index, clip),
