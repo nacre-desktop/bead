@@ -2906,6 +2906,38 @@ fn intersection(a: Damage, b: Damage) -> Damage {
         h: (a.y + a.h).min(b.y + b.h).saturating_sub(y),
     }
 }
+/// B0471: the inner rect of an opaque rounded fill (to memset) and the ring around it (to
+/// rasterize). The rect is inset by ceil(rp - (rp - 2) / sqrt 2): its corners stay 2 px inside the
+/// arc, so no antialiased pixel falls in it. `None` keeps the single fill.
+fn opaque_fill_split(
+    (r, radius, fill): (Rect, f32, [u8; 4]),
+    (offset, scale, clip): ((f32, f32), f32, Damage),
+    path: &tiny_skia::Path,
+    transform: Transform,
+) -> Option<(tiny_skia::Rect, tiny_skia::Path)> {
+    #[cfg(test)]
+    if tests::FORCE_PLAIN_FILL.get() {
+        return None;
+    }
+    let rp = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.) * scale;
+    let d = (rp - (rp - 2.) / std::f32::consts::SQRT_2).ceil();
+    let (left, top) = ((r.x + offset.0) * scale + d, (r.y + offset.1) * scale + d);
+    let inner = tiny_skia::Rect::from_ltrb(
+        left.ceil().max(clip.x as f32),
+        top.ceil().max(clip.y as f32),
+        (left + r.w * scale - 2. * d)
+            .floor()
+            .min((clip.x + clip.w) as f32),
+        (top + r.h * scale - 2. * d)
+            .floor()
+            .min((clip.y + clip.h) as f32),
+    )
+    .filter(|i| fill[3] == 255 && i.width() * i.height() >= 2048.)?;
+    let mut ring = PathBuilder::new();
+    ring.push_path(&path.clone().transform(transform)?);
+    ring.push_rect(inner);
+    Some((inner, ring.finish()?))
+}
 fn fill_covers(primitive: &Primitive, offset: (f32, f32), scale: f32, clip: Damage) -> bool {
     let Primitive::Rounded {
         rect: r,
@@ -3838,13 +3870,36 @@ fn paint_items(
                     PixmapMut::from_bytes(bytes, width, height).ok_or("rounded canvas")?;
                 let mut color = Paint::default();
                 color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
-                full.fill_path(
-                    &path,
-                    &color,
-                    FillRule::Winding,
-                    transform,
-                    mask_needed.then_some(&mask),
-                );
+                let split =
+                    opaque_fill_split((r, *radius, *fill), (offset, scale, clip), &path, transform);
+                if let Some((i, ring)) = split {
+                    full.fill_path(
+                        &ring,
+                        &color,
+                        FillRule::EvenOdd,
+                        Transform::identity(),
+                        Some(&mask),
+                    );
+                    for row in i.top() as usize..i.bottom() as usize {
+                        let at = (row * width as usize + i.left() as usize) * 4;
+                        for px in full.data_mut()[at..at + i.width() as usize * 4]
+                            .as_chunks_mut::<4>()
+                            .0
+                        {
+                            px.copy_from_slice(fill);
+                        }
+                    }
+                    #[cfg(test)]
+                    tests::FAST_FILLS.set(tests::FAST_FILLS.get() + 1);
+                } else {
+                    full.fill_path(
+                        &path,
+                        &color,
+                        FillRule::Winding,
+                        transform,
+                        mask_needed.then_some(&mask),
+                    );
+                }
                 if let Some((rgba, line)) = border {
                     color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
                     full.stroke_path(
@@ -5706,6 +5761,10 @@ fn blit_with_opacity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        pub(super) static FORCE_PLAIN_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static FAST_FILLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
     #[test]
     fn integer_blend_matches_the_float_source_over_exactly() {
         // B0202: every (alpha, source channel, destination channel) against the float formula,
@@ -12198,6 +12257,302 @@ mod tests {
         ));
     }
 
+    /// B0471: one rounded fill (and clip) painted onto a prefilled surface, fast path on or off.
+    fn paint_fill(
+        case: (f32, f32, f32, f32),
+        look: ([u8; 4], Option<([u8; 4], f32)>),
+        clip: Option<Rect>,
+        at: (f32, PixelFormat),
+        offset: (f32, f32),
+        plain: bool,
+        partial: bool,
+    ) -> Vec<u8> {
+        let (w, h, radius, scale) = (case.0, case.1, case.2, at.0);
+        let mut scene = scene();
+        scene.width = w + 8.;
+        scene.bounds = Rect::new(0., 0., w + 8., h + 8.);
+        scene.layers.clear();
+        scene.asset_data.clear();
+        scene.clips = clip.map(|c| (0, c)).into_iter().collect();
+        scene.primitives = vec![Primitive::Rounded {
+            rect: Rect::new(4., 4., w, h),
+            radius,
+            fill: look.0,
+            border: look.1,
+            radial: None,
+        }];
+        let mut cache = TreeCache::default();
+        cache.prepare(&scene, scale).unwrap();
+        let (sw, sh) = (
+            (scene.width * scale).round() as u32,
+            ((h + 8.) * scale).round() as u32,
+        );
+        let mut bytes = [17_u8, 29, 41, 233].repeat(sw as usize * sh as usize);
+        let damage = if partial {
+            Rect::new(10., 10., w / 2., h / 2.).pixels(scale, sw, sh)
+        } else {
+            Damage::full(sw, sh)
+        };
+        FORCE_PLAIN_FILL.set(plain);
+        let target = ShmTarget {
+            bytes: &mut bytes,
+            width: sw,
+            height: sh,
+            scale,
+            format: at.1,
+        };
+        paint(cache.frame.as_ref().unwrap(), offset, target, damage).unwrap();
+        FORCE_PLAIN_FILL.set(false);
+        bytes
+    }
+    #[test]
+    fn opaque_interior_fill_matches_the_plain_rasterized_fill() {
+        let (mut fast_opaque, mut fast_translucent) = (0, 0);
+        let sizes = [(24., 24.), (90., 60.), (300., 200.), (341., 57.)];
+        for scale in [1_f32, 1.25, 1.5, 2.] {
+            for offset in [(0., 0.), (0.5, 0.3), (-11.25, -6.7)] {
+                for (w, h) in sizes {
+                    for radius in [0., 4., 12., 27., 30., h / 2.] {
+                        let clips = [
+                            None,
+                            Some(Rect::new(0., 0., 4. + w * 0.6, h + 8.)),
+                            Some(Rect::new(0., 0., 4. + w * 0.5, 4. + h * 0.5)),
+                            Some(Rect::new(4. + w * 0.25, 4. + h * 0.25, w * 0.5, h * 0.5)),
+                        ];
+                        for alpha in [255, 120] {
+                            for border in [
+                                None,
+                                Some(([200, 30, 40, 255], 1.)),
+                                Some(([200, 30, 40, 120], 1.)),
+                            ] {
+                                let look = ([40, 70, 100, alpha], border);
+                                for clip in clips {
+                                    for format in [PixelFormat::Rgba, PixelFormat::Bgra] {
+                                        let args = (look, clip, (scale, format), offset);
+                                        let before = FAST_FILLS.get();
+                                        let fast = paint_fill(
+                                            (w, h, radius, scale),
+                                            args.0,
+                                            args.1,
+                                            args.2,
+                                            args.3,
+                                            false,
+                                            false,
+                                        );
+                                        match alpha {
+                                            255 => fast_opaque += FAST_FILLS.get() - before,
+                                            _ => fast_translucent += FAST_FILLS.get() - before,
+                                        }
+                                        let plain = paint_fill(
+                                            (w, h, radius, scale),
+                                            args.0,
+                                            args.1,
+                                            args.2,
+                                            args.3,
+                                            true,
+                                            false,
+                                        );
+                                        let at = format!(
+                                            "{w}x{h}r{radius} s{scale} {offset:?} a{alpha} {border:?} {clip:?} {format:?}"
+                                        );
+                                        assert!(
+                                            fast == plain,
+                                            "full: {at}: first byte {:?}",
+                                            fast.iter().zip(&plain).position(|(a, b)| a != b)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Damage smaller than the shape takes the repair branch on both sides.
+        let args = (
+            ([40, 70, 100, 255], None),
+            None,
+            (1.5, PixelFormat::Rgba),
+            (0.5, 0.3),
+        );
+        let case = (300., 200., 27., 1.5);
+        assert!(
+            paint_fill(case, args.0, args.1, args.2, args.3, false, true)
+                == paint_fill(case, args.0, args.1, args.2, args.3, true, true)
+        );
+        assert!(
+            fast_opaque > 1000,
+            "the fast path was taken {fast_opaque} times"
+        );
+        assert_eq!(fast_translucent, 0);
+    }
+    #[test]
+    fn big_opaque_fill_matches_the_plain_fill_on_and_off_the_surface() {
+        let start = std::time::Instant::now();
+        let mut groups = std::collections::BTreeMap::<&str, u32>::new();
+        let sizes = [
+            (1410., 384., 30.),
+            (437., 432., 27.),
+            (512., 432., 27.),
+            (413., 432., 27.),
+            (186., 186., 93.),
+            (162., 162., 81.),
+        ];
+        for (w, h, radius) in sizes {
+            for scale in [1_f32, 1.5, 2.] {
+                // In bounds, then each side partly off the surface, then two corners off it.
+                let moves = [
+                    ("in", 0., 0.),
+                    ("in", 0.5, 0.3),
+                    ("left", -0.4, 0.),
+                    ("top", 0., -0.4),
+                    ("right", 0.4, 0.),
+                    ("bottom", 0., 0.4),
+                    ("corner", 0.4, 0.4),
+                    ("corner", -0.4, -0.4),
+                ];
+                for (group, mx, my) in moves {
+                    let offset = if group == "in" {
+                        (mx, my)
+                    } else {
+                        (w * mx, h * my)
+                    };
+                    for clip in [None, Some(Rect::new(0., 0., 4. + w * 0.6, 4. + h * 0.5))] {
+                        for border in [None, Some(([200, 30, 40, 120], 1.))] {
+                            let look = ([40, 70, 100, 255], border);
+                            let case = (w, h, radius, scale);
+                            let at = (scale, PixelFormat::Rgba);
+                            let before = FAST_FILLS.get();
+                            let fast = paint_fill(case, look, clip, at, offset, false, false);
+                            *groups.entry(group).or_default() += FAST_FILLS.get() - before;
+                            let plain = paint_fill(case, look, clip, at, offset, true, false);
+                            assert!(
+                                fast == plain,
+                                "{w}x{h}r{radius} s{scale} {offset:?} {border:?} {clip:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "BIG_FILL secs={:.1} fast_by_group={groups:?}",
+            start.elapsed().as_secs_f64()
+        );
+        for group in ["in", "left", "top", "right", "bottom", "corner"] {
+            assert!(groups[group] > 0, "{group}: the fast path was never taken");
+        }
+    }
+    /// B0471: ms per paint of opaque rounded fills `(x, y, w, h, radius)`, `n` times, into a fresh
+    /// zeroed Pixmap each time (first-touch faults included) or one pre-touched buffer.
+    fn fill_ms(
+        shapes: &[(f32, f32, f32, f32, f32)],
+        (sw, sh): (u32, u32),
+        fresh: bool,
+        plain: bool,
+        n: usize,
+    ) -> Vec<f64> {
+        let mut scene = scene();
+        scene.width = sw as f32;
+        scene.bounds = Rect::new(0., 0., sw as f32, sh as f32);
+        scene.layers.clear();
+        scene.asset_data.clear();
+        scene.primitives = shapes
+            .iter()
+            .map(|&(x, y, w, h, radius)| {
+                Primitive::rounded(Rect::new(x, y, w, h), radius, [40, 70, 100, 255])
+            })
+            .collect();
+        let mut cache = TreeCache::default();
+        cache.prepare(&scene, 1.).unwrap();
+        let mut kept = Pixmap::new(sw, sh).unwrap();
+        kept.data_mut().fill(1);
+        FORCE_PLAIN_FILL.set(plain);
+        let times = (0..n)
+            .map(|_| {
+                let mut own = fresh.then(|| Pixmap::new(sw, sh).unwrap());
+                let target = ShmTarget {
+                    bytes: own.as_mut().unwrap_or(&mut kept).data_mut(),
+                    width: sw,
+                    height: sh,
+                    scale: 1.,
+                    format: PixelFormat::Rgba,
+                };
+                let start = std::time::Instant::now();
+                paint(
+                    cache.frame.as_ref().unwrap(),
+                    (0., 0.),
+                    target,
+                    Damage::full(sw, sh),
+                )
+                .unwrap();
+                start.elapsed().as_secs_f64() * 1000.
+            })
+            .collect();
+        FORCE_PLAIN_FILL.set(false);
+        times
+    }
+    #[test]
+    #[ignore = "timing, in release: the B0471 night checks print it"]
+    fn rounded_fill_time() {
+        let one = |s: (f32, f32, f32)| (4., 4., s.0, s.1, s.2);
+        for s in [
+            (1410., 384., 30.),
+            (437., 432., 27.),
+            (512., 432., 27.),
+            (413., 432., 27.),
+            (186., 186., 93.),
+            (162., 162., 81.),
+            (342., 57., 28.5),
+            (28., 28., 8.),
+        ] {
+            let surface = (s.0 as u32 + 8, s.1 as u32 + 8);
+            let ms = |plain| {
+                (0..5)
+                    .map(|_| {
+                        fill_ms(&[one(s)], surface, false, plain, 50)
+                            .iter()
+                            .sum::<f64>()
+                            / 50.
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            println!(
+                "ROUNDED_FILL shape={}x{}r{} plain_ms={:.3} fast_ms={:.3}",
+                s.0,
+                s.1,
+                s.2,
+                ms(true),
+                ms(false)
+            );
+        }
+        // A dashboard-like layer: six big opaque fills plus the small shapes, 1572x1071.
+        let dash = [
+            (8., 8., 1410., 384., 30.),
+            (8., 400., 437., 432., 27.),
+            (460., 400., 512., 432., 27.),
+            (990., 400., 413., 432., 27.),
+            (1420., 8., 186., 186., 93.),
+            (1420., 200., 162., 162., 81.),
+            (8., 840., 342., 57., 28.5),
+            (400., 900., 28., 28., 8.),
+        ];
+        for fresh in [true, false] {
+            for plain in [true, false] {
+                let mut t = fill_ms(&dash, (1572, 1071), fresh, plain, 30);
+                t.remove(0);
+                t.sort_by(f64::total_cmp);
+                println!(
+                    "ROUNDED_FILL case={} path={} best_ms={:.3} median_ms={:.3} max_ms={:.3}",
+                    if fresh { "fresh" } else { "touched" },
+                    if plain { "plain" } else { "fast" },
+                    t[0],
+                    t[t.len() / 2],
+                    t[t.len() - 1]
+                );
+            }
+        }
+    }
     #[test]
     fn partial_repairs_match_full_pixels_with_opaque_background_corners_clip_and_alpha() {
         let mut scene = scene();
