@@ -890,6 +890,12 @@ impl Session {
         }
         let checkpoint = self.animation_checkpoint();
         let result = self.stage_state_from_inner(stores, base, checkpoint.clone());
+        // A runtime budget overrun is a refused update like a failed action (B0464).
+        if let Err(e) = &result
+            && e.message.contains("exceeded 50 ms")
+        {
+            self.action_failed.set(true);
+        }
         if result.is_err()
             && let (Some(generation), Some(checkpoint)) = (&self.generation, checkpoint)
         {

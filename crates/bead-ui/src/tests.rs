@@ -452,6 +452,36 @@ fn a_failed_action_keeps_a_bar_height_view_while_a_failed_reload_keeps_its_banne
     assert!(overlay.primitives.len() > session.current.primitives.len());
 }
 #[test]
+fn a_runtime_budget_overrun_keeps_the_view_without_the_banner() {
+    let fixture = Fixture::new();
+    fixture.behavior("default");
+    fs::write(
+        fixture.0.join("behavior.luau"),
+        r#"return {
+ stores={["search.text"]="a",["panel.open"]=true,["scroll.y"]=0,burn=false},
+ actions={toggle=function(s) s["panel.open"]=not s["panel.open"] end,scroll=function(s,d) s["scroll.y"]+=d end,fail=function(s) end},
+ computed={label=function(s) if s.burn then local n=0 while true do n+=1 end end return s["search.text"] end}
+}"#,
+    )
+    .unwrap();
+    let mut session = fixture.session();
+    let (primitives, offset) = (session.current.primitives.len(), session.current.offset);
+    let error = session
+        .update(BTreeMap::from([("burn".into(), Value::Bool(true))]))
+        .err()
+        .unwrap();
+    assert!(error.message.contains("exceeded 50 ms"), "{error}");
+    let kept = session.reject(error.to_string());
+    assert!(session.error.is_none());
+    assert_eq!(kept.offset, offset);
+    assert_eq!(kept.primitives.len(), primitives);
+    // A source fault still shows the banner.
+    fs::write(fixture.0.join("content.json"), "{\n broken").unwrap();
+    let error = session.reload().err().unwrap();
+    session.reject(error.to_string());
+    assert!(session.error.is_some());
+}
+#[test]
 fn a_budget_overrun_is_retried_and_its_notice_clears() {
     let fixture = Fixture::new();
     let mut session = fixture.session();
