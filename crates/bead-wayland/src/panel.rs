@@ -960,6 +960,11 @@ impl App {
             self.panel_cpu_cached = false;
         }
         self.panel_output = Some(output.clone());
+        self.panel_scale = crate::transactions::seeded_panel_scale(
+            self.panel_scale.take(),
+            self.options.panel_scale120,
+            &output,
+        );
         if open && spec.keyboard_focus && self.pearl.is_none() {
             self.create_dismiss(&output)?;
         }

@@ -872,6 +872,9 @@ pub struct Options {
     /// conservative worker-stack charges. Sources
     /// without a trustworthy retained-byte bound always use cold creation.
     pub warm_source_budget: usize,
+    /// The panel output's scale in 120ths that a host knows before the first configure; it seeds
+    /// the first bake and the configure still overrides it.
+    pub panel_scale120: Option<u32>,
     /// B0404: a cold open of a panel with a `fallback_factory` waits up to this long (from the
     /// open) for the worker's first scene before showing the baked fallback. `None`: at once.
     pub panel_fallback_delay_ms: Option<u32>,
@@ -959,6 +962,7 @@ impl Default for Options {
             panel_spec: None,
             panels: None,
             warm_source_budget: 0,
+            panel_scale120: None,
             panel_fallback_delay_ms: None,
             overlays: None,
             canvases: None,

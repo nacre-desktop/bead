@@ -99,3 +99,7 @@ The panel worker reports `SceneSource::images_pending` after every stage it buil
 ## Trace-state release check (B0468)
 
 The `--trace-state` closed-panel assertion that no image pixels survive (`PANEL_IMAGE_RELEASE`, still printed) runs only when no warm source budget is set, because a panel parked into the warm source cache keeps its worker frame and rasters on purpose.
+
+## Seeded panel scale (B0469)
+
+`Options::panel_scale120` lets a host seed a panel app's first bake scale (the panel output's scale in 120ths) so a fresh process's first prepare does not bake at 1.0 and re-bake after the configure; the configure still overrides it (B0451's `panel_scale`).

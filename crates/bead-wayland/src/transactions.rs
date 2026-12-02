@@ -12,6 +12,14 @@ fn bake_scales(tiers: [Vec<u32>; 3]) -> Vec<f32> {
     scales.dedup();
     scales
 }
+/// B0469: a fresh app process has no surface scale yet; the host's seed stands in until a configure.
+pub(super) fn seeded_panel_scale<O: Clone>(
+    last: Option<(O, u32)>,
+    seed: Option<u32>,
+    output: &O,
+) -> Option<(O, u32)> {
+    last.or_else(|| seed.map(|s| (output.clone(), s)))
+}
 fn panel_event_belongs_to_host(event: &UiEvent) -> bool {
     matches!(
         event,
@@ -1357,6 +1365,20 @@ mod panel_event_routing_tests {
             [1., 1.5]
         );
         assert_eq!(bake_scales([vec![], vec![], vec![]]), [1.]);
+    }
+
+    #[test]
+    fn a_host_seed_bakes_a_fresh_panel_at_its_scale_until_a_configure_sets_one() {
+        let bake = |last| {
+            let tier = seeded_panel_scale(last, Some(180), &0u8)
+                .map(|(_, s)| s)
+                .into_iter()
+                .collect();
+            bake_scales([vec![], vec![], tier])
+        };
+        assert_eq!(bake(None), [1.5]);
+        assert_eq!(bake(Some((0, 240))), [2.]);
+        assert_eq!(seeded_panel_scale(None, None, &0u8), None);
     }
 
     #[test]
