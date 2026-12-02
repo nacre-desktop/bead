@@ -79,7 +79,8 @@ ui.Arc { id="arc", width=40, height=40 }
 ```
 ```luau
 ui.Polyline { id="line", width=100, height=30, points={{0,0},{1,1}} }
--- Polyline drawing primitive; points are at most 256 pairs normalized to 0-1.
+-- Polyline drawing primitive; points are at most 256 pairs normalized to 0-1. They map into the box inset by half
+-- the stroke width on every side; give the box whole-pixel bounds for exact placement.
 ```
 ```luau
 ui.Group { id="group", child }
