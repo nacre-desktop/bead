@@ -474,3 +474,7 @@ already band-only (`clip_difference`, `grown_band`).
 ### Bound Arc angles (B0448)
 
 A numeric `ui.bind` on `ui.Arc` `start_angle` or `sweep_angle` is a patch slot like bound text: a store change rewrites the Arc primitive's angle with zero Luau runs and one patch hit, and equals a full layout at that value. A value outside -360..360 (or NaN) misses the patch, so the relayout reports the literal's error.
+
+### Pose-only frames skip proven re-checks (B0459)
+
+A markup cache hit skips re-resolving its recorded reads, windows and bound targets when the stores are the very same snapshot (`Stores::snapshot`, weak identity, never the revision counter), the viewport and reduced motion are unchanged; width dependencies stay checked because they also read font state. `Script::resolve` fails fast on a name that is neither a store nor a computed value (no span, no Lua), so `panel.leave_delay` and `panel.close_on_leave` cost nothing on hosts that omit them.

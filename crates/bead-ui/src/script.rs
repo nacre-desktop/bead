@@ -700,6 +700,7 @@ mod budget_tests {
             let again = script.resolve("missing", &live).unwrap_err();
             assert_eq!(format!("{again:?}"), format!("{first:?}"));
         }
+        println!("SLOW_UNKNOWN {}", COMPUTED_SLOW.get());
         assert_eq!(COMPUTED_SLOW.get(), 0);
         assert_eq!(script.resolve("s", &live).unwrap(), Value::Number(1.));
         assert_eq!(COMPUTED_SLOW.get(), 0);

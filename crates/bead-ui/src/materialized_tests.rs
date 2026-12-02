@@ -1684,6 +1684,81 @@ return ui.Row{id='root',width=300,height=120,fill='surface',
     crate::layout::PINNED_CLOCK.set(None);
 }
 
+/// B0459: one pose-only frame; (patch hits, Luau evaluations, resolve calls) it cost.
+fn pose_frame(session: &mut Session) -> (usize, usize, usize) {
+    let deadline = session.preview_deadline().expect("the driver is running");
+    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    frontend::reset_eval_calls();
+    crate::generation::reset_resolve_calls();
+    let hits = patch_hits();
+    let scene = session.update_model(BTreeMap::new()).unwrap().unwrap();
+    session.commit(scene);
+    (
+        patch_hits() - hits,
+        frontend::eval_calls(),
+        crate::generation::resolve_calls(),
+    )
+}
+
+/// B0459: with the same store snapshot and viewport a pose-only frame re-checks no recorded read.
+#[test]
+fn a_pose_only_frame_on_the_same_snapshot_skips_the_recorded_reads() {
+    let mut per_frame = vec![];
+    for k in [1, 32] {
+        let view = format!(
+            "local ui=require('bead.ui')\nlocal drive=ui.animated('d',1,60,'linear',0)\nfor i=1,{k} do local _=ui.resolve_for_check(ui.bind('n'..i)) end\nreturn ui.Row{{id='root',width=300,height=120,fill='surface',ui.Box{{id='b',width=100,height=40,fill='primary',translate_x=ui.track(drive,{{0,1}},{{0,80}})}}}}"
+        );
+        let stores = (1..=k)
+            .map(|i| format!("n{i}=0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let (_f, mut session) = interaction_fixture(
+            &view,
+            &format!("return {{stores={{{stores}}},actions={{}},computed={{}}}}"),
+        );
+        session.set_frame_interval(std::time::Duration::from_millis(5));
+        pose_frame(&mut session);
+        pose_frame(&mut session);
+        let base = pose_frame(&mut session);
+        assert_eq!((base.0, base.1), (1, 0), "k={k}: a patch, no Luau");
+        assert_eq!(
+            pose_frame(&mut session),
+            base,
+            "k={k}: frames cost the same"
+        );
+        // A changed read store re-evaluates once; the frames after it skip again.
+        frontend::reset_eval_calls();
+        let scene = session
+            .update(BTreeMap::from([("n1".into(), Value::Number(5.))]))
+            .unwrap()
+            .unwrap();
+        session.commit(scene);
+        assert_eq!(
+            frontend::eval_calls(),
+            1,
+            "k={k}: the changed read rebuilds"
+        );
+        pose_frame(&mut session);
+        assert_eq!(pose_frame(&mut session), base, "k={k}: skipping again");
+        // A viewport change alone forces the full re-check, for one frame.
+        session.set_viewport(1100, 800);
+        let moved = pose_frame(&mut session);
+        assert_eq!(moved.1, 0, "k={k}: still a raw cache hit");
+        assert!(moved.2 > base.2, "k={k}: {moved:?} re-checked vs {base:?}");
+        assert_eq!(
+            pose_frame(&mut session).2,
+            base.2,
+            "k={k}: skipping on the new viewport"
+        );
+        println!("POSE_RESOLVES k={k} {base:?}");
+        per_frame.push(base.2);
+    }
+    assert_eq!(
+        per_frame[0], per_frame[1],
+        "resolves per frame do not grow with the reads"
+    );
+}
+
 /// B0370: a view whose box moves `to` px at a 30 s pin (the driver runs 60 s), optionally in a memo.
 fn track_view(to: u32, memo: bool) -> String {
     let b = format!(

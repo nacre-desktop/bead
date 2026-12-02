@@ -33,6 +33,15 @@ fn check_host_store_types(
 #[cfg(test)]
 thread_local! {
     static MATERIALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESOLVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(super) fn reset_resolve_calls() {
+    RESOLVE_CALLS.set(0);
+}
+#[cfg(test)]
+pub(super) fn resolve_calls() -> usize {
+    RESOLVE_CALLS.get()
 }
 
 #[cfg(test)]
@@ -922,9 +931,10 @@ impl Generation {
         viewport: (f32, f32),
     ) -> Result<(Scene, Vec<Node>), Diagnostic> {
         if let Some(entry) = &self.markup_entry {
-            use frontend::FrontEnd;
             self.script.begin();
             let resolve = |name: &str| {
+                #[cfg(test)]
+                RESOLVE_CALLS.set(RESOLVE_CALLS.get() + 1);
                 if name == "bead.viewport.width" {
                     return Ok(Value::Number(viewport.0 as f64));
                 }
@@ -962,7 +972,15 @@ impl Generation {
                 .markup_frontend
                 .as_ref()
                 .ok_or_else(|| Diagnostic::new(entry, 1, 1, "missing markup frontend"))?
-                .build(entry, &resolve)?;
+                .build_stamped(
+                    entry,
+                    &resolve,
+                    Some((
+                        stores.snapshot(),
+                        viewport,
+                        bead_core::animation::reduced_motion(),
+                    )),
+                )?;
             drop(markup_profile);
             drop(luau_phase);
             bead_core::profile::mark("luau_view_ready");

@@ -163,6 +163,9 @@ fn track_points(
     Ok(keys.into_iter().zip(values).map(|(k, v)| [k, v]).collect())
 }
 
+/// What a cached build was proved against besides the stores' own values: the stores' snapshot,
+/// the viewport and reduced motion (a bound motion snaps when it changes).
+pub(super) type Stamp = (bead_core::Snapshot, (f32, f32), bool);
 pub trait FrontEnd {
     fn build(
         &self,
@@ -395,6 +398,8 @@ struct Materialized {
     windows: Vec<WindowDependency>,
     /// Store-picked `ui.animated` targets of the final tree (B0439), re-resolved on a cache hit.
     bound: Vec<crate::layout::Bound>,
+    /// The stamp the last build or hit proved; the same stamp again needs no re-check.
+    stamp: RefCell<Option<Stamp>>,
     _charge: bead_core::cache::Charge,
 }
 /// The raw tree's `ui.animated` marker objects, wherever a property nests them.
@@ -1124,18 +1129,37 @@ impl FrontEnd for LuauFrontEnd {
         entry: &Path,
         resolve: &Resolve<'_>,
     ) -> Result<std::rc::Rc<RawNode>, Diagnostic> {
+        self.build_stamped(entry, resolve, None)
+    }
+}
+impl LuauFrontEnd {
+    pub(super) fn build_stamped(
+        &self,
+        entry: &Path,
+        resolve: &Resolve<'_>,
+        stamp: Option<Stamp>,
+    ) -> Result<std::rc::Rc<RawNode>, Diagnostic> {
         #[cfg(test)]
         BUILD_CALLS.set(BUILD_CALLS.get() + 1);
         crate::graph_data::begin_build();
         // Served from the cache or rebuilt, this build is a frame: pace the next one from here.
         self.animations.borrow_mut().armed = Some(Instant::now());
         bead_core::animation::begin_build_clock();
+        // Same snapshot, viewport and motion setting: the reads, windows and bound targets cannot
+        // have changed. Widths stay checked: they also read font state, which is not a store.
+        let same = stamp.is_some()
+            && self
+                .materialized
+                .borrow()
+                .as_ref()
+                .is_some_and(|cached| *cached.stamp.borrow() == stamp);
         if !self.animations.borrow().eager_active(Instant::now())
             && let Some(cached) = &*self.materialized.borrow()
-            && cached
-                .reads
-                .iter()
-                .all(|(name, value)| resolve(name).is_ok_and(|next| next == *value))
+            && (same
+                || cached
+                    .reads
+                    .iter()
+                    .all(|(name, value)| resolve(name).is_ok_and(|next| next == *value)))
             && cached.widths.iter().all(|dependency| {
                 matches!(resolve(&dependency.binding), Ok(Value::Text(text))
                     if text.len() <= 16 * 1024
@@ -1153,18 +1177,20 @@ impl FrontEnd for LuauFrontEnd {
                             .to_bits()
                             == dependency.width.to_bits())
             })
-            && cached.windows.iter().all(|dependency| {
+            && (same
+                || cached.windows.iter().all(|dependency| {
                 matches!(resolve(&dependency.binding), Ok(Value::Number(offset))
                     if offset.is_finite()
                         && window_index(offset, dependency.pitch, dependency.prefix, dependency.max_offset)
                         == dependency.index)
-            })
+            }))
         {
             // A flipped store retargets its motions here, so the patch continues them.
             let now = build_instant(&self.animations);
-            for bound in &cached.bound {
+            for bound in cached.bound.iter().filter(|_| !same) {
                 let _ = self.animations.borrow_mut().follow(bound, now, resolve);
             }
+            *cached.stamp.borrow_mut() = stamp;
             return Ok(cached.raw.clone());
         }
         let reads = RefCell::new(BTreeMap::new());
@@ -1797,6 +1823,7 @@ impl FrontEnd for LuauFrontEnd {
                     widths,
                     windows,
                     bound,
+                    stamp: RefCell::new(stamp),
                     _charge: charge,
                 });
             }

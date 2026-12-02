@@ -77,7 +77,25 @@ pub struct Stores {
     versions: std::sync::Arc<BTreeMap<String, u64>>,
     revision: u64,
 }
+/// Identity of the committed maps, equal only until a commit replaces them. Weak, so holding one
+/// never forces a deep clone: `make_mut` moves the maps out from under it instead.
+#[derive(Clone, Debug)]
+pub struct Snapshot(
+    std::sync::Weak<BTreeMap<String, Value>>,
+    std::sync::Weak<BTreeMap<String, u64>>,
+);
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Weak::ptr_eq(&self.0, &other.0) && std::sync::Weak::ptr_eq(&self.1, &other.1)
+    }
+}
 impl Stores {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot(
+            std::sync::Arc::downgrade(&self.values),
+            std::sync::Arc::downgrade(&self.versions),
+        )
+    }
     pub fn values(&self) -> &BTreeMap<String, Value> {
         &self.values
     }
@@ -156,6 +174,30 @@ impl Stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_snapshot_is_weak_and_changes_only_with_a_real_commit() {
+        let mut stores = Stores::default()
+            .reconcile(&BTreeMap::from([("a".into(), Value::Number(0.))]))
+            .unwrap();
+        let held = stores.snapshot();
+        assert_eq!(std::sync::Arc::strong_count(&stores.values), 1);
+        let mut staged = stores.clone();
+        assert!(
+            !staged
+                .commit(BTreeMap::from([("a".into(), Value::Number(0.))]))
+                .unwrap()
+        );
+        assert_eq!(staged.snapshot(), held, "a no-op commit keeps the snapshot");
+        // Sole strong owner with a weak held: no deep clone, yet the identity moves.
+        assert!(
+            stores
+                .commit(BTreeMap::from([("a".into(), Value::Number(1.))]))
+                .unwrap()
+        );
+        assert_eq!(std::sync::Arc::strong_count(&stores.values), 1);
+        assert_ne!(stores.snapshot(), held);
+        assert_eq!(staged.snapshot(), held, "the other copy keeps its own");
+    }
     #[test]
     fn immutable_models_share_snapshots_and_replacement_stays_transactional() {
         let original = Stores::default()
