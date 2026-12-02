@@ -85,3 +85,7 @@ A panel spec's `fallback_factory` scene is no longer presented unbaked. A cold o
 A host may set `Options.panel_fallback_delay_ms` (default `None`: today's behaviour). A cold open of a `fallback_factory` panel then keeps its baked fallback hidden until that long after the open; if the worker's first scene lands first, the fallback is never shown and the slide starts on content (the motion clock starts at the first committed frame), otherwise the fallback shows as before (B0404). It only delays; no other panel changes.
 
 A CPU presenter in snapshot mode (one accepted CPU preparation) sent PrepareCpu for every changed scene with an image, and the worker replaced its warm cache with the snapshot's, which under Dense holds no entries: the floating Today pearl rebuilt ~95 rasters per Model stage. A Dense worker's PrepareCpu now keeps its own cache (the request still serves the presenter), and `prepare_on_ui` leaves snapshot mode through `resume_prepared` once a matching dense worker frame arrives (B0396). The UploadOnly adoption path (B0336) is unchanged.
+
+## Pending images (B0466)
+
+The panel worker reports `SceneSource::images_pending` after every stage it builds and when the B0377 prefetch drains, so a host can hold an entrance exactly until its images are ready. Cost: one trait call per stage plus one per drained batch.

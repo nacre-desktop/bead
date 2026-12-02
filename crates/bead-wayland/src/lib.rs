@@ -627,6 +627,9 @@ pub trait SceneSource {
     fn frame_interval(&mut self, _interval: Duration) {}
     /// A panel slide has completed: `true` once an open reached full progress, `false` once a close unmapped (once per slide).
     fn slide_finished(&mut self, _open: bool) {}
+    /// Called on the worker after every stage it builds and when the prefetch drains: whether
+    /// the current scene still has prefetched images that are neither baked nor failed.
+    fn images_pending(&mut self, _pending: bool) {}
 
     /// Whether configured edge hover may start over this region.
     fn allows_edge_hover(&self, x: f32, y: f32) -> bool {

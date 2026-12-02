@@ -712,16 +712,22 @@ fn prepare_resource_job(
 fn next_job(
     receiver: &mpsc::Receiver<Job>,
     cache: &bead_render::tree::TreeCache,
+    drained: &mut dyn FnMut(),
 ) -> Result<Job, mpsc::RecvError> {
+    let mut hydrated = false;
     while let Some(image) = cache.next_prefetch() {
         match receiver.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {
+                hydrated = true;
                 if let Err(error) = image.prepare() {
                     image.finish_request(Some(error.to_string()));
                 }
             }
             job => return job.map_err(|_| mpsc::RecvError),
         }
+    }
+    if hydrated {
+        drained();
     }
     receiver.recv()
 }
@@ -944,7 +950,7 @@ impl SceneSource for Source {
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     } else {
-                        match next_job(&receiver, &cache) {
+                        match next_job(&receiver, &cache, &mut || source.images_pending(false)) {
                             Ok(job) => job,
                             Err(_) => break,
                         }
@@ -1209,6 +1215,7 @@ impl SceneSource for Source {
                                 continue;
                             }
                             drop(bake_profile);
+                            source.images_pending(cache.next_prefetch().is_some());
                             let bake_ns = bead_core::profile::thread_cpu_ns().saturating_sub(bake_cpu);
                             let rasters = cache.builds.saturating_sub(bake_builds);
                             for window in &mut busy {
@@ -2989,10 +2996,14 @@ mod tests {
         let payload = cache.next_prefetch().expect("skipped by the frame");
         let (sender, receiver) = mpsc::channel();
         sender.send(Job::Idle(false)).unwrap();
-        assert!(matches!(next_job(&receiver, &cache), Ok(Job::Idle(false))));
+        assert!(matches!(
+            next_job(&receiver, &cache, &mut || {}),
+            Ok(Job::Idle(false))
+        ));
         assert!(payload.pending(), "a waiting job goes first");
-        let worker =
-            std::thread::spawn(move || matches!(next_job(&receiver, &cache), Ok(Job::Stop)));
+        let worker = std::thread::spawn(move || {
+            matches!(next_job(&receiver, &cache, &mut || {}), Ok(Job::Stop))
+        });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while payload.pending() {
             assert!(std::time::Instant::now() < deadline, "hydrated unasked");
@@ -3000,6 +3011,99 @@ mod tests {
         }
         sender.send(Job::Stop).unwrap();
         assert!(worker.join().unwrap(), "then it waits for the next job");
+    }
+    #[test]
+    fn images_pending_follows_each_stage_and_the_prefetch_drain() {
+        // B0466: a host holding an entrance learns when the scene's skipped images are ready.
+        struct Recorder(Scene, mpsc::Sender<bool>);
+        impl SceneSource for Recorder {
+            fn watch(
+                &mut self,
+                _: Box<dyn Fn(Result<(), String>) + Send>,
+            ) -> Result<(), Box<dyn Error>> {
+                Ok(())
+            }
+            fn stage(&mut self, _: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+                Ok(Some(self.0.clone()))
+            }
+            fn validate(&self) -> Result<(), Box<dyn Error>> {
+                Ok(())
+            }
+            fn state_summary(&self) -> String {
+                String::new()
+            }
+            fn commit(&mut self) -> bool {
+                true
+            }
+            fn error_scene(&mut self, _: String) -> Scene {
+                scene()
+            }
+            fn images_pending(&mut self, pending: bool) {
+                let _ = self.1.send(pending);
+            }
+        }
+        let svg = |c: &str| -> Arc<[u8]> {
+            Arc::from(format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#{c}"/></svg>"##).into_bytes())
+        };
+        let run = |images: &[(&str, Arc<[u8]>)]| {
+            let mut fixture = scene();
+            for (path, bytes) in images {
+                fixture.primitives.push(bead_render::Primitive::Image {
+                    opacity: 0.,
+                    rect: bead_render::Rect::new(0., 0., 16., 16.),
+                    path: (*path).into(),
+                    blur: 0.,
+                    fit: bead_render::ImageFit::Fill,
+                    clip_polygon: None,
+                    bake_size: None,
+                    radius: 0.,
+                    tint: None,
+                });
+                fixture.asset_data.insert((*path).into(), bytes.clone());
+            }
+            let (pending, seen) = mpsc::channel();
+            let mut source = Source::new(
+                Box::new(move || Ok(Box::new(Recorder(fixture, pending)))),
+                scene(),
+            )
+            .with_image_policy(bead_render::tree::ImagePolicy::UploadOnly);
+            let (sender, receiver) = mpsc::channel();
+            source.services(Box::new(move |event| {
+                let _ = sender.send(event);
+            }));
+            source.stage(UiEvent::Reload).unwrap();
+            // The worker holds its next job until the host acknowledges the stage.
+            let ready = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            source.stage(ready).unwrap();
+            source.commit();
+            let mut values = vec![seen.recv_timeout(Duration::from_secs(2)).unwrap()];
+            values.extend(seen.recv_timeout(Duration::from_millis(500)));
+            assert!(
+                seen.try_recv().is_err(),
+                "one call per stage and per drained batch"
+            );
+            if let Some(worker) = source.stop() {
+                let _ = worker.join();
+            }
+            values
+        };
+        let (a, b) = (("a.svg", svg("123456")), ("b.svg", svg("654321")));
+        assert_eq!(
+            run(&[a.clone(), b.clone()]),
+            [true, false],
+            "drain reports false"
+        );
+        assert_eq!(
+            run(&[]),
+            [false],
+            "a warm scene is not pending from its first stage"
+        );
+        let bad = ("bad.png", Arc::from(&b"not an image"[..]));
+        assert_eq!(
+            run(&[a, bad]),
+            [true, false],
+            "a failed image is not pending"
+        );
     }
     #[test]
     fn motion_actions_keep_latest_same_name_and_preserve_action_barriers() {
