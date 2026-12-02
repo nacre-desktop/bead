@@ -1749,7 +1749,10 @@ impl App {
                                 "PANEL_IMAGE_RELEASE image_rasters={} image_bytes={retained_bytes}",
                                 images.len()
                             );
-                            assert_eq!(retained_bytes, 0, "closed panel retained image pixels");
+                            // A panel parked warm keeps its worker frame and rasters on purpose.
+                            if app.options.warm_source_budget == 0 {
+                                assert_eq!(retained_bytes, 0, "closed panel retained image pixels");
+                            }
                         }
                     }
                     TimeoutAction::Drop

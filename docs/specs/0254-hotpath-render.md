@@ -95,3 +95,7 @@ A CPU presenter in snapshot mode (one accepted CPU preparation) sent PrepareCpu 
 ## Pending images (B0466)
 
 The panel worker reports `SceneSource::images_pending` after every stage it builds and when the B0377 prefetch drains, so a host can hold an entrance exactly until its images are ready. Cost: one trait call per stage plus one per drained batch.
+
+## Trace-state release check (B0468)
+
+The `--trace-state` closed-panel assertion that no image pixels survive (`PANEL_IMAGE_RELEASE`, still printed) runs only when no warm source budget is set, because a panel parked into the warm source cache keeps its worker frame and rasters on purpose.
