@@ -1591,7 +1591,7 @@ impl TreeCache {
                         }
                     }
                 }
-                band
+                Arc::new(band)
             }
         };
         let at = |p: &Pixmap, x: u32, y: u32| {
@@ -1665,7 +1665,7 @@ impl TreeCache {
             })
             .reserve(pixels.data().len() + 192)?;
         Ok(Some(EdgeTemplate {
-            pixels: Arc::new(pixels),
+            pixels,
             lead: (ghost - origin) * scale,
             start: first,
             key,
@@ -2624,7 +2624,7 @@ impl TreeCache {
                     } else if let Some(((w, h), _, [radius, blur, alpha])) = template {
                         let (logical_w, logical_h) = (w as f32 / scale, h as f32 / scale);
                         let svg = crate::shadow_svg(logical_w, logical_h, radius, blur, alpha);
-                        (Arc::new(crate::svg_pixmap(svg.as_bytes(), w, h)?), (0, 0))
+                        (crate::svg_pixmap(svg.as_bytes(), w, h)?, (0, 0))
                     } else {
                         // A cache miss bakes one primitive, not the rest of its
                         // scene. Reuse its immutable context across missing rasters.

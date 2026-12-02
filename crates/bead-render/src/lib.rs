@@ -2468,7 +2468,8 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
             shadow_svg(rect.w, rect.h, radius, blur, alpha).as_bytes(),
             w,
             h,
-        );
+        )
+        .map(std::sync::Arc::unwrap_or_clone);
     }
     // The Gaussian template depends on radius, blur, scale and the short axis only. A revealing
     // panel re-shapes its shadow every frame, so rendering it full size each time cost tens of
@@ -2492,11 +2493,11 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
     let template = if let Some(template) = cached {
         template
     } else {
-        let template = std::sync::Arc::new(svg_pixmap(
+        let template = svg_pixmap(
             shadow_svg(tw as f32 / scale, th as f32 / scale, radius, blur, alpha).as_bytes(),
             tw,
             th,
-        )?);
+        )?;
         if let Ok(mut templates) = TEMPLATES.lock() {
             if templates.len() >= 6 {
                 templates.remove(0);
@@ -2541,7 +2542,7 @@ thread_local! {
     static SHADOW_RASTER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<Pixmap> {
+fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<std::sync::Arc<Pixmap>> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     data.hash(&mut hasher);
@@ -2553,7 +2554,7 @@ fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<Pixmap> {
         let mut entries = cache.lock().unwrap();
         entries.iter().position(|(k, ..)| *k == key).map(|found| {
             let entry = entries.remove(found).expect("SVG cache entry");
-            let pixmap = (*entry.2).clone();
+            let pixmap = entry.2.clone();
             entries.push_front(entry);
             pixmap
         })
@@ -2571,6 +2572,7 @@ fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<Pixmap> {
     );
     #[cfg(test)]
     SVG_RENDER_COUNT.set(SVG_RENDER_COUNT.get() + 1);
+    let pix = std::sync::Arc::new(pix);
     let bytes = pix.data().len();
     if bytes <= SVG_CACHE_CAP {
         let mut entries = cache.lock().unwrap();
@@ -2585,7 +2587,7 @@ fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<Pixmap> {
         let charge = budget
             .reserve(bytes)
             .unwrap_or_else(|_| bead_core::cache::Charge::untracked(bytes));
-        entries.push_front((key, bytes, std::sync::Arc::new(pix.clone()), charge));
+        entries.push_front((key, bytes, pix.clone(), charge));
     }
     Ok(pix)
 }
@@ -2634,6 +2636,111 @@ mod borrowed_svg_tests {
             .find(|c| c.name == "svg-pixmaps")
             .unwrap();
         assert!(svg.used_bytes >= 19 * 13 * 4 && svg.used_bytes <= SVG_CACHE_CAP);
+    }
+    #[test]
+    fn svg_raster_cache_hands_out_the_same_raster() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="11" height="7"><rect width="5" height="5" fill="#a31"/></svg>"##;
+        let before = SVG_RENDER_COUNT.get();
+        let first = svg_pixmap(svg, 23, 15).unwrap();
+        let second = svg_pixmap(svg, 23, 15).unwrap();
+        assert_eq!(SVG_RENDER_COUNT.get(), before + 1);
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "a hit must share the raster"
+        );
+        let held = SVG_CACHE.get().unwrap().lock().unwrap();
+        assert!(
+            held.iter().any(|e| std::sync::Arc::ptr_eq(&e.2, &first)),
+            "the cache holds the same Arc"
+        );
+    }
+    /// B0465: why a frame-like single-path SVG costs what it costs. Synthetic art, resvg direct.
+    #[test]
+    #[ignore = "timing, in release: the B0465 night checks print it"]
+    fn frame_svg_time() {
+        fn rr(x: f32, y: f32, w: f32, h: f32, r: f32) -> String {
+            let (x2, y2) = (x + w, y + h);
+            format!(
+                "M{} {y}H{}A{r} {r} 0 0 1 {x2} {}V{}A{r} {r} 0 0 1 {} {y2}H{}A{r} {r} 0 0 1 {x} {}V{}A{r} {r} 0 0 1 {} {y}Z",
+                x + r,
+                x2 - r,
+                y + r,
+                y2 - r,
+                x2 - r,
+                x + r,
+                y2 - r,
+                y + r,
+                x + r
+            )
+        }
+        let (w, h) = (1572u32, 1026u32);
+        let outer = rr(0., 0., w as f32, h as f32, 24.);
+        let notches = "M300 0h40v6h-40zM900 0h40v6h-40zM0 500h6v40h-6z";
+        let frame = format!(
+            "{outer}{}{notches}",
+            rr(60., 60., w as f32 - 120., h as f32 - 120., 24.)
+        );
+        let fill = format!("<path fill-rule='evenodd' fill='#223' d='{frame}'/>");
+        let rim = |attr: &str| {
+            format!("<path d='{outer}' fill='none' stroke='url(#rim)' stroke-width='1' {attr}/>")
+        };
+        let defs = "<defs><linearGradient id='rim' gradientUnits='userSpaceOnUse' x1='0' y1='0' x2='0' y2='1026'><stop offset='0' stop-color='#fff'/><stop offset='0.5' stop-color='#88a'/><stop offset='1' stop-color='#fff'/></linearGradient></defs>";
+        let svg = |body: String| {
+            format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}'>{defs}{body}</svg>"
+            )
+        };
+        let variants = [
+            ("fill_only", svg(fill.clone())),
+            (
+                "fill_rim_opacity",
+                svg(format!("{fill}{}", rim("opacity='0.16'"))),
+            ),
+            (
+                "fill_rim_stroke_opacity",
+                svg(format!("{fill}{}", rim("stroke-opacity='0.16'"))),
+            ),
+            ("rim_opacity_only", svg(rim("opacity='0.16'"))),
+        ];
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let mut last = None;
+        for (name, text) in &variants {
+            let (mut parse, mut render) = (f64::MAX, f64::MAX);
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let tree =
+                    resvg::usvg::Tree::from_data(text.as_bytes(), &resvg::usvg::Options::default())
+                        .unwrap();
+                parse = parse.min(ms(t));
+                let mut pix = Pixmap::new(w, h).unwrap();
+                let t = std::time::Instant::now();
+                resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
+                render = render.min(ms(t));
+                last = Some(pix);
+            }
+            println!(
+                "FRAME_SVG variant={name} parse_ms={parse:.3} render_ms={render:.3} ns_per_px={:.2}",
+                render * 1e6 / f64::from(w * h)
+            );
+        }
+        let best = |f: &dyn Fn()| {
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    ms(t)
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        println!(
+            "FRAME_SVG variant=pixmap_alloc ms={:.3}",
+            best(&|| drop(std::hint::black_box(Pixmap::new(w, h))))
+        );
+        let pix = last.unwrap();
+        println!(
+            "FRAME_SVG variant=clone ms={:.3}",
+            best(&|| drop(std::hint::black_box(pix.clone())))
+        );
     }
     #[test]
     fn borrowed_svg_respects_pixel_format_and_target_boundaries() {
@@ -2776,7 +2883,7 @@ fn apply_tint(premultiplied: &mut [u8], tint: [u8; 4]) {
 }
 fn decode_untinted(path: &Path, bytes: &[u8], w: u32, h: u32, fit: ImageFit) -> Result<Pixmap> {
     if path.extension().is_some_and(|e| e == "svg") {
-        return svg_pixmap(bytes, w, h);
+        return svg_pixmap(bytes, w, h).map(std::sync::Arc::unwrap_or_clone);
     }
     let mut raw = {
         let decoded = image::load_from_memory(bytes)?;
