@@ -1244,7 +1244,10 @@ impl TreeCache {
             entry.previous = None;
         }
         self.nodes.retain(|_, (_, touched)| *touched == self.serial);
-        self.edges.clear();
+        // B0467: keep the templates the kept frame carries (they share its pixels), so a warm reopen's bake reuses them.
+        let kept = self.frame.as_ref().map(|frame| &frame.edges);
+        self.edges
+            .retain(|(key, _)| kept.is_some_and(|edges| edges.iter().any(|(k, _)| k == key)));
     }
     /// Retire all pixel-bearing owners after a frozen snapshot has been built.
     /// Release frames and pixel-bearing cache entries while keeping budgets and image policy.
@@ -7136,18 +7139,49 @@ mod tests {
     fn an_edge_the_worker_built_is_adopted_for_framed_art() {
         assert_edge_adopted(edge_art_scene());
     }
+    /// B0467: a parked (trimmed) worker keeps only the templates its kept frame carries, so a warm
+    /// reopen's bake and the fresh presenter that adopts it build no edge at all.
     #[test]
-    fn trim_idle_drops_the_edge_templates() {
-        let mut worker = TreeCache {
-            hand_off_edges: true,
-            ..Default::default()
-        };
-        let mut scene = edge_shadow_scene();
-        scene.reveal(1.);
-        worker.prepare(&scene, 1.5).unwrap();
-        assert!(!worker.edges.is_empty());
-        worker.trim_idle();
-        assert!(worker.edges.is_empty());
+    fn a_trimmed_worker_keeps_its_frame_edges_so_a_warm_reopen_builds_none() {
+        for scene in [edge_shadow_scene(), edge_art_scene()] {
+            let mut scene = scene;
+            scene.reveal(1.);
+            let mut worker = TreeCache {
+                hand_off_edges: true,
+                ..Default::default()
+            };
+            worker.prepare(&scene, 1.5).unwrap();
+            let kept = worker.edges.len();
+            assert!(kept > 0);
+            worker.edges.push((u64::MAX, None));
+            worker.trim_idle();
+            assert!(
+                worker.edges.iter().all(|(k, _)| *k != u64::MAX),
+                "a stale template stays"
+            );
+            EDGE_BUILDS.set(0);
+            // The reopen's bake runs the full path on a new scene value, as the worker's bake does.
+            let mut reopen = scene.clone();
+            reopen.prepared.clear();
+            worker.prepare(&reopen, 1.5).unwrap();
+            assert_eq!(
+                EDGE_BUILDS.get(),
+                0,
+                "the warm reopen rebuilt the edge on the worker"
+            );
+            assert!(!worker.frame.as_ref().unwrap().edges.is_empty());
+            reopen
+                .prepared
+                .insert(1.5f32.to_bits(), worker.frame.clone().unwrap());
+            let mut presenter = TreeCache::default();
+            reopen.reveal(0.2);
+            presenter.prepare(&reopen, 1.5).unwrap();
+            assert_eq!(EDGE_BUILDS.get(), 0, "the presenter rebuilt the edge");
+            assert_eq!(worker.edges.len(), kept);
+        }
+        let mut cold = TreeCache::default();
+        cold.trim_idle();
+        assert!(cold.edges.is_empty());
     }
     #[test]
     fn a_revealing_edge_band_draws_the_art_past_the_body_whole() {
