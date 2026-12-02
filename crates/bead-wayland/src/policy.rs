@@ -18,6 +18,11 @@ pub(crate) fn prepared_frame_ready(
     configured && placed && snapshot == Some(current)
 }
 
+/// A fractional-scale relayout holds the draw only while its source can still deliver the frame (B0472).
+pub(crate) fn scale_hold(pending: bool, in_flight: bool, baked: bool) -> bool {
+    pending && in_flight && !baked
+}
+
 /// Run native preparation only for an accepted drag press on the docked panel.
 pub(crate) fn prepare_native_for_drag_press<T>(
     accepted_press: bool,

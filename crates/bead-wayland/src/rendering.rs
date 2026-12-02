@@ -2600,14 +2600,18 @@ impl App {
                     && (s.layer_motion_active || s.layer_motion_plan.is_some()))
                     || (command_promotion_pending && s.layer_motion_active));
             if s.scale_relayout_pending {
-                let deferred = if s.companion {
+                let in_flight = if s.companion {
                     self.panel_runtime.as_ref()
                 } else {
                     self.runtime.as_ref()
                 }
-                .is_some_and(|source| source.deferred_updates());
+                .is_some_and(|source| source.in_flight());
                 let scale = s.scale120 as f32 / 120.;
-                if deferred && !scene.prepared.contains_key(&scale.to_bits()) {
+                if crate::policy::scale_hold(
+                    true,
+                    in_flight,
+                    scene.prepared.contains_key(&scale.to_bits()),
+                ) {
                     // Keep the last accepted buffer until the preparation actor
                     // supplies content validated for the new output scale.
                     s.redraw = true;

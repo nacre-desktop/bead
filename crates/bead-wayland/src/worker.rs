@@ -835,6 +835,9 @@ impl SceneSource for Source {
     fn deferred_updates(&self) -> bool {
         true
     }
+    fn in_flight(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
     fn wallpaper_palette_pending(&self) -> bool {
         true
     }
@@ -3212,6 +3215,101 @@ mod tests {
         assert!(
             source.allows_edge_hover(8., 8.),
             "the accepted worker mirror must preserve edge-hover opt-in"
+        );
+    }
+    /// A source that counts its stages and, when `lose_relayout`, returns no frame for a Relayout.
+    struct Relayouts(Arc<AtomicUsize>, bool);
+    impl SceneSource for Relayouts {
+        fn watch(
+            &mut self,
+            _: Box<dyn Fn(Result<(), String>) + Send>,
+        ) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok((!(self.1 && matches!(event, UiEvent::Relayout))).then(scene))
+        }
+        fn validate(&self) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn state_summary(&self) -> String {
+            String::new()
+        }
+        fn commit(&mut self) -> bool {
+            true
+        }
+        fn error_scene(&mut self, _: String) -> Scene {
+            scene()
+        }
+    }
+    /// Reload at `first`, accept it, then send a Relayout at `second` and hand back the first
+    /// packet it produces; the source is idle again once that packet is staged.
+    fn relayout_after_reload(
+        lose: bool,
+        first: f32,
+        second: f32,
+    ) -> (Source, Option<Scene>, Arc<AtomicUsize>) {
+        let stages = Arc::new(AtomicUsize::new(0));
+        let count = stages.clone();
+        let mut source = Source::new(
+            Box::new(move || Ok(Box::new(Relayouts(count, lose)))),
+            scene(),
+        );
+        let (sender, receiver) = mpsc::channel();
+        source.services(Box::new(move |event| {
+            let _ = sender.send(event);
+        }));
+        let next = |source: &mut Source| {
+            let event = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            source.stage(event).unwrap()
+        };
+        source.scales(vec![first]);
+        assert!(source.stage(UiEvent::Reload).unwrap().is_none());
+        assert!(next(&mut source).is_some());
+        assert!(!source.commit());
+        next(&mut source);
+        assert!(source.commit() && !source.in_flight());
+        source.scales(vec![second]);
+        assert!(source.stage(UiEvent::Relayout).unwrap().is_none());
+        assert!(crate::policy::scale_hold(true, source.in_flight(), false));
+        let frame = next(&mut source);
+        (source, frame, stages)
+    }
+    #[test]
+    fn a_relayout_at_the_new_scale_ends_the_scale_hold() {
+        // B0472 guard: the Relayout is one more stage (2 in total: the Reload and the Relayout),
+        // and its Ready packet carries the new scale but not the old one.
+        let (mut source, frame, stages) = relayout_after_reload(false, 1.5, 1.25);
+        let frame = frame.expect("the Relayout bakes a frame");
+        assert!(frame.prepared.contains_key(&1.25_f32.to_bits()));
+        assert!(!frame.prepared.contains_key(&1.5_f32.to_bits()));
+        // Ready but not yet acknowledged still counts as work in flight (B0332's Ack rule).
+        assert!(source.in_flight());
+        assert!(!source.commit());
+        assert_eq!(stages.load(Ordering::SeqCst), 2);
+        assert!(!crate::policy::scale_hold(
+            true,
+            true,
+            frame.prepared.contains_key(&1.25_f32.to_bits())
+        ));
+    }
+    #[test]
+    fn a_scale_change_holds_until_its_one_relayout_packet_arrives() {
+        // B0472 guard: 1.0 -> 1.5 with one Relayout in flight holds (checked inside the helper,
+        // before the packet) and stops holding once the packet with prepared[1.5] is staged.
+        let (source, frame, _) = relayout_after_reload(false, 1.0, 1.5);
+        let baked = frame.unwrap().prepared.contains_key(&1.5_f32.to_bits());
+        assert!(baked && !crate::policy::scale_hold(true, source.in_flight(), baked));
+    }
+    #[test]
+    fn a_relayout_that_yields_no_frame_no_longer_holds_the_panel() {
+        // B0472: the Relayout settles without a frame at the new scale; nothing is in flight.
+        let (source, frame, _) = relayout_after_reload(true, 1.0, 1.25);
+        assert!(frame.is_none());
+        assert!(
+            !crate::policy::scale_hold(true, source.in_flight(), false),
+            "a settled source with no frame at the new scale must release the hold"
         );
     }
     #[test]

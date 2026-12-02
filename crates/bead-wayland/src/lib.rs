@@ -639,6 +639,10 @@ pub trait SceneSource {
     fn deferred_updates(&self) -> bool {
         false
     }
+    /// Whether a worker still has queued or unacknowledged work (B0472).
+    fn in_flight(&self) -> bool {
+        false
+    }
     /// Refill consumed GPU upload payloads outside the presentation thread.
     fn prepare_images(
         &mut self,

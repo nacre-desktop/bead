@@ -103,3 +103,5 @@ The `--trace-state` closed-panel assertion that no image pixels survive (`PANEL_
 ## Seeded panel scale (B0469)
 
 `Options::panel_scale120` lets a host seed a panel app's first bake scale (the panel output's scale in 120ths) so a fresh process's first prepare does not bake at 1.0 and re-bake after the configure; the configure still overrides it (B0451's `panel_scale`).
+
+A panel's `scale_relayout_pending` draw gate (B0472) waits only while its source has work in flight (`SceneSource::in_flight`, the worker's pending count), and a worker packet that arrives while the flag is set draws the panel once, so a Relayout that yields no frame at the new scale no longer holds the panel.
