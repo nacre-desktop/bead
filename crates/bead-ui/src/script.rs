@@ -549,6 +549,19 @@ impl Script {
         {
             return Ok(cached.value.clone());
         }
+        // Neither a store nor a computed value: fail as `evaluate` would, without a span or Lua.
+        // Raw lookups on a plain table: a metatable could run Luau outside `bounded`.
+        if let Ok(computed) = self.exports.raw_get::<Table>("computed")
+            && computed.metatable().is_none()
+            && computed.raw_get::<Function>(name).is_err()
+        {
+            return Err(lua_error(
+                &self.path,
+                mlua::Error::runtime(format!("unknown binding {name}")),
+            ));
+        }
+        #[cfg(test)]
+        COMPUTED_SLOW.set(COMPUTED_SLOW.get() + 1);
         let _profile = bead_core::profile::Span::new("computed");
         let reads = Rc::new(RefCell::new(BTreeMap::new()));
         let value = self
@@ -650,6 +663,10 @@ fn evaluate(
     stack.borrow_mut().pop();
     result
 }
+#[cfg(test)]
+thread_local! {
+    static COMPUTED_SLOW: Cell<usize> = const { Cell::new(0) };
+}
 fn lua_error(path: &Path, error: mlua::Error) -> Diagnostic {
     let message = error.to_string();
     let marker = format!("{}:", path.to_string_lossy());
@@ -665,6 +682,45 @@ fn lua_error(path: &Path, error: mlua::Error) -> Diagnostic {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    #[test]
+    fn an_undefined_binding_fails_fast_without_a_computed_evaluation() {
+        let script = Script::load(
+            b"return {stores={s=1},actions={},computed={answer=function(_) return 42 end}}",
+            Path::new("fast.luau"),
+        )
+        .unwrap();
+        let stores = script.schema().unwrap();
+        let mut live = Stores::default();
+        live = live.reconcile(&stores).unwrap();
+        script.begin();
+        COMPUTED_SLOW.set(0);
+        let first = script.resolve("missing", &live).unwrap_err();
+        assert_eq!(first.message, "runtime error: unknown binding missing");
+        for _ in 0..5 {
+            let again = script.resolve("missing", &live).unwrap_err();
+            assert_eq!(format!("{again:?}"), format!("{first:?}"));
+        }
+        assert_eq!(COMPUTED_SLOW.get(), 0);
+        assert_eq!(script.resolve("s", &live).unwrap(), Value::Number(1.));
+        assert_eq!(COMPUTED_SLOW.get(), 0);
+        for _ in 0..3 {
+            assert_eq!(script.resolve("answer", &live).unwrap(), Value::Number(42.));
+        }
+        assert_eq!(COMPUTED_SLOW.get(), 1);
+        // A metatable on `computed` may define names lazily: that stays on the slow path.
+        let lazy = Script::load(
+            b"return {stores={},actions={},computed=setmetatable({}, {__index=function(_, k) if k=='dyn' then return function(_) return 7 end end end})}",
+            Path::new("lazy.luau"),
+        )
+        .unwrap();
+        lazy.begin();
+        COMPUTED_SLOW.set(0);
+        assert_eq!(
+            lazy.resolve("dyn", &Stores::default()).unwrap(),
+            Value::Number(7.)
+        );
+        assert_eq!(COMPUTED_SLOW.get(), 1);
+    }
     #[test]
     fn native_work_between_bindings_does_not_consume_luau_allowance() {
         let script = Script::load(
