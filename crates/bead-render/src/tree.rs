@@ -377,6 +377,8 @@ pub struct Frame {
     pub(crate) _assets: Vec<Arc<AssetLease>>,
     pub layer_count: usize,
     pub layers: Vec<LayerPose>,
+    /// B0460: the worker's growing-edge templates, adopted by the presenter's cache.
+    pub(crate) edges: Vec<(u64, Option<EdgeTemplate>)>,
     pub(crate) _accounting: Option<bead_core::cache::Charge>,
 }
 impl Frame {
@@ -517,6 +519,7 @@ impl Frame {
             scale: self.scale,
             key: key.finish(),
             layers,
+            edges: self.edges.clone(),
             _accounting: Some(accounting),
         })
     }
@@ -571,6 +574,8 @@ pub struct TreeCache {
     frame_budget: Option<bead_core::cache::Budget>,
     /// B0117: pre-rasterised growing edges (None: unusable, draw that piece per frame); the artwork and a shadow.
     edges: Vec<(u64, Option<EdgeTemplate>)>,
+    /// B0460: set on a worker's cache, whose frames carry the edge templates of a revealing panel.
+    pub hand_off_edges: bool,
     /// The last frame derived for a reveal pose: an unchanged pose is not rebuilt.
     revealed_pose: Option<(RevealPose, Arc<Frame>)>,
     validated_frame: Weak<Frame>,
@@ -580,6 +585,7 @@ pub struct TreeCache {
 #[cfg(test)]
 thread_local! {
     static FILL_TAIL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EDGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 struct FillTail {
     /// The frame it describes, by address and content key (a Weak would block `Arc::get_mut`).
@@ -782,7 +788,8 @@ impl SnapshotFingerprint {
     }
 }
 /// The artwork's growing edge, rasterised once per size and scale and slid along the growth axis every frame.
-struct EdgeTemplate {
+#[derive(Clone)]
+pub(crate) struct EdgeTemplate {
     pixels: Arc<Pixmap>,
     /// Leading edge in the artwork raster's pixel grid, and the first band row/column of the template.
     lead: f32,
@@ -1202,6 +1209,7 @@ impl TreeCache {
             entry.previous = None;
         }
         self.nodes.retain(|_, (_, touched)| *touched == self.serial);
+        self.edges.clear();
     }
     /// Retire all pixel-bearing owners after a frozen snapshot has been built.
     /// Release frames and pixel-bearing cache entries while keeping budgets and image policy.
@@ -1417,6 +1425,49 @@ impl TreeCache {
         }
         hash.finish()
     }
+    /// Build the growing-edge templates of a reveal's parts unless cached (the worker and the presenter share this).
+    fn ensure_edges(
+        &mut self,
+        scene: &Scene,
+        items: &[Item],
+        parts: &[(usize, Primitive)],
+        scale: f32,
+    ) {
+        let art = scene.motion.as_ref().and_then(|m| m.art.as_ref());
+        for (index, _) in parts {
+            let Some(item) = items.get(*index) else {
+                continue;
+            };
+            match (&item.primitive, art) {
+                (_, Some(art)) if art.index == *index => {
+                    self.ensure_edge(scene, item, EdgeKind::Art(art), scale);
+                }
+                (
+                    Primitive::Shadow {
+                        radius,
+                        blur,
+                        spread,
+                        dy,
+                        alpha,
+                        ..
+                    },
+                    _,
+                ) => self.ensure_edge(
+                    scene,
+                    item,
+                    EdgeKind::Shadow {
+                        radius: *radius,
+                        blur: *blur,
+                        spread: *spread,
+                        dy: *dy,
+                        alpha: *alpha,
+                    },
+                    scale,
+                ),
+                _ => {}
+            }
+        }
+    }
     /// Build the edge template for this piece now unless it is already cached (called when a prepared frame
     /// arrives, so the first reveal frame does not pay for it).
     fn ensure_edge(&mut self, scene: &Scene, item: &Item, kind: EdgeKind<'_>, scale: f32) {
@@ -1443,6 +1494,8 @@ impl TreeCache {
         key: u64,
     ) -> Result<Option<EdgeTemplate>> {
         let _profile = bead_core::profile::Span::new("reveal_edge_build");
+        #[cfg(test)]
+        EDGE_BUILDS.set(EDGE_BUILDS.get() + 1);
         let Some(base) = item.raster.as_ref() else {
             return Ok(None);
         };
@@ -1785,6 +1838,7 @@ impl TreeCache {
             key: key.finish(),
             layer_count: frame.layer_count,
             layers: frame.layers.clone(),
+            edges: Vec::new(),
             _accounting: None,
         }))
     }
@@ -1852,9 +1906,24 @@ impl TreeCache {
                 })
                 .reserve(bytes)?,
         );
+        let mut edges = Vec::new();
+        if let Some(motion) = scene
+            .motion
+            .as_ref()
+            .filter(|m| self.hand_off_edges && m.reveal && m.progress >= 1.)
+        {
+            let parts = if motion.parts.is_empty() {
+                scene.reveal_parts()
+            } else {
+                motion.parts.clone()
+            };
+            self.ensure_edges(scene, &items, &parts, scale);
+            edges = self.edges.clone();
+        }
         let frame = Arc::new(Frame {
             native_resource_budget: self.resource_budget.clone(),
             _assets: assets,
+            edges,
             _accounting: accounting,
             items,
             scale,
@@ -2122,40 +2191,13 @@ impl TreeCache {
             })
         {
             if let Some(motion) = scene.motion.as_ref().filter(|m| m.reveal) {
-                // Build the growing-edge templates as the prepared frame arrives, not in the first reveal frame.
-                for (index, _) in &motion.parts {
-                    let Some(item) = frame.items.get(*index) else {
-                        continue;
-                    };
-                    match (&item.primitive, motion.art.as_ref()) {
-                        (_, Some(art)) if art.index == *index => {
-                            self.ensure_edge(scene, item, EdgeKind::Art(art), scale);
-                        }
-                        (
-                            Primitive::Shadow {
-                                radius,
-                                blur,
-                                spread,
-                                dy,
-                                alpha,
-                                ..
-                            },
-                            _,
-                        ) => self.ensure_edge(
-                            scene,
-                            item,
-                            EdgeKind::Shadow {
-                                radius: *radius,
-                                blur: *blur,
-                                spread: *spread,
-                                dy: *dy,
-                                alpha: *alpha,
-                            },
-                            scale,
-                        ),
-                        _ => {}
+                // Adopt the worker's templates, then build the rest as the prepared frame arrives, not in the first reveal frame.
+                for edge in &frame.edges {
+                    if self.edges.iter().all(|(k, _)| *k != edge.0) {
+                        self.edges.push(edge.clone());
                     }
                 }
+                self.ensure_edges(scene, &frame.items, &motion.parts, scale);
             }
             let pose = scene
                 .motion
@@ -4396,6 +4438,7 @@ impl Frame {
             _assets: Vec::new(),
             layer_count: 0,
             layers: Vec::new(),
+            edges: Vec::new(),
             _accounting: None,
         }
     }
@@ -6119,6 +6162,7 @@ mod tests {
                             key: 1,
                             layer_count: 0,
                             layers: vec![],
+                            edges: Vec::new(),
                             _accounting: None,
                         }
                     };
@@ -6935,8 +6979,8 @@ mod tests {
         );
         assert_eq!(open_shape, (None, 1590), "the revealing shadow stays 1:1");
     }
-    #[test]
-    fn a_revealing_edge_band_draws_the_art_past_the_body_whole() {
+    /// A revealing panel whose art reaches 32 px past the body's growing (right) edge, open-state, `parts` set.
+    fn edge_art_scene() -> Scene {
         // The art reaches 32 px past the body's growing (left) edge, like a joined fillet.
         let body = Rect::new(300., 40., 600., 300.);
         let draw: Arc<dyn Fn(Rect, Option<Rect>) -> crate::RevealFrame + Send + Sync> = Arc::new(
@@ -7007,6 +7051,69 @@ mod tests {
             body: Some(body),
         });
         scene.reveal(1.);
+        scene
+    }
+    /// B0460: a worker cache prepares the open-state frame at 1.5; a fresh presenter poses it opening and closing.
+    /// Returns the presenter's edge builds and its edge cache, and whether every pose took the edge fast path.
+    fn present_poses(mut scene: Scene, hand_off: bool) -> (usize, TreeCache) {
+        scene.reveal(1.);
+        let mut worker = TreeCache {
+            hand_off_edges: hand_off,
+            ..Default::default()
+        };
+        worker.prepare(&scene, 1.5).unwrap();
+        scene
+            .prepared
+            .insert(1.5f32.to_bits(), worker.frame.clone().unwrap());
+        let mut cache = TreeCache::default();
+        EDGE_BUILDS.set(0);
+        for progress in [0.2, 0.5, 0.9, 0.5, 0.2] {
+            scene.reveal(progress);
+            cache.prepare(&scene, 1.5).unwrap();
+            let items = &cache.frame.as_ref().unwrap().items;
+            assert!(
+                items.iter().any(|item| item.id.ends_with("/edge")),
+                "progress {progress} draws the edge the slow way"
+            );
+        }
+        (EDGE_BUILDS.get(), cache)
+    }
+    fn assert_edge_adopted(scene: Scene) {
+        let (built, plain) = present_poses(scene.clone(), false);
+        assert_eq!(built, 1, "a presenter without a worker template builds it");
+        let (built, adopted) = present_poses(scene, true);
+        assert_eq!(built, 0, "the presenter adopts the worker's template");
+        assert_eq!(adopted.edges.len(), plain.edges.len());
+        for ((key, a), (plain_key, p)) in adopted.edges.iter().zip(&plain.edges) {
+            assert_eq!(key, plain_key);
+            let (a, p) = (a.as_ref().unwrap(), p.as_ref().unwrap());
+            assert!(a.pixels.data() == p.pixels.data(), "band pixels differ");
+        }
+    }
+    #[test]
+    fn an_edge_the_worker_built_is_adopted_for_an_islands_shadow() {
+        assert_edge_adopted(edge_shadow_scene());
+    }
+    #[test]
+    fn an_edge_the_worker_built_is_adopted_for_framed_art() {
+        assert_edge_adopted(edge_art_scene());
+    }
+    #[test]
+    fn trim_idle_drops_the_edge_templates() {
+        let mut worker = TreeCache {
+            hand_off_edges: true,
+            ..Default::default()
+        };
+        let mut scene = edge_shadow_scene();
+        scene.reveal(1.);
+        worker.prepare(&scene, 1.5).unwrap();
+        assert!(!worker.edges.is_empty());
+        worker.trim_idle();
+        assert!(worker.edges.is_empty());
+    }
+    #[test]
+    fn a_revealing_edge_band_draws_the_art_past_the_body_whole() {
+        let mut scene = edge_art_scene();
         let mut worker = TreeCache::default();
         worker.prepare(&scene, 1.5).unwrap();
         scene
@@ -8780,6 +8887,7 @@ mod tests {
             key: count as u64,
             layer_count: count,
             layers: Vec::new(),
+            edges: Vec::new(),
             _accounting: None,
         })
     }

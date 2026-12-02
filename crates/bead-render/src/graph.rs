@@ -623,6 +623,7 @@ mod tests {
                     key: 0,
                     layer_count: 0,
                     layers: vec![],
+                    edges: Vec::new(),
                     _accounting: None,
                     items: vec![Item {
                         image: None,

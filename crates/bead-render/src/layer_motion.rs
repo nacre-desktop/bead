@@ -2085,6 +2085,7 @@ mod tests {
             _assets: Vec::new(),
             layer_count: 1,
             layers: Vec::new(),
+            edges: Vec::new(),
             _accounting: None,
         };
         scene

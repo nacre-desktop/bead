@@ -459,6 +459,7 @@ mod tests {
             key: 0,
             layer_count: 0,
             layers: vec![],
+            edges: Vec::new(),
             _accounting: None,
         }
     }
@@ -549,6 +550,7 @@ mod tests {
                     key: 0,
                     layer_count: 0,
                     layers: vec![],
+                    edges: Vec::new(),
                     _accounting: None,
                 };
                 let old = frame(vec![
@@ -712,6 +714,7 @@ mod tests {
         let frame = |items| Frame {
             native_resource_budget: None,
             _assets: Vec::new(),
+            edges: Vec::new(),
             _accounting: None,
             items,
             scale: 1.,
@@ -770,6 +773,7 @@ mod tests {
         let mut frame = Frame {
             native_resource_budget: None,
             _assets: Vec::new(),
+            edges: Vec::new(),
             _accounting: None,
             items: vec![crate::tree::Item {
                 image: None,
@@ -836,6 +840,7 @@ mod tests {
             key: 0,
             layer_count: 0,
             layers: vec![],
+            edges: Vec::new(),
             _accounting: None,
         };
         let before = frame(arc(20., true));

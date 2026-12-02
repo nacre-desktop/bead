@@ -616,6 +616,7 @@ fn bake(
     scales: &[f32],
 ) -> Result<(), String> {
     scene.prepared.clear();
+    cache.hand_off_edges = true;
     cache.retain_scales(scales);
     for &scale in scales {
         cache.prepare(scene, scale).map_err(|e| e.to_string())?;
