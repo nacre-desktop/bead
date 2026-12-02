@@ -210,6 +210,36 @@ pub(crate) struct UploadPixels {
     pub pixels: Pixmap,
     _charge: bead_core::cache::Charge,
 }
+/// B0462: the most threads one bake uses.
+const BAKE_THREADS_MAX: usize = 4;
+/// Half the cores, so the calling thread and the compositor keep theirs.
+fn bake_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores / 2).clamp(1, BAKE_THREADS_MAX)
+}
+/// B0462: bakes a stage's new images on scoped threads. A bake that fails there (its scratch or
+/// upload reservation lost to a sibling) is retried below, alone, so the first error is today's.
+fn prepare_images(payloads: &[Arc<ImagePayload>]) -> Result<()> {
+    let threads = payloads.len().min(bake_threads());
+    if threads >= 2 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while let Some(p) =
+                        payloads.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let _ = p.prepare();
+                    }
+                });
+            }
+        });
+    }
+    payloads.iter().try_for_each(|p| p.prepare())
+}
+#[cfg(test)]
+static BAKERS: std::sync::Mutex<BTreeMap<u64, std::thread::ThreadId>> =
+    std::sync::Mutex::new(BTreeMap::new());
 impl ImagePayload {
     /// Call on the resource worker only, never from presentation.
     pub fn prepare(&self) -> Result<()> {
@@ -309,6 +339,11 @@ impl ImagePayload {
         });
         self.hydrated
             .store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        BAKERS
+            .lock()
+            .unwrap()
+            .insert(self.key, std::thread::current().id());
         Ok(())
     }
     pub fn mark_requested(&self) -> bool {
@@ -2305,6 +2340,7 @@ impl TreeCache {
         // B0318: rasters kept for this frame only, because admission refused them.
         let mut transient = (0usize, Vec::new());
         let mut prefetch = Vec::new();
+        let mut bake = Vec::new();
         let planes = moving_planes(scene);
         let reveal_pending = scene
             .motion
@@ -2490,8 +2526,9 @@ impl TreeCache {
                 Some(payload) => {
                     if self.image_policy == ImagePolicy::UploadOnly
                         && !payload.hydrated.load(std::sync::atomic::Ordering::Acquire)
+                        && !bake.iter().any(|p| Arc::ptr_eq(p, &payload))
                     {
-                        payload.prepare()?;
+                        bake.push(payload.clone());
                     }
                     (Some(payload), false)
                 }
@@ -2841,6 +2878,7 @@ impl TreeCache {
         for slot in &transient.1 {
             self.entries.remove(slot);
         }
+        prepare_images(&bake)?;
         self.remember_asset_hashes(scene, &asset_keys);
         let frame = self.finish_frame(scene, scale, items, layers, assets, frame_hash.finish())?;
         self.prefetch.retain(|payload| payload.scale != scale);
@@ -10474,6 +10512,186 @@ mod tests {
         }
     }
 
+    /// B0462: images that each need a real bake: (kind, px, count); distinct bytes per `seed`.
+    fn bake_scene(specs: &[(&'static str, u32, usize)], seed: u32) -> (Scene, Vec<&'static str>) {
+        let mut scene = scene();
+        scene.width = 4000.;
+        scene.bounds = Rect::new(0., 0., 4000., 4000.);
+        scene.layers.clear();
+        scene.asset_data.clear();
+        scene.primitives.clear();
+        let disc: Vec<[f32; 2]> = (0..32)
+            .map(|i| {
+                let a = i as f32 / 32. * std::f32::consts::TAU;
+                [0.5 + 0.5 * a.cos(), 0.5 + 0.5 * a.sin()]
+            })
+            .collect();
+        let mut kinds = Vec::new();
+        for &(kind, px, count) in specs {
+            for _ in 0..count {
+                let n = kinds.len() as u32;
+                kinds.push(kind);
+                let svg = kind.starts_with("svg");
+                let path = PathBuf::from(format!(
+                    "bake-{seed}-{n}.{}",
+                    if svg { "svg" } else { "jpg" }
+                ));
+                let bytes: Vec<u8> = if svg {
+                    let c = seed.wrapping_mul(2654435761).wrapping_add(n) & 0xffffff;
+                    let shape = if kind.contains("tint") {
+                        format!(
+                            "<filter id='b'><feGaussianBlur stdDeviation='20'/></filter><circle cx='{0}' cy='{0}' r='{1}' fill='#{c:06x}' filter='url(#b)'/>",
+                            px / 2,
+                            px / 3
+                        )
+                    } else {
+                        format!(
+                            "<defs><radialGradient id='g'><stop offset='0' stop-color='#{c:06x}'/><stop offset='1' stop-color='#102030'/></radialGradient></defs><rect width='{px}' height='{px}' fill='url(#g)'/>"
+                        )
+                    };
+                    format!("<svg xmlns='http://www.w3.org/2000/svg' width='{px}' height='{px}'>{shape}</svg>").into_bytes()
+                } else {
+                    let mut state = seed.wrapping_mul(7919).wrapping_add(n) | 1;
+                    let rgb: Vec<u8> = (0..640 * 400 * 3)
+                        .map(|i| {
+                            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                            ((i / 3 % 640) as u32 / 3 + (state >> 27)) as u8
+                        })
+                        .collect();
+                    let mut jpeg = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+                        .encode(&rgb, 640, 400, image::ExtendedColorType::Rgb8)
+                        .unwrap();
+                    jpeg
+                };
+                scene.asset_data.insert(path.clone(), Arc::from(bytes));
+                scene.primitives.push(Primitive::Image {
+                    opacity: 1.,
+                    rect: Rect::new(
+                        (n % 8) as f32 * 600.,
+                        (n / 8) as f32 * 600.,
+                        px as f32,
+                        px as f32,
+                    ),
+                    path,
+                    fit: crate::ImageFit::Cover,
+                    blur: 0.,
+                    clip_polygon: (!svg).then(|| disc.clone()),
+                    bake_size: None,
+                    radius: 0.,
+                    tint: kind.contains("tint").then_some([200, 120, 40, 255]),
+                });
+            }
+        }
+        (scene, kinds)
+    }
+    /// The payloads a cache that bakes nothing itself prepared for `scene`, in primitive order.
+    fn unbaked(scene: &Scene) -> Vec<Arc<ImagePayload>> {
+        let mut cache = TreeCache::default().with_image_policy(ImagePolicy::DeferredUpload);
+        cache.prepare(scene, 1.).unwrap();
+        let frame = cache.frame.as_ref().unwrap();
+        frame
+            .items
+            .iter()
+            .map(|i| i.image.clone().unwrap())
+            .collect()
+    }
+    const SMALL_STAGE: [(&str, u32, usize); 2] = [("cover_disc_555", 555, 6), ("svg_555", 555, 2)];
+    #[test]
+    fn a_bake_of_several_new_images_runs_on_scoped_threads() {
+        let (scene, _) = bake_scene(&SMALL_STAGE, 0x100);
+        let mut worker = TreeCache::default().with_image_policy(ImagePolicy::UploadOnly);
+        worker.prepare(&scene, 1.).unwrap();
+        let items = &worker.frame.as_ref().unwrap().items;
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // Not `bake_threads()`: the red check changes its cap and this must see it.
+        let expected = items.len().min((cores / 2).clamp(1, 4));
+        let bakers = BAKERS.lock().unwrap();
+        let threads: std::collections::HashSet<_> = items
+            .iter()
+            .map(|item| {
+                let payload = item.image.as_ref().unwrap();
+                assert!(payload.hydrated.load(std::sync::atomic::Ordering::Acquire));
+                bakers[&payload.key]
+            })
+            .collect();
+        println!(
+            "BAKE_THREADS bake_threads={} expected={expected} distinct={}",
+            bake_threads(),
+            threads.len()
+        );
+        assert_eq!(threads.len(), expected);
+    }
+    #[test]
+    fn a_parallel_bake_matches_the_serial_bake_byte_for_byte() {
+        let (scene, _) = bake_scene(&SMALL_STAGE, 0x200);
+        let (serial, parallel) = (unbaked(&scene), unbaked(&scene));
+        serial.iter().for_each(|p| p.prepare().unwrap());
+        prepare_images(&parallel).unwrap();
+        for (a, b) in serial.iter().zip(&parallel) {
+            let (a, b) = (a.take_upload().unwrap(), b.take_upload().unwrap());
+            assert!(a.pixels.data() == b.pixels.data());
+        }
+    }
+    #[test]
+    fn a_bake_with_an_undecodable_image_among_valid_ones_fails_the_frame() {
+        let (mut scene, _) = bake_scene(&SMALL_STAGE, 0x300);
+        let Some(Primitive::Image { path, .. }) = scene.primitives.get(3) else {
+            unreachable!()
+        };
+        scene
+            .asset_data
+            .insert(path.clone(), Arc::from(&b"not an image"[..]));
+        let mut worker = TreeCache::default().with_image_policy(ImagePolicy::UploadOnly);
+        assert!(worker.prepare(&scene, 1.).is_err());
+    }
+    #[test]
+    #[ignore = "timing, in release: the B0462 night checks print it"]
+    fn stage_bake_time() {
+        let stage = [
+            ("cover_disc_555", 555, 5),
+            ("svg_555", 555, 2),
+            ("svg_688_tint", 688, 1),
+            ("cover_disc_167", 167, 6),
+        ];
+        let best = |parallel: bool, specs: &[(&'static str, u32, usize)]| {
+            let mut wall = f64::MAX;
+            let mut per_kind = BTreeMap::<&str, f64>::new();
+            for run in 0..5 {
+                let (scene, kinds) = bake_scene(specs, 0x1000 + run + 100 * parallel as u32);
+                let payloads = unbaked(&scene);
+                let start = std::time::Instant::now();
+                if parallel {
+                    prepare_images(&payloads).unwrap();
+                } else {
+                    let mut sum = BTreeMap::<&str, (f64, f64)>::new();
+                    for (p, kind) in payloads.iter().zip(&kinds) {
+                        let one = std::time::Instant::now();
+                        p.prepare().unwrap();
+                        let e = sum.entry(kind).or_default();
+                        (e.0, e.1) = (e.0 + one.elapsed().as_secs_f64() * 1e3, e.1 + 1.);
+                    }
+                    for (kind, (ms, n)) in sum {
+                        let slot = per_kind.entry(kind).or_insert(f64::MAX);
+                        *slot = slot.min(ms / n);
+                    }
+                }
+                wall = wall.min(start.elapsed().as_secs_f64() * 1e3);
+            }
+            (wall, per_kind)
+        };
+        let (serial, per_kind) = best(false, &stage);
+        println!("STAGE_BAKE mode=serial threads=1 wall_ms={serial:.2}");
+        let (parallel, _) = best(true, &stage);
+        println!(
+            "STAGE_BAKE mode=parallel threads={} wall_ms={parallel:.2}",
+            bake_threads()
+        );
+        let (_, at_400) = best(false, &[("cover_disc_400", 400, 5)]);
+        for (kind, ms) in per_kind.into_iter().chain(at_400) {
+            println!("BAKE_KIND kind={kind} ms={ms:.2}");
+        }
+    }
     #[test]
     fn picker_snapshot_opens_with_twenty_four_4k_image_entries_at_scale_1_5() {
         let _serial = LARGE_RASTER_TESTS.lock().unwrap_or_else(|p| p.into_inner());
