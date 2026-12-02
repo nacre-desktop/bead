@@ -260,6 +260,7 @@ Left: a reveal without `slide_distance` flattens its content layer (`slide_layer
 ## Plain reveal layer prebuild (B0312)
 
 A reveal without `slide_distance` flattened its content layer (`slide_layer`, 3.4-4 ms at a 984x650 body, scale 1.5) on the first slide frame of a close, and an open's layer was built on a moving frame. `ensure_slide_layer` (the slide paint's keep/adopt/repair/flatten step, same key) now also runs on the held first pose of an open, and `closing_from_rest` covers plain reveals (their content is the part above the reshaped body), so the idle close-layer prebuild serves their close: close frame 1 render 4.4-5.2 -> 1.0-1.1 ms (layer 0), the layer moves into the hold (3.6-3.9 ms, free).
+The held first pose of an open is invisible (scene opacity 0): frame 1 of an open shows nothing, so any compose or layer flatten there is open latency (time to the first visible frame), not a moving frame or a stutter. Score motion from the first visible frame; a split counted from the open request includes the hold (a dashboard open's 10.65 ms held compose was latency, while its worst gap between visible frames was 8.3-8.6 ms).
 An open's frame 2 still repairs the layer when content arrives after the open request (the example's clock rows change between hold and frame 2: 2.4 ms, damage-limited); content, scale or format changes are never served stale (key unchanged).
 
 ## Warm reopen layer (B0407)
