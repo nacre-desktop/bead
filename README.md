@@ -45,7 +45,7 @@ UI_ERROR view/main.luau:32:1: syntax error: view/main.luau:32: Expected <eof>, g
 
 ## Performance
 
-**Against the same shell written in QML: about 10× less shell memory (52 vs 511 MiB), 20× lower shell idle CPU (0.10% vs 2.02% of a core), less than half the idle power (+0.65 vs +1.47 W), and 17% less CPU for shell plus daemon during interaction (47.35% vs 57.30%).**
+**Against the same shell written in QML, counting the shell and its daemon: about 5× less memory (105.8 vs 552.2 MiB), 4× lower idle CPU (0.53% vs 2.17% of a core), less than half the idle power (+0.65 vs +1.47 W), and 17% less CPU during interaction (47.35% vs 57.30%). The shell process alone: about 10× less memory (52 vs 511 MiB) and 20× lower idle CPU (0.10% vs 2.02%).**
 
 Numbers below are measurements with their date, revision and setup; nothing here is a claim beyond them.
 
