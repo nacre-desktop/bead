@@ -9,6 +9,10 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+// Spec 0186: scheduler pauses and sleep must not count against the allowance.
+const BUDGET_CLOCK: fn() -> u64 = bead_core::profile::thread_cpu_ns;
+const BUDGET_NS: u64 = 50_000_000;
+const WALL_BACKSTOP: Duration = Duration::from_secs(1);
 // Luau numbers are doubles. Opaque JSON integers outside their exact range stay
 // serializable scalars; authored arithmetic still receives ordinary safe numbers.
 #[derive(serde::Serialize)]
@@ -147,7 +151,8 @@ pub struct Script {
     lua: Lua,
     exports: Table,
     path: PathBuf,
-    deadline: Rc<Cell<Instant>>,
+    deadline: Rc<Cell<u64>>,
+    backstop: Rc<Cell<Instant>>,
     remaining: Cell<Duration>,
     builtin_require: Function,
     builtin_math: Table,
@@ -252,10 +257,17 @@ impl Script {
 
     fn load_inner(bytes: &[u8], path: &Path, action: bool) -> Result<Self, Diagnostic> {
         let lua = Lua::new();
-        let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_millis(50)));
-        let limit = deadline.clone();
+        let deadline = Rc::new(Cell::new(BUDGET_CLOCK() + BUDGET_NS));
+        let backstop = Rc::new(Cell::new(Instant::now() + WALL_BACKSTOP));
+        let (limit, wall) = (deadline.clone(), backstop.clone());
+        let ticks = Cell::new(0u32);
         lua.set_interrupt(move |_| {
-            if Instant::now() > limit.get() {
+            // The clock is a syscall: sample it every 64th interrupt.
+            ticks.set(ticks.get().wrapping_add(1));
+            if ticks.get().is_multiple_of(64)
+                && (BUDGET_CLOCK() > limit.get() || Instant::now() > wall.get())
+            {
+                // Same text as the CPU limit: callers match "exceeded 50 ms".
                 Err(mlua::Error::runtime(
                     "script exceeded 50 ms execution limit",
                 ))
@@ -293,6 +305,7 @@ impl Script {
             exports,
             path: path.to_path_buf(),
             deadline,
+            backstop,
             remaining: Cell::new(Duration::from_millis(50)),
             builtin_require,
             builtin_math,
@@ -308,7 +321,11 @@ impl Script {
     }
     pub fn begin(&self) {
         self.remaining.set(Duration::from_millis(50));
-        self.deadline.set(Instant::now() + self.remaining.get());
+        self.arm(BUDGET_CLOCK(), self.remaining.get());
+    }
+    fn arm(&self, now: u64, remaining: Duration) {
+        self.deadline.set(now + remaining.as_nanos() as u64);
+        self.backstop.set(Instant::now() + WALL_BACKSTOP);
     }
     /// One cumulative behaviour-VM allowance per transaction. Native layout and
     /// the separate markup VM cannot spend this VM's allowance while it is idle.
@@ -319,10 +336,10 @@ impl Script {
                 "script exceeded 50 ms execution limit",
             ));
         }
-        let began = Instant::now();
-        self.deadline.set(began + remaining);
+        let began = BUDGET_CLOCK();
+        self.arm(began, remaining);
         let result = call();
-        let spent = began.elapsed();
+        let spent = Duration::from_nanos(BUDGET_CLOCK().saturating_sub(began));
         self.remaining.set(remaining.saturating_sub(spent));
         if result.is_ok() && spent >= remaining {
             Err(mlua::Error::runtime(
@@ -425,8 +442,7 @@ impl Script {
         result
     }
     fn prepare_action(&mut self, source: &[u8]) -> Result<(), Diagnostic> {
-        self.deadline
-            .set(Instant::now() + Duration::from_millis(50));
+        self.arm(BUDGET_CLOCK(), Duration::from_millis(50));
         let tainted = Rc::new(Cell::new(false));
         let name = self.path.to_string_lossy();
         let exports = behavior_exports(
@@ -755,6 +771,64 @@ return {stores={x=slot.x,y=slot.y},actions={},computed={}}"#,
             )
             .is_err()
         );
+    }
+
+    fn napping(src: &str) -> Script {
+        let script = Script::load(src.as_bytes(), Path::new("nap.luau")).unwrap();
+        let nap = script
+            .lua
+            .create_function(|_, ms: u64| {
+                std::thread::sleep(Duration::from_millis(ms));
+                Ok(())
+            })
+            .unwrap();
+        script.lua.globals().set("nap", nap).unwrap();
+        script
+    }
+    const NAPS: &str = "return {stores={},actions={},computed={z=function(s) for i=1,s.k do nap(s.ms) end return 1 end}}";
+    fn nap_run(k: f64, ms: f64) -> Result<Value, crate::Diagnostic> {
+        let script = napping(NAPS);
+        let stores = Stores::default()
+            .reconcile(&BTreeMap::from([
+                ("k".into(), Value::Number(k)),
+                ("ms".into(), Value::Number(ms)),
+            ]))
+            .unwrap();
+        script.begin();
+        script.resolve("z", &stores)
+    }
+
+    #[test]
+    fn cpu_budget_sleeping_does_not_spend_the_allowance() {
+        nap_run(4., 20.).unwrap();
+        let script = napping(NAPS);
+        script.begin();
+        let r = script.bounded(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(())
+        });
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn cpu_budget_still_stops_a_cpu_burn() {
+        let script = Script::load(
+            b"return {stores={},actions={},computed={z=function(s) while true do end end}}",
+            Path::new("burn.luau"),
+        )
+        .unwrap();
+        let stores = Stores::default().reconcile(&BTreeMap::new()).unwrap();
+        script.begin();
+        let e = script.resolve("z", &stores).unwrap_err();
+        assert!(e.message.contains("script exceeded 50 ms execution limit"));
+    }
+
+    #[test]
+    fn cpu_budget_wall_backstop_stops_a_hang() {
+        let began = Instant::now();
+        let e = nap_run(2000., 1.).unwrap_err();
+        assert!(e.message.contains("script exceeded 50 ms execution limit"));
+        assert!(began.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
