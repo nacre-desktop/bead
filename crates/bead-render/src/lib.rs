@@ -881,6 +881,51 @@ impl Scene {
                     .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
             })
     }
+    /// B0067: the primitives a reveal reshapes: the body fill and the panel's own (first) shadow.
+    pub(crate) fn reveal_parts(&self) -> Vec<(usize, Primitive)> {
+        let Some(body) = self.reveal_body() else {
+            return Vec::new();
+        };
+        let near = |a: Rect, b: Rect| {
+            (a.x - b.x).abs() < 0.01
+                && (a.y - b.y).abs() < 0.01
+                && (a.w - b.w).abs() < 0.01
+                && (a.h - b.h).abs() < 0.01
+        };
+        let mut shadowed = false;
+        self.primitives
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| match p {
+                Primitive::Rounded { rect, .. } => near(*rect, body),
+                // Only the panel's own (first) shadow follows the body.
+                Primitive::Shadow {
+                    rect,
+                    blur,
+                    spread,
+                    dy,
+                    ..
+                } if !shadowed && {
+                    let m = blur * 3. + spread;
+                    near(
+                        *rect,
+                        Rect::new(
+                            body.x - m,
+                            body.y - m + dy,
+                            body.w + 2. * m,
+                            body.h + 2. * m,
+                        ),
+                    )
+                } =>
+                {
+                    shadowed = true;
+                    true
+                }
+                _ => false,
+            })
+            .map(|(i, p)| (i, p.clone()))
+            .collect()
+    }
     /// B0067: set the eased progress of a revealing panel and reshape its body: the fill and its shadow cover only
     /// the revealed part of the body (rounded on the growing edge, shadow following), while the content stays put
     /// under `reveal_window`. Idempotent: the open-state shapes are kept in `Motion::parts`.
@@ -888,49 +933,8 @@ impl Scene {
         let Some(edge) = self.motion.as_ref().filter(|m| m.reveal).map(|m| m.edge) else {
             return;
         };
-        if self.motion.as_ref().is_some_and(|m| m.parts.is_empty())
-            && let Some(body) = self.reveal_body()
-        {
-            let near = |a: Rect, b: Rect| {
-                (a.x - b.x).abs() < 0.01
-                    && (a.y - b.y).abs() < 0.01
-                    && (a.w - b.w).abs() < 0.01
-                    && (a.h - b.h).abs() < 0.01
-            };
-            let mut shadowed = false;
-            let parts: Vec<(usize, Primitive)> = self
-                .primitives
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| match p {
-                    Primitive::Rounded { rect, .. } => near(*rect, body),
-                    // Only the panel's own (first) shadow follows the body.
-                    Primitive::Shadow {
-                        rect,
-                        blur,
-                        spread,
-                        dy,
-                        ..
-                    } if !shadowed && {
-                        let m = blur * 3. + spread;
-                        near(
-                            *rect,
-                            Rect::new(
-                                body.x - m,
-                                body.y - m + dy,
-                                body.w + 2. * m,
-                                body.h + 2. * m,
-                            ),
-                        )
-                    } =>
-                    {
-                        shadowed = true;
-                        true
-                    }
-                    _ => false,
-                })
-                .map(|(i, p)| (i, p.clone()))
-                .collect();
+        if self.motion.as_ref().is_some_and(|m| m.parts.is_empty()) {
+            let parts = self.reveal_parts();
             if let Some(m) = &mut self.motion {
                 m.parts = parts;
             }
@@ -2440,6 +2444,8 @@ fn radial_raster(
 }
 fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> Result<Pixmap> {
     let _span = bead_core::profile::Span::new("shadow_raster");
+    #[cfg(test)]
+    SHADOW_RASTER_COUNT.set(SHADOW_RASTER_COUNT.get() + 1);
     let (w, h) = dimensions(rect, scale);
     // Preserve the same Gaussian corners/edges, stretching only straight sections.
     // Bake a small template with enough room for radius + 3 sigma on either side.
@@ -2531,6 +2537,8 @@ static SVG_CACHE: std::sync::OnceLock<std::sync::Mutex<SvgCache>> = std::sync::O
 #[cfg(test)]
 thread_local! {
     static SVG_RENDER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // B0458: shadow rasters built on this thread (the reveal path must not build one per frame).
+    static SHADOW_RASTER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<Pixmap> {

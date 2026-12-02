@@ -2264,6 +2264,11 @@ impl TreeCache {
         let mut transient = (0usize, Vec::new());
         let mut prefetch = Vec::new();
         let planes = moving_planes(scene);
+        let reveal_pending = scene
+            .motion
+            .as_ref()
+            .filter(|m| m.reveal && m.parts.is_empty())
+            .map(|_| scene.reveal_parts());
         for (index, primitive) in scene.primitives.iter().enumerate() {
             if index == tail_start {
                 tail_hash = Some(frame_hash.clone());
@@ -2297,6 +2302,10 @@ impl TreeCache {
             let reshaped_reveal = scene.motion.as_ref().is_some_and(|motion| {
                 motion.reveal && motion.parts.iter().any(|(part, _)| *part == index)
             });
+            // B0458: before the first reveal pose `parts` is empty; the panel's own shadow is still 1:1.
+            let own_reveal_shadow = reveal_pending
+                .as_ref()
+                .is_some_and(|parts| parts.iter().any(|(part, _)| *part == index));
             // B0328: bake at bake_size, so the key and payload (B0428: or raster) ignore the rect.
             let baked = match primitive {
                 Primitive::Image {
@@ -2463,7 +2472,10 @@ impl TreeCache {
                     blur,
                     alpha,
                     ..
-                } if self.image_policy == ImagePolicy::Dense && !reshaped_reveal => {
+                } if self.image_policy == ImagePolicy::Dense
+                    && !reshaped_reveal
+                    && !own_reveal_shadow =>
+                {
                     let (w, h) = crate::dimensions(*r, scale);
                     let cut = ((radius + 6. * blur) * scale).ceil() as u32;
                     let side = 2 * cut + 2;
@@ -6761,8 +6773,8 @@ mod tests {
         assert_eq!(renderer.cache.frame.as_ref().unwrap().key, expected_key);
     }
 
-    #[test]
-    fn a_revealing_far_edge_shadow_slides_its_band_up_to_rest() {
+    /// A dashboard-sized revealing panel (far edge) with its own blur-10 shadow, open-state, `parts` empty.
+    fn edge_shadow_scene() -> Scene {
         let mut scene = Scene {
             opacity: 1.,
             motion: None,
@@ -6816,6 +6828,11 @@ mod tests {
             art: None,
             body: None,
         });
+        scene
+    }
+    #[test]
+    fn a_revealing_far_edge_shadow_slides_its_band_up_to_rest() {
+        let mut scene = edge_shadow_scene();
         scene.reveal(1.);
         let mut worker = TreeCache::default();
         worker.prepare(&scene, 1.5).unwrap();
@@ -6878,6 +6895,45 @@ mod tests {
                 bad.len()
             );
         }
+    }
+    #[test]
+    fn a_revealing_shadow_prepared_before_the_first_pose_slides_its_edge() {
+        // Production order: the worker prepares the open state before any pose, so `parts` is empty.
+        let mut scene = edge_shadow_scene();
+        let mut worker = TreeCache::default();
+        worker.prepare(&scene, 1.5).unwrap();
+        let open_state = worker.frame.clone().unwrap();
+        let shadow = open_state.items[0].raster.as_ref().unwrap();
+        let open_shape = (shadow.stretch, shadow.pixels.width());
+        scene.prepared.insert(1.5f32.to_bits(), open_state);
+        let mut cache = TreeCache::default();
+        let (mut frames, mut slow) = (vec![], vec![]);
+        // From 0.2 up: under EDGE_MIN_REVEALED (84 px) a narrow shadow is rastered directly.
+        let up = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+        let poses = up
+            .iter()
+            .map(|p| (*p, true))
+            .chain(up.iter().rev().map(|p| (*p, false)));
+        for (progress, open) in poses {
+            scene.panel_offset(progress, open);
+            let before = crate::SHADOW_RASTER_COUNT.get();
+            cache.prepare(&scene, 1.5).unwrap();
+            frames.push(crate::SHADOW_RASTER_COUNT.get() - before);
+            let items = &cache.frame.as_ref().unwrap().items;
+            if !items.iter().any(|item| item.id.ends_with("/edge")) {
+                slow.push((progress, open));
+            }
+        }
+        // The first pose builds the edge once; every later slide frame, both ways, builds no shadow.
+        assert!(
+            frames[1..].iter().all(|n| *n == 0),
+            "shadow rasters per frame {frames:?}"
+        );
+        assert!(
+            slow.is_empty(),
+            "poses drawing the shadow the slow way: {slow:?}"
+        );
+        assert_eq!(open_shape, (None, 1590), "the revealing shadow stays 1:1");
     }
     #[test]
     fn a_revealing_edge_band_draws_the_art_past_the_body_whole() {
