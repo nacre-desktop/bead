@@ -1012,10 +1012,14 @@ impl App {
                         continue;
                     }
                     let surface = &self.surfaces[i];
+                    let stages = install_stages(self.processing_panel);
+                    let prepare = bead_core::profile::Busy::new(stages[0]);
                     self.renderer
                         .prepare_on_ui(scene, surface.scale120 as f32 / 120.)?;
+                    drop(prepare);
                     #[cfg(feature = "native-gl")]
                     if let Some(gl) = &surface.gl {
+                        let _upload = bead_core::profile::Busy::new(stages[1]);
                         let transport = self.gl.as_ref().ok_or("missing shared GL context")?;
                         let (w, h, _, _) =
                             buffer_dimensions(surface.width, surface.height, surface.scale120)?;
@@ -1028,6 +1032,7 @@ impl App {
                     }
                     #[cfg(feature = "wgpu")]
                     if let Some(gpu) = &surface.gpu {
+                        let _upload = bead_core::profile::Busy::new(stages[1]);
                         let device = &self
                             .gpu
                             .as_ref()
@@ -1349,9 +1354,26 @@ impl App {
     }
 }
 
+/// B0474: `MAIN_BUSY` names for installing a staged scene on the main thread: the renderer's
+/// prepare (adopt the worker's frame, or build it here), then its GPU upload.
+fn install_stages(panel: bool) -> [&'static str; 2] {
+    if panel {
+        ["panel_prepare", "panel_upload"]
+    } else {
+        ["ui_prepare", "ui_upload"]
+    }
+}
+
 #[cfg(test)]
 mod panel_event_routing_tests {
     use super::*;
+
+    #[test]
+    fn a_scene_install_names_its_prepare_and_upload_in_main_busy() {
+        // B0474: a panel's install splits out of `panel_ui:<event>`, a bar's out of `ui:<event>`.
+        assert_eq!(install_stages(true), ["panel_prepare", "panel_upload"]);
+        assert_eq!(install_stages(false), ["ui_prepare", "ui_upload"]);
+    }
     use std::collections::BTreeMap;
 
     #[test]
