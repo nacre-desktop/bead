@@ -1191,11 +1191,7 @@ impl App {
         let force_draw = matches!(
             &event,
             UiEvent::Relayout | UiEvent::PanelVisibility(_) | UiEvent::ResourcesPrepared(Ok(()))
-        ) || (matches!(&event, UiEvent::Worker(_))
-            && self
-                .surfaces
-                .iter()
-                .any(|s| s.companion && s.scale_relayout_pending));
+        );
         self.processing_panel = true;
         self.options.bar = false;
         self.options.panel = true;
