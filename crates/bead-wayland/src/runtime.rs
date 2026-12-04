@@ -1513,6 +1513,7 @@ impl App {
             return;
         }
         let _span = bead_core::profile::Span::new("wallpaper_stage_buffer");
+        let _busy = bead_core::profile::Busy::new("wallpaper_stage");
         let staged = if let Ok(index) = prepare_wallpaper_buffer(
             &mut surface.pool,
             &mut surface.buffers,

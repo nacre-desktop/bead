@@ -68,6 +68,22 @@ pub fn process_cpu_ns() -> u64 {
 pub fn thread_cpu_ns() -> u64 {
     clock(libc::CLOCK_THREAD_CPUTIME_ID)
 }
+/// The process's resident bytes (`/proc/self/statm`), if readable.
+pub fn resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: plain libc call.
+    Some(pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64)
+}
+/// B0475: the run-queue wait (ns) in a `schedstat` line: runnable, but not on a CPU.
+fn schedstat_wait(line: &[u8]) -> Option<u64> {
+    std::str::from_utf8(line)
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
 pub struct Span {
     stage: &'static str,
     start: Option<(u64, u64)>,
@@ -164,6 +180,9 @@ struct BusyState {
     totals: Vec<(std::borrow::Cow<'static, str>, u64, u64, u32)>,
     last_cpu: u64,
     last_print: u64,
+    /// The thread's schedstat file (opened once; `Some(None)` where there is none) and its last wait.
+    schedstat: Option<Option<std::fs::File>>,
+    last_wait: Option<u64>,
 }
 thread_local! {
     static BUSY: std::cell::RefCell<BusyState> = Default::default();
@@ -254,6 +273,17 @@ pub fn busy_iteration() {
     let cpu = thread_cpu_ns();
     BUSY.with(|b| {
         let mut b = b.borrow_mut();
+        // One pread per iteration: the wait since the last one, wake-up latency included.
+        let wait = b
+            .schedstat
+            .get_or_insert_with(|| std::fs::File::open("/proc/thread-self/schedstat").ok())
+            .as_ref()
+            .and_then(|file| {
+                let mut line = [0u8; 64];
+                let n = std::os::unix::fs::FileExt::read_at(file, &mut line, 0).ok()?;
+                schedstat_wait(&line[..n])
+            });
+        let previous_wait = std::mem::replace(&mut b.last_wait, wait);
         let previous = std::mem::replace(&mut b.last_cpu, cpu);
         let spent = cpu.saturating_sub(previous);
         let wall: u64 = b.totals.iter().map(|t| t.1).sum();
@@ -269,8 +299,12 @@ pub fn busy_iteration() {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
+            let runq = wait
+                .zip(previous_wait)
+                .map(|(w, p)| format!(" runq_wait_ms={:.2}", w.saturating_sub(p) as f64 / 1e6))
+                .unwrap_or_default();
             println!(
-                "MAIN_BUSY monotonic_ns={} cpu_ms={:.2} attributed_wall_ms={:.2} other_cpu_ms={:.2} stages={stages}",
+                "MAIN_BUSY monotonic_ns={} cpu_ms={:.2} attributed_wall_ms={:.2} other_cpu_ms={:.2} stages={stages}{runq}",
                 now,
                 spent as f64 / 1e6,
                 wall as f64 / 1e6,
@@ -366,7 +400,12 @@ pub fn variant_name(value: &dyn std::fmt::Debug) -> String {
 }
 #[cfg(test)]
 mod tests {
-    use super::{BUSY_LIVE_NS, Phase, busy_prints, take_phases, thread_cpu_ns};
+    use super::{BUSY_LIVE_NS, Phase, busy_prints, schedstat_wait, take_phases, thread_cpu_ns};
+    #[test]
+    fn a_schedstat_line_gives_its_run_queue_wait() {
+        assert_eq!(schedstat_wait(b"5821000 1250000 42\n"), Some(1_250_000));
+        assert_eq!(schedstat_wait(b""), None);
+    }
     #[test]
     fn phases_add_thread_cpu_to_their_slot_and_reset_when_taken() {
         take_phases();

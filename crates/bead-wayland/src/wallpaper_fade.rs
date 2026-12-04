@@ -1926,6 +1926,7 @@ impl App {
     /// `committed` fired with the fade's first frame, as for a cold one; only a fade that never
     /// reached it reports here, so the provider hears each revision exactly once.
     fn rest_wallpaper_fade(&mut self, index: usize) {
+        let _busy = bead_core::profile::Busy::new("fade_rest");
         let began = std::time::Instant::now();
         let name = self.wallpaper_surfaces[index].name.clone();
         let Some(run) = self.wallpaper_surfaces[index].fade.as_mut() else {
@@ -1957,12 +1958,14 @@ impl App {
         // The replaced pixels (and the provider's frame buffers) go back to the system now, as
         // for a cold finish: warm mode holds textures, not heap fragments.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        // SAFETY: plain libc call.
-        unsafe {
-            libc::malloc_trim(0);
+        {
+            let _trim = bead_core::profile::Busy::new("malloc_trim");
+            // SAFETY: plain libc call.
+            unsafe { libc::malloc_trim(0) };
         }
+        let rss_mb = bead_core::profile::resident_bytes().unwrap_or(0) as f64 / 1048576.;
         println!(
-            "WALLPAPER_FADE_FINISH output={name} ms={:.1}{}",
+            "WALLPAPER_FADE_FINISH output={name} ms={:.1}{} rss_mb={rss_mb:.1}",
             ms_since(began),
             skipped_suffix(std::mem::take(&mut self.panel_steps_skipped))
         );
@@ -2085,12 +2088,14 @@ impl App {
         }
         self.schedule_wallpaper_release_poll(name.clone());
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        // SAFETY: plain libc call; returns the freed fade copies to the system.
-        unsafe {
-            libc::malloc_trim(0);
+        {
+            let _trim = bead_core::profile::Busy::new("malloc_trim");
+            // SAFETY: plain libc call; returns the freed fade copies to the system.
+            unsafe { libc::malloc_trim(0) };
         }
+        let rss_mb = bead_core::profile::resident_bytes().unwrap_or(0) as f64 / 1048576.;
         println!(
-            "WALLPAPER_FADE_FINISH output={name} ms={:.1}{}",
+            "WALLPAPER_FADE_FINISH output={name} ms={:.1}{} rss_mb={rss_mb:.1}",
             ms_since(began),
             skipped_suffix(std::mem::take(&mut self.panel_steps_skipped))
         );
