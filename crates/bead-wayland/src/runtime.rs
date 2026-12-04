@@ -3186,6 +3186,7 @@ mod palette_barrier_tests {
             previous_rgba: None,
             palette: bead_render::Palette(Arc::new(palette.clone().into_iter().collect())),
             commit_token: token.clone(),
+            maps: None,
         };
         let pending = crate::WallpaperFrameConfirmation {
             output: "DP-1".into(),
@@ -3286,6 +3287,7 @@ mod palette_barrier_tests {
                 color,
             )]))),
             commit_token: Arc::new(revision),
+            maps: None,
         };
         let frames = [
             make_frame("DP-1", [1, 2, 3, 255], 1),

@@ -149,6 +149,9 @@ pub struct WallpaperFrame {
     pub palette: bead_render::Palette,
     /// Opaque product token keeps protocol-specific palette data paired with this raster.
     pub commit_token: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// B0480: the maps a `WallpaperFadeKind::LineToLight` fade to this frame reads
+    /// (`bead_render::fade_maps::build` on the provider's thread, for a pick); `None` fades plainly.
+    pub maps: Option<std::sync::Arc<bead_render::fade_maps::FadeMaps>>,
 }
 impl std::fmt::Debug for WallpaperFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

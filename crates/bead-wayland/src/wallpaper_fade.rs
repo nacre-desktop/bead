@@ -23,6 +23,12 @@ pub enum WallpaperFadeKind {
     Grow {
         origin: (f32, f32),
     },
+    /// B0480: Line to light ("long hold"): the old picture dims, thin bright lines of the new one's
+    /// subject are drawn corner to corner, then colour arrives by role (made for a linear 1.5 s).
+    /// It reads the frame's `maps`; without them, or when GL refuses the pass, the change is a
+    /// plain `Fade` and `WALLPAPER_FADE_FALLBACK output= reason=<no_maps|program|maps|draw>[: …]`
+    /// says why, once.
+    LineToLight,
 }
 /// Host choice of kind, duration and curve for wallpaper changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,6 +351,7 @@ pub(crate) fn transition_marker(
         match kind {
             WallpaperFadeKind::Fade => "fade",
             WallpaperFadeKind::Grow { .. } => "grow",
+            WallpaperFadeKind::LineToLight => "line_to_light",
         },
         slide.frames,
         slide.duration_ms,
@@ -386,6 +393,24 @@ pub(crate) fn warm_marker(
     )
 }
 
+/// B0480: the fader blend of a fade kind. Line to light needs the frame's maps (`clear` sets the
+/// line strength); without them it is the plain fade, with the fallback reason.
+#[cfg(feature = "native-gl")]
+pub(crate) fn fade_blend(
+    kind: WallpaperFadeKind,
+    maps: Option<&bead_render::fade_maps::FadeMaps>,
+) -> (bead_render::gl::WallpaperBlend, Option<&'static str>) {
+    use bead_render::gl::WallpaperBlend;
+    match (kind, maps) {
+        (WallpaperFadeKind::Fade, _) => (WallpaperBlend::Fade, None),
+        (WallpaperFadeKind::Grow { origin }, _) => (WallpaperBlend::Grow { origin }, None),
+        (WallpaperFadeKind::LineToLight, None) => (WallpaperBlend::Fade, Some("no_maps")),
+        (WallpaperFadeKind::LineToLight, Some(maps)) => {
+            let soft = if maps.clear { 1. } else { 0.4 };
+            (WallpaperBlend::LineToLight { soft }, None)
+        }
+    }
+}
 /// Reduced motion, a failed GL setup or no spec is a cut.
 pub(crate) fn plan_fade(
     spec: Option<WallpaperFade>,
@@ -667,6 +692,8 @@ pub(super) struct FadeRun {
     gl: bead_render::gl::Surface,
     size: (u32, u32),
     spec: WallpaperFade,
+    /// B0480: what `spec.kind` draws with for this fade (`fade_blend`, or `Fade` after a fallback).
+    blend: bead_render::gl::WallpaperBlend,
     target: Vec<u8>,
     commit: Option<(u64, std::sync::Arc<dyn std::any::Any + Send + Sync>)>,
     palette: bead_render::Palette,
@@ -1176,7 +1203,7 @@ impl App {
         read_ms: f64,
         launch: Launch,
     ) {
-        let name = frame.output.clone();
+        let (name, maps) = (frame.output.clone(), frame.maps);
         let surface = &mut self.wallpaper_surfaces[index];
         surface.staged = None;
         surface.transition = None;
@@ -1196,6 +1223,22 @@ impl App {
             f64::from(spec.duration_ms) / 1000.,
             spec.curve,
         );
+        if let Some(run) = self.wallpaper_surfaces[index].fade.as_mut() {
+            let (mut blend, fallback) = fade_blend(spec.kind, maps.as_deref());
+            let reason = match (blend, maps.as_deref()) {
+                (bead_render::gl::WallpaperBlend::LineToLight { .. }, Some(maps)) => run
+                    .fader
+                    .set_maps(maps)
+                    .err()
+                    .map(|error| error.to_string()),
+                _ => fallback.map(str::to_owned),
+            };
+            if let Some(reason) = reason {
+                eprintln!("WALLPAPER_FADE_FALLBACK output={name} reason={reason}");
+                blend = bead_render::gl::WallpaperBlend::Fade;
+            }
+            run.blend = blend;
+        }
         let drawn_at = std::time::Instant::now();
         if let Err(error) = self.fade_draw(index, 0., true) {
             self.wallpaper_gl_failed = true;
@@ -1486,6 +1529,7 @@ impl App {
             gl,
             size,
             spec,
+            blend: bead_render::gl::WallpaperBlend::Fade,
             target: Vec::new(),
             commit: None,
             palette: bead_render::Palette(Default::default()),
@@ -1712,11 +1756,14 @@ impl App {
         let run = surface.fade.as_mut().ok_or("no fade")?;
         let transport = self.gl.as_ref().ok_or("GL transport missing")?;
         transport.activate(&run.gl, run.size.0, run.size.1)?;
-        let mode = match run.spec.kind {
-            WallpaperFadeKind::Fade => bead_render::gl::WallpaperBlend::Fade,
-            WallpaperFadeKind::Grow { origin } => bead_render::gl::WallpaperBlend::Grow { origin },
-        };
-        run.fader.draw(&surface.name, blend, mode);
+        if let Err(error) = run.fader.draw(&surface.name, blend, run.blend) {
+            // B0480: this frame fell back to the plain fade, and so does the rest of the fade.
+            eprintln!(
+                "WALLPAPER_FADE_FALLBACK output={} reason={error}",
+                surface.name
+            );
+            run.blend = bead_render::gl::WallpaperBlend::Fade;
+        }
         let wl_surface = surface.layer.wl_surface();
         if first
             && let Some((provider, (revision, token))) =
@@ -2682,6 +2729,25 @@ mod tests {
             (s.len(), s[29]),
             (30, (0.5, 1.)),
             "the last step is the end"
+        );
+    }
+    #[cfg(feature = "native-gl")]
+    #[test]
+    fn line_to_light_needs_the_frames_maps_and_falls_back_to_the_plain_fade() {
+        use WallpaperFadeKind as Kind;
+        use bead_render::gl::WallpaperBlend::{Fade, Grow, LineToLight};
+        let mut maps = bead_render::fade_maps::build(&[0; 4], 1, 1, [[0; 3]; 3]).unwrap();
+        assert_eq!(fade_blend(Kind::LineToLight, None), (Fade, Some("no_maps")));
+        let line = fade_blend(Kind::LineToLight, Some(&maps));
+        assert_eq!(line, (LineToLight { soft: 0.4 }, None));
+        maps.clear = true;
+        let line = fade_blend(Kind::LineToLight, Some(&maps));
+        assert_eq!(line, (LineToLight { soft: 1. }, None));
+        assert_eq!(fade_blend(Kind::Fade, Some(&maps)), (Fade, None));
+        let origin = (0.2, 0.7);
+        assert_eq!(
+            fade_blend(Kind::Grow { origin }, None),
+            (Grow { origin }, None)
         );
     }
     #[test]

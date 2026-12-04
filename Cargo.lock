@@ -367,6 +367,7 @@ dependencies = [
  "cosmic-text",
  "femtovg",
  "fontdb",
+ "glow",
  "glutin",
  "image",
  "imgref",

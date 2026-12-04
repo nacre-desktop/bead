@@ -70,6 +70,7 @@ impl WallpaperProvider for Provider {
             previous_rgba: None,
             palette: bead_render::Palette(Arc::new([("accent".to_owned(), colour)].into())),
             commit_token: Arc::new(()),
+            maps: None,
         })
     }
     fn palette_only(&self, output: &str, revision: u64) -> bool {

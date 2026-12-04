@@ -2,6 +2,7 @@
 //! Shared native EGL context, retained subtree rasters and direct vector primitives.
 use crate::tree::{Shift, placement};
 use crate::{Damage, Rect, RenderTarget, Renderer, Result, Scene, ShmTarget};
+use glow::HasContext;
 use glutin::{
     config::{Config, ConfigTemplateBuilder},
     context::{
@@ -643,6 +644,11 @@ pub enum WallpaperBlend {
     Grow {
         origin: (f32, f32),
     },
+    /// B0480: Line to light, a raw-GL pass over the maps of `WallpaperFader::set_maps`. `soft`
+    /// scales the line art (1: clear subject, 0.4: none). femtovg paints it as `Fade`.
+    LineToLight {
+        soft: f32,
+    },
 }
 /// Textures alive in all faders and the upload thread (femtovg images and raw uploads): zero
 /// once every wallpaper GL object was released (B0317).
@@ -849,6 +855,9 @@ pub struct WallpaperFader {
     last: (f32, WallpaperBlend),
     gl: UploadGl,
     gpu: GpuTimer,
+    /// B0480: the Line to light pass, made by the first `set_maps`.
+    display: Display,
+    line: Option<Line>,
     /// Wall milliseconds of `new`: the renderer and canvas, then the two uploads (B0316).
     pub setup_ms: (f64, f64),
 }
@@ -897,6 +906,8 @@ impl WallpaperFader {
             size,
             last: (0., WallpaperBlend::Fade),
             gl: UploadGl::load(display)?,
+            display: display.clone(),
+            line: None,
             setup_ms: (began.elapsed().as_secs_f64() * 1e3, 0.),
         })
     }
@@ -926,15 +937,7 @@ impl WallpaperFader {
         let (w, h) = self.size;
         let info =
             femtovg::ImageInfo::new(flags, w as usize, h as usize, femtovg::PixelFormat::Rgba8);
-        let handle = std::num::NonZeroU32::new(texture).ok_or("texture 0")?;
-        // SAFETY: femtovg's native texture is glow's `NativeTexture(NonZeroU32)`; glow is
-        // not a direct dependency here, and transmute checks that the sizes agree.
-        let native = unsafe {
-            std::mem::transmute::<
-                std::num::NonZeroU32,
-                <femtovg::renderer::OpenGl as femtovg::Renderer>::NativeTexture,
-            >(handle)
-        };
+        let native = glow::NativeTexture(NonZeroU32::new(texture).ok_or("texture 0")?);
         match self.canvas.create_image_from_native_texture(native, info) {
             Ok(id) => Ok(Img {
                 id,
@@ -975,7 +978,9 @@ impl WallpaperFader {
             return;
         };
         match mode {
-            WallpaperBlend::Fade => canvas.fill_path(&full, &layer(to, blend)),
+            WallpaperBlend::Fade | WallpaperBlend::LineToLight { .. } => {
+                canvas.fill_path(&full, &layer(to, blend))
+            }
             WallpaperBlend::Grow { origin } => {
                 let (cx, cy) = (origin.0 * w, origin.1 * h);
                 let far = [(0., 0.), (w, 0.), (0., h), (w, h)]
@@ -996,15 +1001,139 @@ impl WallpaperFader {
             }
         }
     }
-    /// Draw the blend to the current EGL surface; the caller presents it.
-    pub fn draw(&mut self, output: &str, blend: f32, mode: WallpaperBlend) {
+    /// Draw the blend to the current EGL surface; the caller presents it. B0480: a failed Line to
+    /// light draw draws the plain fade instead and returns why.
+    pub fn draw(&mut self, output: &str, blend: f32, mode: WallpaperBlend) -> Result<()> {
         self.last = (blend, mode);
         self.gpu.begin("gpu_fade", || output.to_owned());
-        self.canvas.set_size(self.size.0, self.size.1, 1.);
-        self.canvas.set_render_target(femtovg::RenderTarget::Screen);
-        self.paint(blend, mode);
-        self.canvas.flush();
+        let lit = match mode {
+            WallpaperBlend::LineToLight { soft } => Some(self.line(true, blend, soft)),
+            _ => None,
+        };
+        if !matches!(lit, Some(Ok(()))) {
+            self.canvas.set_size(self.size.0, self.size.1, 1.);
+            self.canvas.set_render_target(femtovg::RenderTarget::Screen);
+            self.paint(blend, mode);
+            self.canvas.flush();
+        }
         self.gpu.end();
+        lit.unwrap_or(Ok(()))
+    }
+    /// B0480: upload a picked wallpaper's maps for `WallpaperBlend::LineToLight`; the context
+    /// must be current. GL state is left as it was.
+    pub fn set_maps(&mut self, maps: &crate::fade_maps::FadeMaps) -> Result<()> {
+        let cells = maps.w as usize * maps.h as usize * 4;
+        if cells == 0 || maps.m1.len() != cells || maps.m2.len() != cells {
+            return Err("maps: size mismatch".into());
+        }
+        let display = &self.display;
+        let line = self.line.get_or_insert_with(|| Line {
+            // SAFETY: the context is current; the loader gives its entry points.
+            gl: unsafe {
+                glow::Context::from_loader_function_cstr(|name| {
+                    display.get_proc_address(name).cast()
+                })
+            },
+            program: None,
+            textures: Vec::new(),
+        });
+        let gl = &line.gl;
+        // SAFETY: the context is current; each upload holds exactly its texture's texels.
+        unsafe {
+            let saved = Saved::take(gl);
+            gl.active_texture(glow::TEXTURE0);
+            count(-(line.textures.len() as isize));
+            line.textures
+                .drain(..)
+                .for_each(|texture| gl.delete_texture(texture));
+            let floats = |map: &[f32]| {
+                std::slice::from_raw_parts(map.as_ptr().cast(), std::mem::size_of_val(map))
+            };
+            let (w, h) = (maps.w as i32, maps.h as i32);
+            let map = (glow::RGBA16F as i32, glow::RGBA, glow::FLOAT, w, h);
+            let noise = (
+                glow::R8 as i32,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                NOISE.0,
+                NOISE.1,
+            );
+            for (layout, texels) in [
+                (map, floats(&maps.m1)),
+                (map, floats(&maps.m2)),
+                (noise, noise_texels()),
+            ] {
+                let (internal, format, kind, w, h) = layout;
+                let Ok(texture) = gl.create_texture() else {
+                    break;
+                };
+                count(1);
+                line.textures.push(texture);
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                for (name, value) in TEXTURE_PARAMETERS {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, name, value);
+                }
+                let texels = glow::PixelUnpackData::Slice(Some(texels));
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, internal, w, h, 0, format, kind, texels);
+            }
+            let error = gl.get_error();
+            saved.restore(gl);
+            match (line.textures.len(), error) {
+                (3, 0) => Ok(()),
+                (_, error) => Err(format!("maps: GL error {error:#x}").into()),
+            }
+        }
+    }
+    /// B0480: Line to light into the window (`screen`, as femtovg's Screen target) or the bound
+    /// framebuffer; the GL state it changes is put back for femtovg's next frame.
+    fn line(&mut self, screen: bool, blend: f32, soft: f32) -> Result<()> {
+        let (Some(from), Some(to), Some(line)) = (&self.from, &self.to, self.line.as_mut()) else {
+            return Err("draw: no images or maps".into());
+        };
+        let mut flips = [0.; 2];
+        let mut textures = Vec::with_capacity(5);
+        for (image, flip) in [from, to].into_iter().zip(&mut flips) {
+            let flags = self.canvas.image_info(image.id)?.flags();
+            *flip = f32::from(u8::from(flags.contains(femtovg::ImageFlags::FLIP_Y)));
+            textures.push(self.canvas.get_native_texture(image.id)?);
+        }
+        textures.extend_from_slice(&line.textures);
+        if textures.len() != 5 {
+            return Err("draw: no maps".into());
+        }
+        let (gl, (w, h)) = (&line.gl, (self.size.0 as i32, self.size.1 as i32));
+        // SAFETY: the fader's context is current and every name used is alive in it.
+        unsafe {
+            let saved = Saved::take(gl);
+            let compiled = match line.program {
+                Some(_) => Ok(()),
+                None => compile(gl).map(|program| line.program = Some(program)),
+            };
+            if let Some((program, uniforms, vao)) = &line.program {
+                if screen {
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                }
+                gl.viewport(0, 0, w, h);
+                CAPS.into_iter().for_each(|cap| gl.disable(cap));
+                gl.use_program(Some(*program));
+                gl.bind_vertex_array(Some(*vao));
+                for (unit, texture) in textures.into_iter().enumerate() {
+                    gl.active_texture(glow::TEXTURE0 + unit as u32);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                }
+                for (at, value) in uniforms.iter().zip([blend, soft, flips[0], flips[1]]) {
+                    gl.uniform_1_f32(at.as_ref(), value);
+                }
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            let error = gl.get_error();
+            saved.restore(gl);
+            compiled?;
+            match error {
+                0 => Ok(()),
+                error => Err(format!("draw: GL error {error:#x}").into()),
+            }
+        }
     }
     /// Make the last drawn blend the new `from` (at rest the shown image already is) and take
     /// `to`: a retarget with no jump.
@@ -1044,6 +1173,11 @@ impl WallpaperFader {
             let (blend, mode) = self.last;
             self.paint(blend, mode);
             self.canvas.flush();
+            if let WallpaperBlend::LineToLight { soft } = mode {
+                // B0480: the raw pass repaints the pose into the image's framebuffer, which the
+                // flush left bound (rows bottom-up, as FLIP_Y says); on an error the fade stays.
+                let _ = self.line(false, blend, soft);
+            }
             self.canvas.set_render_target(femtovg::RenderTarget::Screen);
             for old in [self.from.take(), self.to.take()].into_iter().flatten() {
                 self.free(old);
@@ -1068,8 +1202,178 @@ impl Drop for WallpaperFader {
         for image in [self.from.take(), self.to.take()].into_iter().flatten() {
             self.free(image);
         }
+        if let Some(line) = self.line.take() {
+            let gl = &line.gl;
+            // SAFETY: like the images, freed while the context is current.
+            unsafe {
+                if let Some((program, _, vao)) = line.program {
+                    gl.delete_program(program);
+                    gl.delete_vertex_array(vao);
+                }
+                count(-(line.textures.len() as isize));
+                line.textures
+                    .iter()
+                    .for_each(|texture| gl.delete_texture(*texture));
+            }
+        }
         self.canvas.flush();
     }
+}
+
+/// LINEAR filters and CLAMP_TO_EDGE: femtovg's defaults for ImageFlags::empty().
+const TEXTURE_PARAMETERS: [(u32, i32); 4] = [
+    (glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32),
+    (glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32),
+    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
+    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
+];
+/// B0480: the Line to light pass's GL objects (femtovg runs no custom shaders); the program is
+/// compiled on the first draw.
+struct Line {
+    gl: glow::Context,
+    program: Option<LineProgram>,
+    /// The maps (RGBA16F) and the noise (R8).
+    textures: Vec<glow::Texture>,
+}
+type LineProgram = (
+    glow::Program,
+    [Option<glow::UniformLocation>; 4],
+    glow::VertexArray,
+);
+/// B0480: the pass in this context's GLSL (ES needs highp ints for the dither); an error keeps
+/// the info logs.
+///
+/// # Safety
+/// The context is current; the program is left current.
+unsafe fn compile(gl: &glow::Context) -> Result<LineProgram> {
+    let header = match gl.version().is_embedded {
+        true => "#version 300 es\nprecision highp float;\nprecision highp int;\n",
+        false => "#version 330 core\n",
+    };
+    let fail = |log: String| format!("program: {}", log.replace('\n', " "));
+    // SAFETY: the caller's contract.
+    unsafe {
+        let program = gl.create_program().map_err(fail)?;
+        let mut log = String::new();
+        for (kind, source) in [
+            (glow::VERTEX_SHADER, include_str!("line_to_light.vert")),
+            (glow::FRAGMENT_SHADER, include_str!("line_to_light.frag")),
+        ] {
+            let shader = gl.create_shader(kind).map_err(fail)?;
+            gl.shader_source(shader, &format!("{header}{source}"));
+            gl.compile_shader(shader);
+            log += &gl.get_shader_info_log(shader);
+            gl.attach_shader(program, shader);
+            gl.delete_shader(shader); // only flagged: it goes with the program
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            log += &gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(fail(log).into());
+        }
+        gl.use_program(Some(program));
+        for (unit, name) in ["uFrom", "uTo", "uM1", "uM2", "uNoise"].iter().enumerate() {
+            gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
+        }
+        let uniforms = ["uT", "uSoft", "uFromFlip", "uToFlip"]
+            .map(|name| gl.get_uniform_location(program, name));
+        Ok((program, uniforms, gl.create_vertex_array().map_err(fail)?))
+    }
+}
+/// B0480: the GL state the Line to light pass changes, read before it and put back after
+/// (femtovg keeps its target, viewport and caps across frames): `INTS`, TEXTURE_BINDING_2D of
+/// the five units it binds, `CAPS` and VIEWPORT.
+#[derive(Debug, PartialEq)]
+struct Saved([i32; 6], [i32; 5], [bool; 5], [i32; 4]);
+const INTS: [u32; 6] = [
+    glow::CURRENT_PROGRAM,
+    glow::VERTEX_ARRAY_BINDING,
+    glow::ARRAY_BUFFER_BINDING,
+    glow::DRAW_FRAMEBUFFER_BINDING,
+    glow::UNPACK_ALIGNMENT,
+    glow::ACTIVE_TEXTURE,
+];
+const CAPS: [u32; 5] = [
+    glow::BLEND,
+    glow::CULL_FACE,
+    glow::SCISSOR_TEST,
+    glow::DEPTH_TEST,
+    glow::STENCIL_TEST,
+];
+impl Saved {
+    /// # Safety
+    /// The context is current.
+    unsafe fn take(gl: &glow::Context) -> Self {
+        // SAFETY: the caller's contract; VIEWPORT writes four values.
+        unsafe {
+            let ints = INTS.map(|name| gl.get_parameter_i32(name));
+            let units = std::array::from_fn(|unit| {
+                gl.active_texture(glow::TEXTURE0 + unit as u32);
+                gl.get_parameter_i32(glow::TEXTURE_BINDING_2D)
+            });
+            gl.active_texture(ints[5] as u32);
+            let mut viewport = [0; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            Self(ints, units, CAPS.map(|cap| gl.is_enabled(cap)), viewport)
+        }
+    }
+    /// # Safety
+    /// The context is current and the saved names are alive.
+    unsafe fn restore(&self, gl: &glow::Context) {
+        let name = |id: i32| NonZeroU32::new(id as u32);
+        let Self([program, vao, buffer, draw, unpack, active], units, caps, [x, y, w, h]) = *self;
+        // SAFETY: the caller's contract.
+        unsafe {
+            for (unit, texture) in units.into_iter().enumerate() {
+                gl.active_texture(glow::TEXTURE0 + unit as u32);
+                gl.bind_texture(glow::TEXTURE_2D, name(texture).map(glow::NativeTexture));
+            }
+            gl.active_texture(active as u32);
+            gl.use_program(name(program).map(glow::NativeProgram));
+            gl.bind_vertex_array(name(vao).map(glow::NativeVertexArray));
+            gl.bind_buffer(glow::ARRAY_BUFFER, name(buffer).map(glow::NativeBuffer));
+            for (cap, on) in CAPS.into_iter().zip(caps) {
+                if on { gl.enable(cap) } else { gl.disable(cap) }
+            }
+            gl.viewport(x, y, w, h);
+            gl.bind_framebuffer(
+                glow::DRAW_FRAMEBUFFER,
+                name(draw).map(glow::NativeFramebuffer),
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, unpack);
+        }
+    }
+}
+const NOISE: (i32, i32) = (256, 144);
+/// B0480: the preview's static noise `fbm(uv * (5, 3))` (its sin-hash value noise), baked once at
+/// texel centres so the shader runs no sin. It does not tile, so it covers the picture once
+/// (bilinear error ~1e-3, under the R8 step); with no warp the second channel is never read.
+fn noise_texels() -> &'static [u8] {
+    static TEXELS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TEXELS.get_or_init(|| {
+        #[allow(clippy::excessive_precision)] // the preview's constant as written; f32 as in GLSL
+        let hs = |x: f32, y: f32| {
+            let v = (x * 127.1 + y * 311.7).sin() * 43758.5453;
+            v - v.floor()
+        };
+        let mix = |a: f32, b: f32, t: f32| a * (1. - t) + b * t;
+        let vn = |x: f32, y: f32| {
+            let (i, j, s) = (x.floor(), y.floor(), |f: f32| f * f * (3. - 2. * f));
+            let (fx, fy) = (s(x - i), s(y - j));
+            let top = mix(hs(i, j), hs(i + 1., j), fx);
+            mix(top, mix(hs(i, j + 1.), hs(i + 1., j + 1.), fx), fy)
+        };
+        let (w, h) = (NOISE.0 as u32, NOISE.1 as u32);
+        (0..w * h)
+            .map(|n| {
+                let x = ((n % w) as f32 + 0.5) / w as f32 * 5.;
+                let y = ((n / w) as f32 + 0.5) / h as f32 * 3.;
+                let fbm = 0.6667 * vn(x, y) + 0.3333 * vn(x * 2.03 + 7.1, y * 2.03 + 7.1);
+                (fbm * 255.).round() as u8
+            })
+            .collect()
+    })
 }
 
 /// One finished upload of the worker: the pixels come back so the caller keeps them.
@@ -1166,19 +1470,12 @@ impl UploadGl {
         format: u32,
     ) -> std::result::Result<u32, String> {
         const TEXTURE_2D: u32 = 0x0DE1;
-        // LINEAR filters and CLAMP_TO_EDGE: femtovg's defaults for ImageFlags::empty().
-        const PARAMETERS: [(u32, i32); 4] = [
-            (0x2801, 0x2601),
-            (0x2800, 0x2601),
-            (0x2802, 0x812F),
-            (0x2803, 0x812F),
-        ];
         let mut texture = 0;
         // SAFETY: this thread's context is current; `data` is null or holds w*h RGBA pixels.
         let error = unsafe {
             (self.gen_textures)(1, &mut texture);
             (self.bind)(TEXTURE_2D, texture);
-            for (name, value) in PARAMETERS {
+            for (name, value) in TEXTURE_PARAMETERS {
                 (self.parameter)(TEXTURE_2D, name, value);
             }
             (self.image)(
@@ -2659,3 +2956,6 @@ mod shift_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod line_to_light_tests;
