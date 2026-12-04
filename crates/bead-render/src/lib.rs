@@ -18,6 +18,7 @@ use tiny_skia::{
 mod compact;
 pub mod damage;
 pub mod fade_maps;
+mod fade_maps_heuristic;
 #[cfg(feature = "native-gl")]
 pub mod gl;
 #[cfg(feature = "wgpu")]

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! B0480: the per-pick maps the Line to light wallpaper fade reads (`gl::WallpaperBlend::LineToLight`).
 
-/// Maps of one wallpaper, in image space (one pair serves every output). Each holds `w * h`
-/// RGBA cells, row 0 at the image top, every channel in 0..1.
+/// Maps of one output's frame (the cropped raster the fader draws; build once per output, in that
+/// output's uv). Each holds `w * h` RGBA cells, row 0 at the top, every channel in 0..1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FadeMaps {
     pub w: u32,
@@ -19,12 +19,10 @@ pub struct FadeMaps {
 /// Build the maps for a new wallpaper: `rgba` is `w * h` RGBA8 pixels (row 0 at the top) and
 /// `roles` its primary, secondary and tertiary colours (sRGB). Off the main thread, once per pick.
 ///
-/// The contract is the colour transition preview's `buildMaps3`: the picture box-downscaled to
-/// 512x288, cues per cell (sharpness, colour contrast, saturation, role match, distance from the
-/// frame's colours, a mild centre bias) giving a soft focus mask with a clear-subject test, and
-/// 256x144 maps out. Phase 2 ports that heuristic. Phase 1 (B0480) validates the input and returns
-/// constant maps with no subject, under which Line to light is a soft cross-fade with no lines.
-pub fn build(rgba: &[u8], w: u32, h: u32, _roles: [[u8; 3]; 3]) -> Result<FadeMaps, String> {
+/// The contract is the colour transition preview's `buildMaps3`, ported in `fade_maps_heuristic` (B0481):
+/// the picture box-downscaled to 512 wide, cues per cell giving a soft focus mask with a clear-subject
+/// test, and `256 x (aspect * 256 / 2)` maps out (256x144 for 16:9).
+pub fn build(rgba: &[u8], w: u32, h: u32, roles: [[u8; 3]; 3]) -> Result<FadeMaps, String> {
     let bytes = (w as usize)
         .checked_mul(h as usize)
         .and_then(|n| n.checked_mul(4));
@@ -34,14 +32,14 @@ pub fn build(rgba: &[u8], w: u32, h: u32, _roles: [[u8; 3]; 3]) -> Result<FadeMa
             rgba.len()
         ));
     }
-    let (w, h) = (256, 144);
-    let cells = (w * h) as usize;
+    let (small, pw, ph) = crate::fade_maps_heuristic::downscale(rgba, w, h)?;
+    let (m1, m2, clear) = crate::fade_maps_heuristic::build_maps(&small, pw, ph, roles)?;
     Ok(FadeMaps {
-        w,
-        h,
-        m1: [0., 0.5, 0.5, 0.5].repeat(cells),
-        m2: [0.18, 0.18, 0.18, 0.5].repeat(cells),
-        clear: false,
+        w: pw / 2,
+        h: ph / 2,
+        m1,
+        m2,
+        clear,
     })
 }
 
@@ -52,7 +50,7 @@ mod tests {
     #[test]
     fn maps_are_256x144_in_range_and_bad_input_is_an_error() {
         let roles = [[200, 80, 60], [60, 100, 220], [240, 240, 240]];
-        let maps = build(&[7; 4 * 6 * 4], 4, 6, roles).unwrap();
+        let maps = build(&[7; 16 * 9 * 4], 16, 9, roles).unwrap();
         assert_eq!((maps.w, maps.h, maps.clear), (256, 144, false));
         for map in [&maps.m1, &maps.m2] {
             assert_eq!(map.len(), 256 * 144 * 4);
