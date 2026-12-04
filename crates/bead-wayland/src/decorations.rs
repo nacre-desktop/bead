@@ -63,6 +63,10 @@ impl Jobs {
         self.flight = Some(self.generation);
         Some((self.generation, std::mem::take(&mut self.pending)))
     }
+    /// A raster job runs or waits to run.
+    fn busy(&self) -> bool {
+        self.flight.is_some() || !self.pending.is_empty()
+    }
     /// The job answered; whether its answer is still the newest sync's.
     fn finish(&mut self, generation: u64) -> bool {
         self.flight = None;
@@ -100,6 +104,12 @@ fn reveal_drawn(posed: f32, clock: Option<(f32, bool)>) -> bool {
 /// join through its close until the drawn progress reaches 0 (its art leaves the strips plain then).
 fn frame_joins(target: bool, reveal: bool, posed: f32, clock: Option<(f32, bool)>) -> bool {
     (target || reveal) && reveal_drawn(posed, clock)
+}
+/// B0477: a draw's sync keeps the shown tiles when it misses only on the variant while a
+/// background raster is under way (B0387): the palette's tiles arrive from it, not inline.
+fn keeps_shown(shown: Option<Key>, key: Key, raster_busy: bool) -> bool {
+    let shape = |k: Key| (k.viewport, k.scale120, k.engaged, k.panel);
+    raster_busy && shown.is_some_and(|shown| shape(shown) == shape(key))
 }
 /// Raster every tile into owned pixels; also runs on the background thread.
 fn raster_tiles(
@@ -140,7 +150,12 @@ impl App {
     /// `background`: a palette-driven sync rasters a missing set off the main thread (B0387); the
     /// current tiles stay until it arrives.
     pub(super) fn sync_all_decorations_in(&mut self, background: bool) -> Result<(), String> {
-        let _busy = bead_core::profile::Busy::new("decorations");
+        let stage = if background {
+            "decorations_bg"
+        } else {
+            "decorations"
+        };
+        let _busy = bead_core::profile::Busy::new(stage);
         if background {
             self.decoration_cache.queue.begin();
         }
@@ -257,6 +272,13 @@ impl App {
             .iter()
             .position(|(k, _)| *k == key)
             .map(|i| self.decoration_cache.sets.remove(i).1);
+        let shown = surface.decorations.as_ref().map(|d| d.key);
+        if !background
+            && cached.is_none()
+            && keeps_shown(shown, key, self.decoration_cache.queue.busy())
+        {
+            return Ok(());
+        }
         let specs: Vec<Decoration> = match &cached {
             Some(rasters) => rasters
                 .iter()
@@ -436,6 +458,27 @@ mod tests {
             svg: std::sync::Arc::from(svg.as_bytes()),
         };
         (vec![tile(0., 8.), tile(8., 4.)], vec![(8, 4), (4, 4)])
+    }
+    #[test]
+    fn a_draw_keeps_the_shown_tiles_while_the_palettes_raster_runs() {
+        // B0477: only a variant miss waits for the background raster; a new shape rasters inline.
+        assert!(
+            keeps_shown(Some(key(1)), key(2), true),
+            "variant only, raster under way"
+        );
+        assert!(
+            !keeps_shown(Some(key(1)), key(2), false),
+            "no raster under way"
+        );
+        assert!(!keeps_shown(None, key(2), true), "nothing shown yet");
+        let moved = Key {
+            engaged: true,
+            ..key(2)
+        };
+        assert!(
+            !keeps_shown(Some(key(1)), moved, true),
+            "the shape changed too"
+        );
     }
     #[test]
     fn raster_tiles_on_a_thread_equals_inline() {
