@@ -1955,14 +1955,8 @@ impl App {
         self.schedule_wallpaper_release_poll(name.clone());
         // Warm mode began during this fade: the thread starts now, before the next change.
         self.start_upload_thread(&name);
-        // The replaced pixels (and the provider's frame buffers) go back to the system now, as
-        // for a cold finish: warm mode holds textures, not heap fragments.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        {
-            let _trim = bead_core::profile::Busy::new("malloc_trim");
-            // SAFETY: plain libc call.
-            unsafe { libc::malloc_trim(0) };
-        }
+        // B0476: no heap trim here (3-19 ms per step, inside the next step's motion); the replaced
+        // pixels go back to the system when warm mode's release trims its runs.
         let rss_mb = bead_core::profile::resident_bytes().unwrap_or(0) as f64 / 1048576.;
         println!(
             "WALLPAPER_FADE_FINISH output={name} ms={:.1}{} rss_mb={rss_mb:.1}",
