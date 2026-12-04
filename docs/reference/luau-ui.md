@@ -91,7 +91,7 @@ ui.Group { id="group", child }
 
 ## Bindings and behavior
 
-`ui.bind(name)` creates a live binding to a declared store or computed value. `ui.alpha(role, amount)` and `ui.mix(from, to, amount)` are colour expressions whose amount may be a number, a binding or an animation marker. `ui.action(name, argument)` creates an action descriptor for `on_activate`. Hosts may declare typed defaults for values they publish; folder apps get stores for their declared services and commands automatically. Other hosts must declare published values with `Session::declare_host_stores` or the view behavior schema.
+`ui.bind(name)` creates a live binding to a declared store or computed value. `ui.alpha(role, amount)` and `ui.mix(from, to, amount)` are colour expressions whose amount may be a number, a binding or an animation marker. `ui.ink_on(fill, dark, light)` is a colour expression that resolves `fill` (a role or another colour expression) at layout and gives whichever of `dark` and `light` has the higher WCAG contrast on it, for text or icons on a fill whose lightness depends on the palette. `ui.action(name, argument)` creates an action descriptor for `on_activate`. Hosts may declare typed defaults for values they publish; folder apps get stores for their declared services and commands automatically. Other hosts must declare published values with `Session::declare_host_stores` or the view behavior schema.
 
 ```luau
 -- behavior.luau

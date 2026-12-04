@@ -45,7 +45,7 @@ fn luminance([r, g, b, _]: [u8; 4]) -> f64 {
     };
     lin(r) * 0.2126 + lin(g) * 0.7152 + lin(b) * 0.0722
 }
-fn contrast(a: [u8; 4], b: [u8; 4]) -> f64 {
+pub(crate) fn contrast(a: [u8; 4], b: [u8; 4]) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

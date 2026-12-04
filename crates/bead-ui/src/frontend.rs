@@ -224,6 +224,12 @@ return function(ui, constructors, allowed, arrayMarker)
         return {base=type(base)=="table" and base or string_arg(base,"tint base"),
             over=type(over)=="table" and over or string_arg(over,"tint over"), alpha=amount(alpha, "tint alpha")}
     end
+    -- B0479: whichever ink, dark or light, has the higher WCAG contrast on the resolved fill.
+    ui.ink_on = function(fill, dark, light)
+        return {ink_on=type(fill)=="table" and fill or string_arg(fill,"ink_on fill"),
+            dark=type(dark)=="table" and dark or string_arg(dark,"ink_on dark"),
+            light=type(light)=="table" and light or string_arg(light,"ink_on light")}
+    end
     ui.bind = function(name)
         return {__bind=string_arg(name, "bind name")}
     end

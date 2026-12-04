@@ -1803,6 +1803,17 @@ pub(super) fn color(
                 (f64::from(a[i]) * (1. - alpha) + f64::from(b[i]) * alpha).round() as u8
             }))
         }
+        // B0479: `ui.ink_on(fill, dark, light)`, the ink that reads best on the resolved fill.
+        Some(Json::Object(object)) if object.contains_key("ink_on") => {
+            let part = |key| color(object.get(key), default, palette, source);
+            let (fill, dark, light) = (part("ink_on")?, part("dark")?, part("light")?);
+            let contrast = crate::themed::contrast;
+            Ok(if contrast(dark, fill) >= contrast(light, fill) {
+                dark
+            } else {
+                light
+            })
+        }
         Some(value) => serde_json::from_value(value.clone())
             .map_err(|_| source.error("color requires a palette role or RGBA array")),
     }
@@ -2511,6 +2522,36 @@ fn joined_clip(r: Rect, edge: bead_core::Edge, margin: f32) -> Rect {
 #[cfg(test)]
 mod scrollbar_property_tests {
     use super::*;
+
+    #[test]
+    fn ink_on_picks_the_ink_with_more_contrast_on_the_resolved_fill() {
+        let palette = Palette::parse(
+            br#"{"formatVersion":1,"colours":{"night":"101418","day":"f2f0e8","ink":"141414","paper":"fafafa","red":"e0283c"}}"#,
+        )
+        .unwrap();
+        let source = Source {
+            file: "test.luau".into(),
+            line: 1,
+        };
+        let ink = |fill: Json| {
+            let expression = serde_json::json!({"ink_on": fill, "dark": "ink", "light": "paper"});
+            color(Some(&expression), [0; 4], &palette, &source).unwrap()
+        };
+        let (dark, light) = ([0x14, 0x14, 0x14, 255], [0xfa, 0xfa, 0xfa, 255]);
+        assert_eq!(
+            ink(serde_json::json!("night")),
+            light,
+            "a dark fill takes light ink"
+        );
+        assert_eq!(
+            ink(serde_json::json!("day")),
+            dark,
+            "a light fill takes dark ink"
+        );
+        // The fill resolves before the choice: 85% of the way from night to day is light.
+        let tinted = serde_json::json!({"base": "night", "over": "day", "alpha": 0.85});
+        assert_eq!(ink(tinted), dark, "a tint resolves first");
+    }
 
     #[test]
     fn scroll_bar_opt_out_is_boolean_and_defaults_on() {

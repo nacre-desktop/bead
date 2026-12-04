@@ -29,6 +29,7 @@ pub fn luau() -> String {
         ),
         ("alpha", "(string,number)->any"),
         ("tint", "(string,string,number)->any"),
+        ("ink_on", "(any,any,any)->any"),
         ("component", "(string,any,any)->any"),
         ("memo", "(string,any,any)->Node"),
         ("resolve_for_check", "(any)->any"),

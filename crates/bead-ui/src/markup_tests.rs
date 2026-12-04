@@ -2263,6 +2263,10 @@ fn sdk_brush_helpers_preserve_values_coercion_and_reject_bad_arguments() {
             "ui.tint(\"surface\", 5, \".25\")",
             serde_json::json!({"base":"surface","over":"5","alpha":0.25}),
         ),
+        (
+            "ui.ink_on(ui.tint(\"surface\", \"primary\", .5), \"ink\", \"paper\")",
+            serde_json::json!({"ink_on":{"base":"surface","over":"primary","alpha":0.5},"dark":"ink","light":"paper"}),
+        ),
     ] {
         assert_eq!(build(expression).unwrap().props["fill"], expected);
     }
@@ -2271,6 +2275,7 @@ fn sdk_brush_helpers_preserve_values_coercion_and_reject_bad_arguments() {
         "ui.alpha(\"surface\", {})",
         "ui.tint(\"surface\", false, .5)",
         "ui.tint(\"surface\", \"primary\", false)",
+        "ui.ink_on(\"surface\", false, \"paper\")",
     ] {
         let error = build(expression).unwrap_err();
         assert!(error.file.ends_with("ui/main.luau"));
