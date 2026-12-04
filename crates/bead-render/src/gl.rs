@@ -855,9 +855,7 @@ pub struct WallpaperFader {
     last: (f32, WallpaperBlend),
     gl: UploadGl,
     gpu: GpuTimer,
-    /// B0480: the Line to light pass, made by the first `set_maps`.
-    display: Display,
-    line: Option<Line>,
+    line: Line,
     /// Wall milliseconds of `new`: the renderer and canvas, then the two uploads (B0316).
     pub setup_ms: (f64, f64),
 }
@@ -906,8 +904,16 @@ impl WallpaperFader {
             size,
             last: (0., WallpaperBlend::Fade),
             gl: UploadGl::load(display)?,
-            display: display.clone(),
-            line: None,
+            line: Line {
+                // SAFETY: as the canvas's renderer above.
+                gl: unsafe {
+                    glow::Context::from_loader_function_cstr(|name| {
+                        display.get_proc_address(name).cast()
+                    })
+                },
+                program: None,
+                textures: Vec::new(),
+            },
             setup_ms: (began.elapsed().as_secs_f64() * 1e3, 0.),
         })
     }
@@ -1019,6 +1025,12 @@ impl WallpaperFader {
         self.gpu.end();
         lit.unwrap_or(Ok(()))
     }
+    /// B0480: compile the Line to light program and upload its noise ahead of a pick (a warm
+    /// prime); `line` does it on its first draw otherwise. The context must be current.
+    pub fn prepare_line(&mut self) -> Result<()> {
+        // SAFETY: the context is current.
+        unsafe { self.line.keeping("program", |line| line.prepare()) }
+    }
     /// B0480: upload a picked wallpaper's maps for `WallpaperBlend::LineToLight`; the context
     /// must be current. GL state is left as it was.
     pub fn set_maps(&mut self, maps: &crate::fade_maps::FadeMaps) -> Result<()> {
@@ -1026,69 +1038,32 @@ impl WallpaperFader {
         if cells == 0 || maps.m1.len() != cells || maps.m2.len() != cells {
             return Err("maps: size mismatch".into());
         }
-        let display = &self.display;
-        let line = self.line.get_or_insert_with(|| Line {
-            // SAFETY: the context is current; the loader gives its entry points.
-            gl: unsafe {
-                glow::Context::from_loader_function_cstr(|name| {
-                    display.get_proc_address(name).cast()
-                })
-            },
-            program: None,
-            textures: Vec::new(),
-        });
-        let gl = &line.gl;
+        let layout = (glow::RGBA16F as i32, glow::RGBA, glow::FLOAT);
+        let size = (maps.w as i32, maps.h as i32);
         // SAFETY: the context is current; each upload holds exactly its texture's texels.
         unsafe {
-            let saved = Saved::take(gl);
-            gl.active_texture(glow::TEXTURE0);
-            count(-(line.textures.len() as isize));
-            line.textures
-                .drain(..)
-                .for_each(|texture| gl.delete_texture(texture));
-            let floats = |map: &[f32]| {
-                std::slice::from_raw_parts(map.as_ptr().cast(), std::mem::size_of_val(map))
-            };
-            let (w, h) = (maps.w as i32, maps.h as i32);
-            let map = (glow::RGBA16F as i32, glow::RGBA, glow::FLOAT, w, h);
-            let noise = (
-                glow::R8 as i32,
-                glow::RED,
-                glow::UNSIGNED_BYTE,
-                NOISE.0,
-                NOISE.1,
-            );
-            for (layout, texels) in [
-                (map, floats(&maps.m1)),
-                (map, floats(&maps.m2)),
-                (noise, noise_texels()),
-            ] {
-                let (internal, format, kind, w, h) = layout;
-                let Ok(texture) = gl.create_texture() else {
-                    break;
-                };
-                count(1);
-                line.textures.push(texture);
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                for (name, value) in TEXTURE_PARAMETERS {
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, name, value);
+            self.line.keeping("maps", |line| {
+                line.prepare()?;
+                count(1 - line.textures.len() as isize);
+                for old in line.textures.drain(1..) {
+                    line.gl.delete_texture(old);
                 }
-                let texels = glow::PixelUnpackData::Slice(Some(texels));
-                gl.tex_image_2d(glow::TEXTURE_2D, 0, internal, w, h, 0, format, kind, texels);
-            }
-            let error = gl.get_error();
-            saved.restore(gl);
-            match (line.textures.len(), error) {
-                (3, 0) => Ok(()),
-                (_, error) => Err(format!("maps: GL error {error:#x}").into()),
-            }
+                for map in [&maps.m1, &maps.m2] {
+                    let texels =
+                        std::slice::from_raw_parts(map.as_ptr().cast(), size_of_val(&map[..]));
+                    let made = texture(&line.gl, layout, size, texels);
+                    line.textures
+                        .push(made.map_err(|error| format!("maps: {error}"))?);
+                }
+                Ok(())
+            })
         }
     }
     /// B0480: Line to light into the window (`screen`, as femtovg's Screen target) or the bound
     /// framebuffer; the GL state it changes is put back for femtovg's next frame.
     fn line(&mut self, screen: bool, blend: f32, soft: f32) -> Result<()> {
-        let (Some(from), Some(to), Some(line)) = (&self.from, &self.to, self.line.as_mut()) else {
-            return Err("draw: no images or maps".into());
+        let (Some(from), Some(to)) = (&self.from, &self.to) else {
+            return Err("draw: no images".into());
         };
         let mut flips = [0.; 2];
         let mut textures = Vec::with_capacity(5);
@@ -1097,19 +1072,16 @@ impl WallpaperFader {
             *flip = f32::from(u8::from(flags.contains(femtovg::ImageFlags::FLIP_Y)));
             textures.push(self.canvas.get_native_texture(image.id)?);
         }
-        textures.extend_from_slice(&line.textures);
-        if textures.len() != 5 {
-            return Err("draw: no maps".into());
-        }
-        let (gl, (w, h)) = (&line.gl, (self.size.0 as i32, self.size.1 as i32));
+        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
         // SAFETY: the fader's context is current and every name used is alive in it.
         unsafe {
-            let saved = Saved::take(gl);
-            let compiled = match line.program {
-                Some(_) => Ok(()),
-                None => compile(gl).map(|program| line.program = Some(program)),
-            };
-            if let Some((program, uniforms, vao)) = &line.program {
+            self.line.keeping("draw", |line| {
+                line.prepare()?;
+                textures.extend_from_slice(&line.textures);
+                let (Some((program, uniforms, vao)), 5) = (&line.program, textures.len()) else {
+                    return Err("draw: no maps".into());
+                };
+                let gl = &line.gl;
                 if screen {
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
                 }
@@ -1117,22 +1089,16 @@ impl WallpaperFader {
                 CAPS.into_iter().for_each(|cap| gl.disable(cap));
                 gl.use_program(Some(*program));
                 gl.bind_vertex_array(Some(*vao));
-                for (unit, texture) in textures.into_iter().enumerate() {
+                for (unit, texture) in textures.iter().enumerate() {
                     gl.active_texture(glow::TEXTURE0 + unit as u32);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
                 }
                 for (at, value) in uniforms.iter().zip([blend, soft, flips[0], flips[1]]) {
                     gl.uniform_1_f32(at.as_ref(), value);
                 }
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            }
-            let error = gl.get_error();
-            saved.restore(gl);
-            compiled?;
-            match error {
-                0 => Ok(()),
-                error => Err(format!("draw: GL error {error:#x}").into()),
-            }
+                Ok(())
+            })
         }
     }
     /// Make the last drawn blend the new `from` (at rest the shown image already is) and take
@@ -1202,19 +1168,18 @@ impl Drop for WallpaperFader {
         for image in [self.from.take(), self.to.take()].into_iter().flatten() {
             self.free(image);
         }
-        if let Some(line) = self.line.take() {
-            let gl = &line.gl;
-            // SAFETY: like the images, freed while the context is current.
-            unsafe {
-                if let Some((program, _, vao)) = line.program {
-                    gl.delete_program(program);
-                    gl.delete_vertex_array(vao);
-                }
-                count(-(line.textures.len() as isize));
-                line.textures
-                    .iter()
-                    .for_each(|texture| gl.delete_texture(*texture));
+        let gl = &self.line.gl;
+        // SAFETY: like the images, freed while the context is current.
+        unsafe {
+            if let Some((program, _, vao)) = self.line.program.take() {
+                gl.delete_program(program);
+                gl.delete_vertex_array(vao);
             }
+            count(-(self.line.textures.len() as isize));
+            self.line
+                .textures
+                .iter()
+                .for_each(|texture| gl.delete_texture(*texture));
         }
         self.canvas.flush();
     }
@@ -1227,13 +1192,68 @@ const TEXTURE_PARAMETERS: [(u32, i32); 4] = [
     (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32),
     (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32),
 ];
-/// B0480: the Line to light pass's GL objects (femtovg runs no custom shaders); the program is
-/// compiled on the first draw.
+/// B0480: the Line to light pass's GL objects (femtovg runs no custom shaders).
 struct Line {
     gl: glow::Context,
     program: Option<LineProgram>,
-    /// The maps (RGBA16F) and the noise (R8).
+    /// The noise (R8), then the maps (RGBA16F).
     textures: Vec<glow::Texture>,
+}
+impl Line {
+    /// The program and the noise unless made (context current; the caller keeps GL state).
+    unsafe fn prepare(&mut self) -> Result<()> {
+        // SAFETY: the noise holds NOISE texels.
+        unsafe {
+            if self.program.is_none() {
+                self.program = Some(compile(&self.gl)?);
+            }
+            if self.textures.is_empty() {
+                let layout = (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE);
+                let noise = texture(&self.gl, layout, NOISE, noise_texels());
+                self.textures
+                    .push(noise.map_err(|error| format!("program: {error}"))?);
+            }
+        }
+        Ok(())
+    }
+    /// `pass`, then its GL state put back; a GL error it left is a `what` error (context current).
+    unsafe fn keeping(
+        &mut self,
+        what: &str,
+        pass: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        unsafe {
+            let saved = Saved::take(&self.gl);
+            let done = pass(self);
+            let error = self.gl.get_error();
+            saved.restore(&self.gl);
+            done?;
+            match error {
+                0 => Ok(()),
+                error => Err(format!("{what}: GL error {error:#x}").into()),
+            }
+        }
+    }
+}
+/// A LINEAR, CLAMP_TO_EDGE texture of `w * h` texels on unit 0, counted live (context current).
+unsafe fn texture(
+    gl: &glow::Context,
+    (internal, format, kind): (i32, u32, u32),
+    (w, h): (i32, i32),
+    texels: &[u8],
+) -> std::result::Result<glow::Texture, String> {
+    unsafe {
+        let texture = gl.create_texture()?;
+        count(1);
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        for (name, value) in TEXTURE_PARAMETERS {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, name, value);
+        }
+        let texels = glow::PixelUnpackData::Slice(Some(texels));
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, internal, w, h, 0, format, kind, texels);
+        Ok(texture)
+    }
 }
 type LineProgram = (
     glow::Program,
@@ -1241,17 +1261,13 @@ type LineProgram = (
     glow::VertexArray,
 );
 /// B0480: the pass in this context's GLSL (ES needs highp ints for the dither); an error keeps
-/// the info logs.
-///
-/// # Safety
-/// The context is current; the program is left current.
+/// the info logs. The context is current; the program is left current.
 unsafe fn compile(gl: &glow::Context) -> Result<LineProgram> {
     let header = match gl.version().is_embedded {
         true => "#version 300 es\nprecision highp float;\nprecision highp int;\n",
         false => "#version 330 core\n",
     };
     let fail = |log: String| format!("program: {}", log.replace('\n', " "));
-    // SAFETY: the caller's contract.
     unsafe {
         let program = gl.create_program().map_err(fail)?;
         let mut log = String::new();
@@ -1273,7 +1289,7 @@ unsafe fn compile(gl: &glow::Context) -> Result<LineProgram> {
             return Err(fail(log).into());
         }
         gl.use_program(Some(program));
-        for (unit, name) in ["uFrom", "uTo", "uM1", "uM2", "uNoise"].iter().enumerate() {
+        for (unit, name) in ["uFrom", "uTo", "uNoise", "uM1", "uM2"].iter().enumerate() {
             gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
         }
         let uniforms = ["uT", "uSoft", "uFromFlip", "uToFlip"]
@@ -1281,17 +1297,14 @@ unsafe fn compile(gl: &glow::Context) -> Result<LineProgram> {
         Ok((program, uniforms, gl.create_vertex_array().map_err(fail)?))
     }
 }
-/// B0480: the GL state the Line to light pass changes, read before it and put back after
-/// (femtovg keeps its target, viewport and caps across frames): `INTS`, TEXTURE_BINDING_2D of
-/// the five units it binds, `CAPS` and VIEWPORT.
+/// B0480: what the pass changes, read before it and put back after (femtovg keeps its target,
+/// viewport and caps across frames): `INTS`, the five units' textures, `CAPS`, VIEWPORT.
 #[derive(Debug, PartialEq)]
-struct Saved([i32; 6], [i32; 5], [bool; 5], [i32; 4]);
-const INTS: [u32; 6] = [
+struct Saved([i32; 4], [i32; 5], [bool; 5], [i32; 4]);
+const INTS: [u32; 4] = [
     glow::CURRENT_PROGRAM,
     glow::VERTEX_ARRAY_BINDING,
-    glow::ARRAY_BUFFER_BINDING,
     glow::DRAW_FRAMEBUFFER_BINDING,
-    glow::UNPACK_ALIGNMENT,
     glow::ACTIVE_TEXTURE,
 ];
 const CAPS: [u32; 5] = [
@@ -1302,28 +1315,25 @@ const CAPS: [u32; 5] = [
     glow::STENCIL_TEST,
 ];
 impl Saved {
-    /// # Safety
     /// The context is current.
     unsafe fn take(gl: &glow::Context) -> Self {
-        // SAFETY: the caller's contract; VIEWPORT writes four values.
+        // SAFETY: VIEWPORT writes four values.
         unsafe {
             let ints = INTS.map(|name| gl.get_parameter_i32(name));
             let units = std::array::from_fn(|unit| {
                 gl.active_texture(glow::TEXTURE0 + unit as u32);
                 gl.get_parameter_i32(glow::TEXTURE_BINDING_2D)
             });
-            gl.active_texture(ints[5] as u32);
+            gl.active_texture(ints[3] as u32);
             let mut viewport = [0; 4];
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
             Self(ints, units, CAPS.map(|cap| gl.is_enabled(cap)), viewport)
         }
     }
-    /// # Safety
     /// The context is current and the saved names are alive.
     unsafe fn restore(&self, gl: &glow::Context) {
         let name = |id: i32| NonZeroU32::new(id as u32);
-        let Self([program, vao, buffer, draw, unpack, active], units, caps, [x, y, w, h]) = *self;
-        // SAFETY: the caller's contract.
+        let Self([program, vao, draw, active], units, caps, [x, y, w, h]) = *self;
         unsafe {
             for (unit, texture) in units.into_iter().enumerate() {
                 gl.active_texture(glow::TEXTURE0 + unit as u32);
@@ -1332,7 +1342,6 @@ impl Saved {
             gl.active_texture(active as u32);
             gl.use_program(name(program).map(glow::NativeProgram));
             gl.bind_vertex_array(name(vao).map(glow::NativeVertexArray));
-            gl.bind_buffer(glow::ARRAY_BUFFER, name(buffer).map(glow::NativeBuffer));
             for (cap, on) in CAPS.into_iter().zip(caps) {
                 if on { gl.enable(cap) } else { gl.disable(cap) }
             }
@@ -1341,7 +1350,6 @@ impl Saved {
                 glow::DRAW_FRAMEBUFFER,
                 name(draw).map(glow::NativeFramebuffer),
             );
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, unpack);
         }
     }
 }

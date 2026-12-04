@@ -25,9 +25,8 @@ pub enum WallpaperFadeKind {
     },
     /// B0480: Line to light ("long hold"): the old picture dims, thin bright lines of the new one's
     /// subject are drawn corner to corner, then colour arrives by role (made for a linear 1.5 s).
-    /// It reads the frame's `maps`; without them, or when GL refuses the pass, the change is a
-    /// plain `Fade` and `WALLPAPER_FADE_FALLBACK output= reason=<no_maps|program|maps|draw>[: …]`
-    /// says why, once.
+    /// Without the frame's `maps`, or when GL refuses the pass, it is a plain `Fade` and one
+    /// `WALLPAPER_FADE_FALLBACK output= reason=<no_maps|program|maps|draw>[: …]` says why.
     LineToLight,
 }
 /// Host choice of kind, duration and curve for wallpaper changes.
@@ -521,12 +520,13 @@ pub(crate) fn prime_marker(
     upload_wait_ms: f64,
     prepare_wait_ms: f64,
     (copy_ms, run_ms, turn_max_ms): (f64, f64, f64),
-    (surface_ms, canvas_ms): (f64, f64),
+    (surface_ms, canvas_ms, line_ms): (f64, f64, f64),
 ) -> String {
     format!(
         "WALLPAPER_WARM_PRIME output={output} ms={ms:.1} upload_wait_ms={upload_wait_ms:.1} \
          prepare_wait_ms={prepare_wait_ms:.1} copy_ms={copy_ms:.1} run_ms={run_ms:.1} \
-         turn_max_ms={turn_max_ms:.1} surface_ms={surface_ms:.1} canvas_ms={canvas_ms:.1}"
+         turn_max_ms={turn_max_ms:.1} surface_ms={surface_ms:.1} canvas_ms={canvas_ms:.1} \
+         line_ms={line_ms:.1}"
     )
 }
 /// B0325: the shown image of an output without a run is on the upload thread; its resting run is
@@ -1717,8 +1717,16 @@ impl App {
                 if let Some(thread) = &self.warm.upload {
                     thread.uploader.adopt(texture);
                 }
+                // B0480: Line to light compiles here, as the Strand opens, not on the first pick.
+                let lined = std::time::Instant::now();
+                if let Err(error) = run.fader.prepare_line() {
+                    eprintln!(
+                        "WALLPAPER_FADE_FALLBACK output={} reason={error}",
+                        prime.name
+                    );
+                }
                 (run.resting, run.done) = (true, true);
-                let split = (run.setup.surface, run.setup.canvas);
+                let split = (run.setup.surface, run.setup.canvas, ms_since(lined));
                 self.wallpaper_surfaces[index].fade = Some(run);
                 let turn = ms_since(began);
                 let parts = (prime.copy_ms, run_ms, prime.turn_max_ms.max(turn));
@@ -2629,10 +2637,10 @@ mod tests {
                 5.67,
                 81.26,
                 (0.04, 3.12, 4.96),
-                (2.06, 0.94)
+                (2.06, 0.94, 7.26)
             ),
             "WALLPAPER_WARM_PRIME output=eDP-1 ms=12.3 upload_wait_ms=5.7 prepare_wait_ms=81.3 \
-             copy_ms=0.0 run_ms=3.1 turn_max_ms=5.0 surface_ms=2.1 canvas_ms=0.9"
+             copy_ms=0.0 run_ms=3.1 turn_max_ms=5.0 surface_ms=2.1 canvas_ms=0.9 line_ms=7.3"
         );
     }
     #[test]

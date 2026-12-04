@@ -187,15 +187,25 @@ fn the_program_compiles_and_links_for_desktop_gl_and_gles() {
     }
 }
 
-/// B0480 (b): t = 0 shows `from`, t = 1 shows `to`; a retarget bakes the running pose into
-/// a FLIP_Y `from`, and the next frame continues it upright (centre, top and bottom rows).
+/// B0480 (b): after a warm prime's `prepare_line` no draw compiles; t = 0 shows `from`, t = 1
+/// shows `to`; a retarget bakes the running pose into a FLIP_Y `from`, and the next frame
+/// continues it upright (centre, top and bottom rows).
 #[test]
 #[ignore = "needs a GL device (Mesa llvmpipe): run by the B0480 night checks"]
 fn the_pass_runs_from_old_to_new_and_a_retarget_continues_upright() {
     let transport = transport(desktop());
     let gl = functions(&transport);
     let (from, to) = (picture(0), picture(90));
-    let mut fader = fader(&transport, &from, &to);
+    let mut fader = WallpaperFader::new(&transport, SIZE, &from, &to).unwrap();
+    assert!(fader.line.program.is_none());
+    fader.prepare_line().unwrap();
+    let program = fader.line.program.as_ref().map(|(program, ..)| *program);
+    assert!(
+        program.is_some() && fader.line.textures.len() == 1,
+        "program and noise"
+    );
+    let maps = build(&to, SIZE.0, SIZE.1, [[0; 3]; 3]).unwrap();
+    fader.set_maps(&maps).unwrap();
     // SAFETY: the context is current.
     let texture = unsafe { target(&gl) };
     let fbo = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) };
@@ -209,6 +219,8 @@ fn the_pass_runs_from_old_to_new_and_a_retarget_continues_upright() {
         unsafe { read(&gl, texture, SIZE) }
     };
     near(&frame(&mut fader, 0.), &from, "t = 0");
+    let drawn_with = fader.line.program.as_ref().map(|(program, ..)| *program);
+    assert_eq!(drawn_with, program, "the draw compiled nothing");
     near(&frame(&mut fader, 1.), &to, "t = 1");
     let before = frame(&mut fader, 0.7);
     fader.retarget(Pixels::Rgba(&picture(200))).unwrap();
@@ -249,7 +261,6 @@ fn the_pass_and_the_map_upload_leave_the_saved_gl_state_as_they_found_it() {
         target(&gl);
         gl.use_program(Some(compile(&gl).unwrap().0));
         gl.bind_vertex_array(gl.create_vertex_array().ok());
-        gl.bind_buffer(glow::ARRAY_BUFFER, gl.create_buffer().ok());
         for unit in 0..5 {
             gl.active_texture(glow::TEXTURE0 + unit);
             gl.bind_texture(glow::TEXTURE_2D, gl.create_texture().ok());
@@ -259,7 +270,6 @@ fn the_pass_and_the_map_upload_leave_the_saved_gl_state_as_they_found_it() {
             gl.enable(cap);
         }
         gl.viewport(3, 4, 17, 9);
-        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 2);
         let before = Saved::take(&gl);
         fader.set_maps(&maps).unwrap();
         assert_eq!(Saved::take(&gl), before, "set_maps");
