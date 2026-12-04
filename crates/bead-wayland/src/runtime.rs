@@ -1499,17 +1499,25 @@ impl App {
         else {
             return;
         };
+        #[cfg(feature = "native-gl")]
+        let palette_only = self
+            .palette_only_shown(&self.wallpaper_pending_frames[frame_index])
+            .is_some();
+        #[cfg(not(feature = "native-gl"))]
+        let palette_only = false;
         let (frames, surfaces) = (&self.wallpaper_pending_frames, &mut self.wallpaper_surfaces);
         let frame = &frames[frame_index];
         let surface = &mut surfaces[surface_index];
-        if frame.revision == 0
-            || surface.transition.is_some()
-            || surface
+        if !stage_wanted(
+            frame.revision,
+            surface.transition.is_some(),
+            surface
                 .palette
                 .as_ref()
-                .is_some_and(|palette| palette.0 == frame.palette.0)
-            || (surface.width, surface.height) != (frame.width, frame.height)
-        {
+                .is_some_and(|palette| palette.0 == frame.palette.0),
+            (surface.width, surface.height) == (frame.width, frame.height),
+            palette_only,
+        ) {
             return;
         }
         let _span = bead_core::profile::Span::new("wallpaper_stage_buffer");
@@ -2735,6 +2743,20 @@ pub(super) struct WallpaperBufferTarget<'a> {
     pub(super) feedback: Option<(&'a WpPresentation, &'a QueueHandle<App>, u64)>,
 }
 
+/// Whether a staged frame gets its SHM buffer built ahead of its confirmation. B0478: not a
+/// palette-only frame its output adopts (the daemon's confirmation of the pixels a fade already
+/// shows): it is never attached, and the copy cost ~8 ms per output mid-fade. The buffer is only a
+/// head start: an attach without it builds one from the frame's pixels.
+fn stage_wanted(
+    revision: u64,
+    transition: bool,
+    same_palette: bool,
+    same_size: bool,
+    palette_only: bool,
+) -> bool {
+    revision != 0 && !transition && !same_palette && same_size && !palette_only
+}
+
 fn prepare_wallpaper_buffer(
     pool: &mut SlotPool,
     buffers: &mut Vec<smithay_client_toolkit::shm::slot::Buffer>,
@@ -2937,22 +2959,27 @@ mod slot_tests {
     #[test]
     #[ignore]
     fn shm_write_timing() {
-        const LEN: usize = 2880 * 1800 * 4;
+        // B0478: a 2880x1800 and a 3440x1440 output.
+        for len in [2880 * 1800 * 4, 3440 * 1440 * 4] {
+            shm_write_timing_at(len);
+        }
+    }
+    fn shm_write_timing_at(len: usize) {
         let ms = |began: std::time::Instant| began.elapsed().as_secs_f64() * 1e3;
         // SAFETY: plain libc calls on a fresh memfd this test owns; `unmap` ends each mapping.
         let fresh_shm = || unsafe {
             let fd = libc::memfd_create(c"bead-b0403".as_ptr(), 0);
-            assert!(fd >= 0 && libc::ftruncate(fd, LEN as i64) == 0);
+            assert!(fd >= 0 && libc::ftruncate(fd, len as i64) == 0);
             let prot = libc::PROT_READ | libc::PROT_WRITE;
-            let map = libc::mmap(std::ptr::null_mut(), LEN, prot, libc::MAP_SHARED, fd, 0);
+            let map = libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, fd, 0);
             libc::close(fd);
             assert_ne!(map, libc::MAP_FAILED);
-            std::slice::from_raw_parts_mut(map.cast::<u8>(), LEN)
+            std::slice::from_raw_parts_mut(map.cast::<u8>(), len)
         };
         // SAFETY: a mapping of `fresh_shm`, not used afterwards.
-        let unmap = |bytes: &mut [u8]| unsafe { libc::munmap(bytes.as_mut_ptr().cast(), LEN) };
-        let source = vec![7u8; LEN];
-        let mut line = format!("B0403_TIMING bytes={LEN}");
+        let unmap = |bytes: &mut [u8]| unsafe { libc::munmap(bytes.as_mut_ptr().cast(), len) };
+        let source = vec![7u8; len];
+        let mut line = format!("B0403_TIMING bytes={len}");
         for pass in 0..3 {
             let (copied, swizzled) = (fresh_shm(), fresh_shm());
             let began = std::time::Instant::now();
@@ -3021,9 +3048,32 @@ mod palette_barrier_tests {
     use super::{
         PendingPalette, StagedWallpaperBuffer, aborted_palette_retry_outputs,
         accepted_palette_waits_for_confirmation, frame_interval_from_refresh_millihz,
-        frame_is_unconfirmed, has_unconfirmed_palette_frame, wallpaper_palette_group_ready,
+        frame_is_unconfirmed, has_unconfirmed_palette_frame, stage_wanted,
+        wallpaper_palette_group_ready,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn a_staged_palette_only_frame_builds_no_shm_buffer() {
+        // B0478: the daemon's confirmation of the pixels a fade shows: a new revision and
+        // palette at the output's size, which the provider calls palette-only.
+        assert!(
+            !stage_wanted(7, false, false, true, true),
+            "palette-only: never attached"
+        );
+        assert!(
+            stage_wanted(7, false, false, true, false),
+            "a real change is staged"
+        );
+        assert!(
+            !stage_wanted(7, false, true, true, false),
+            "an unchanged palette is not"
+        );
+        assert!(
+            !stage_wanted(7, true, false, true, false),
+            "nor a frame during a transition"
+        );
+    }
 
     #[test]
     fn output_refresh_millihertz_maps_to_deadline_period() {

@@ -748,6 +748,27 @@ impl App {
         route != TweenRoute::Fence
     }
 
+    /// B0341: the index of the frame's output when the provider calls the frame palette-only and
+    /// the output adopts it (`adopts_palette_only`). B0478: such a frame's pixels are never
+    /// attached, so a staged one builds no SHM buffer.
+    pub(super) fn palette_only_shown(&self, frame: &WallpaperFrame) -> Option<usize> {
+        let provider = self.options.wallpaper.as_ref()?;
+        let index = self
+            .wallpaper_surfaces
+            .iter()
+            .position(|s| s.name == frame.output)?;
+        let surface = &self.wallpaper_surfaces[index];
+        let run = surface.fade.as_ref();
+        adopts_palette_only(
+            surface.revision,
+            (surface.width, surface.height) == (frame.width, frame.height),
+            surface.transition.is_some(),
+            run.map(|run| (run.resting, run.upload.is_some(), run.commit.is_some())),
+        )
+        .then_some(index)
+        .filter(|_| provider.palette_only(&frame.output, frame.revision))
+    }
+
     /// B0327: a frame the provider calls palette-only keeps the shown pixels and eases the palette
     /// on the timer (no fade run exists to drive it). The revision is `uploaded` and `committed`
     /// as a cut of identical pixels would. B0341: a fade running toward these pixels (first frame
@@ -759,30 +780,13 @@ impl App {
         frame: &WallpaperFrame,
         key: &PaletteMap,
     ) -> bool {
-        let Some(provider) = self.options.wallpaper.clone() else {
+        let (Some(provider), Some(index)) = (
+            self.options.wallpaper.clone(),
+            self.palette_only_shown(frame),
+        ) else {
             return false;
         };
         let output = frame.output.as_str();
-        let Some(index) = self
-            .wallpaper_surfaces
-            .iter()
-            .position(|s| s.name == output)
-        else {
-            return false;
-        };
-        let surface = &self.wallpaper_surfaces[index];
-        let shown = adopts_palette_only(
-            surface.revision,
-            (surface.width, surface.height) == (frame.width, frame.height),
-            surface.transition.is_some(),
-            surface
-                .fade
-                .as_ref()
-                .map(|run| (run.resting, run.upload.is_some(), run.commit.is_some())),
-        );
-        if !shown || !provider.palette_only(output, frame.revision) {
-            return false;
-        }
         let spec = plan_fade(
             provider.fade(output).or(self.options.wallpaper_fade),
             bead_core::animation::reduced_motion(),
