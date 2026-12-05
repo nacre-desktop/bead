@@ -1,5 +1,6 @@
 // B0480: "LtL Long hold (preview round 3+)" from the colour transition preview as is, but for baked noise, an integer
 // dither, output-sized textures (no cover-fit), bottom-up flips and no colour lines. The version header is prepended at runtime.
+// B0485: the same four softer constants as line_to_light.frag, so the comparison stays like for like.
 uniform sampler2D uFrom, uTo, uM1, uM2, uNoise;  // uM1 = focus F, subject order Ts, distance Do, background order Tb; uM2 = role tint rgb, colour order Tc
 uniform float uT, uSoft, uFromFlip, uToFlip;     // uSoft: 1 = clear subject, lower = no clear subject (lines toned down); flip 1 = rows bottom-up
 in vec2 vUv;
@@ -35,7 +36,7 @@ void main() {
   float nz = texture(uNoise, uvT).r - 0.5;   // smooth static noise: bends fronts, never moves on its own
   vec4 m1 = bic(uM1, uvT), m2 = bic(uM2, uvT);
   float F = clamp(m1.r, 0.0, 1.0), Tb = m1.a, Tc = m2.a;
-  vec3 tint = m2.rgb, glow = mix(tint / max(max(tint.r, max(tint.g, tint.b)), 0.05), vec3(1.0), 0.25);
+  vec3 tint = m2.rgb, glow = mix(tint / max(max(tint.r, max(tint.g, tint.b)), 0.05), vec3(1.0), 0.10);
   // Thin bright lines drawn corner to corner on a near-black subject; colour waits until the drawing is done.
   vec3 b = toLin(to(uvT));
   float zone = smoothstep(0.1, 0.6, F), Al = 0.02 + 0.15 * (uvT.x + uvT.y);
@@ -44,7 +45,7 @@ void main() {
   float Ab = 0.58 + 0.30 * Tb + 0.04 * nz, rB = smoothstep(Ab - 0.10, Ab + 0.10, t);
   float r = mix(rB, rS, F);
   vec3 a2 = a * (1.0 - smoothstep(0.0, 0.2, t) * (0.50 + 0.40 * zone));
-  vec3 col = mix(a2, b, r) + tint * 4.0 * r * (1.0 - r) * 0.2;
-  col += glow * lineArt(uvT, px * 0.9) * zone * uSoft * aL * (1.1 + 1.6 * head) * (1.0 - r);
+  vec3 col = mix(a2, b, r) + tint * 4.0 * r * (1.0 - r) * 0.10;
+  col += glow * lineArt(uvT, px * 0.9) * zone * uSoft * aL * (0.88 + 0.70 * head) * (1.0 - r);
   outColor = vec4(toSrgb(clamp(col, 0.0, 1.0)) + (dither(uvec2(gl_FragCoord.xy)) - 0.5) / 255.0, 1.0);   // dither against banding in the wide soft fronts
 }

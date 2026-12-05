@@ -3,6 +3,7 @@
 // B0483: the same look for less work: the maps' bicubic B-spline comes pre-sampled finer (fade_maps::UPSAMPLE), so one
 // bilinear tap each; F and Tb alone in an RG map; no work whose result is exactly 0 (lines outside zone, aL and 1 - r; the
 // old picture where r = 1; the new one where r = 0).
+// B0485: softer after a live review: line gain 0.88, tip flash 0.70, line whiteness 0.10, edge glow 0.10 (B0480: 1.1, 1.6, 0.25, 0.2).
 uniform sampler2D uFrom, uTo, uM1, uM2, uNoise;  // uM1 = focus F, background order Tb (RG); uM2 = role tint rgb, colour order Tc
 uniform float uT, uSoft, uFromFlip, uToFlip;     // uSoft: 1 = clear subject, lower = no clear subject (lines toned down); flip 1 = rows bottom-up
 in vec2 vUv;
@@ -40,11 +41,11 @@ void main() {
   vec3 col = vec3(0.0);                      // b, read only where it shows
   if (r > 0.0) col = toLin(to(uvT));
   if (r < 1.0) {
-    vec3 tint = m2.rgb, glow = mix(tint / max(max(tint.r, max(tint.g, tint.b)), 0.05), vec3(1.0), 0.25);
+    vec3 tint = m2.rgb, glow = mix(tint / max(max(tint.r, max(tint.g, tint.b)), 0.05), vec3(1.0), 0.10);
     vec3 a = toLin(textureLod(uFrom, uvF, 0.0).rgb);
     vec3 a2 = a * (1.0 - smoothstep(0.0, 0.2, t) * (0.50 + 0.40 * zone));
-    col = mix(a2, col, r) + tint * 4.0 * r * (1.0 - r) * 0.2;
-    if (zone > 0.0 && aL > 0.0) col += glow * lineArt(uvT, px * 0.9) * zone * uSoft * aL * (1.1 + 1.6 * head) * (1.0 - r);
+    col = mix(a2, col, r) + tint * 4.0 * r * (1.0 - r) * 0.10;
+    if (zone > 0.0 && aL > 0.0) col += glow * lineArt(uvT, px * 0.9) * zone * uSoft * aL * (0.88 + 0.70 * head) * (1.0 - r);
   }
   outColor = vec4(toSrgb(clamp(col, 0.0, 1.0)) + (dither(uvec2(gl_FragCoord.xy)) - 0.5) / 255.0, 1.0);   // dither against banding in the wide soft fronts
 }
