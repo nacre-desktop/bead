@@ -9,6 +9,27 @@ fn clamp(x: f64, a: f64, b: f64) -> f64 {
     b.min(a.max(x))
 }
 
+/// f32 storage widened back to a JS number.
+fn up(v: f32) -> f64 {
+    v as f64
+}
+
+/// A Float32Array filled from `f(cell)`.
+fn vf(n: usize, f: impl Fn(usize) -> f64) -> Vec<f32> {
+    (0..n).map(|c| f(c) as f32).collect()
+}
+
+/// A 0/1 Float32Array.
+fn on(it: impl Iterator<Item = bool>) -> Vec<f32> {
+    it.map(|b| b as u8 as f32).collect()
+}
+
+fn apply(a: &mut [f32], f: impl Fn(f64) -> f64) {
+    for v in a {
+        *v = f(up(*v)) as f32;
+    }
+}
+
 fn lin(c: f64) -> f64 {
     let c = c / 255.0;
     if c <= 0.04045 {
@@ -36,27 +57,16 @@ fn d2(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 fn dt(seed: &[u8], w: usize, h: usize) -> Vec<f32> {
-    let mut d: Vec<f32> = seed
-        .iter()
-        .map(|&s| if s != 0 { 0.0 } else { 1e9 })
-        .collect();
-    let nb: [(isize, isize, f64); 4] =
-        [(-1, 0, 1.0), (0, -1, 1.0), (-1, -1, 1.414), (1, -1, 1.414)];
+    let mut d: Vec<f32> = seed.iter().map(|&s| 1e9 * (s == 0) as u8 as f32).collect();
+    let (wi, hi) = (w as isize, h as isize);
     for fw in [1isize, -1] {
-        let (ys, xs): (Vec<usize>, Vec<usize>) = if fw == 1 {
-            ((0..h).collect(), (0..w).collect())
-        } else {
-            ((0..h).rev().collect(), (0..w).rev().collect())
-        };
-        for &y in &ys {
-            for &x in &xs {
-                let c = y * w + x;
-                for &(ox, oy, wt) in &nb {
-                    let (nx, ny) = (x as isize + fw * ox, y as isize + fw * oy);
-                    if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
-                        continue;
-                    }
-                    d[c] = (d[c] as f64).min(d[ny as usize * w + nx as usize] as f64 + wt) as f32;
+        for i in 0..w * h {
+            let c = if fw > 0 { i } else { w * h - 1 - i };
+            let (x, y) = ((c % w) as isize, (c / w) as isize);
+            for (ox, oy, wt) in [(-1, 0, 1.0), (0, -1, 1.0), (-1, -1, 1.414), (1, -1, 1.414)] {
+                let (nx, ny) = (x + fw * ox, y + fw * oy);
+                if nx >= 0 && ny >= 0 && nx < wi && ny < hi {
+                    d[c] = up(d[c]).min(up(d[(ny * wi + nx) as usize]) + wt) as f32;
                 }
             }
         }
@@ -68,33 +78,24 @@ fn box3(a: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     if r < 1 {
         return a.to_vec();
     }
-    let (ri, k) = (r as isize, 1.0 / (2 * r + 1) as f64);
+    let k = 1.0 / (2 * r + 1) as f64;
+    // One running-sum pass along `lines` lines of `len` cells (cell stride `st`, line stride `ls`), edges clamped.
+    let pass = |s: &[f32], len: usize, st: usize, lines: usize, ls: usize| {
+        let mut t = vec![0f32; s.len()];
+        for o in (0..lines).map(|l| l * ls) {
+            let at = |i: usize| up(s[o + i * st]);
+            let mut acc = (-(r as isize)..=r as isize)
+                .fold(0f64, |a, i| a + at(i.clamp(0, len as isize - 1) as usize));
+            for x in 0..len {
+                t[o + x * st] = (acc * k) as f32;
+                acc += at((len - 1).min(x + r + 1)) - at(x.saturating_sub(r));
+            }
+        }
+        t
+    };
     let mut s = a.to_vec();
     for _ in 0..3 {
-        let (mut t, mut u) = (vec![0f32; a.len()], vec![0f32; a.len()]);
-        for y in 0..h {
-            let o = y * w;
-            let mut acc = 0f64;
-            for i in -ri..=ri {
-                acc += s[o + i.clamp(0, w as isize - 1) as usize] as f64;
-            }
-            for x in 0..w {
-                t[o + x] = (acc * k) as f32;
-                acc += s[o + (w - 1).min(x + r + 1)] as f64 - s[o + x.saturating_sub(r)] as f64;
-            }
-        }
-        for x in 0..w {
-            let mut acc = 0f64;
-            for i in -ri..=ri {
-                acc += t[i.clamp(0, h as isize - 1) as usize * w + x] as f64;
-            }
-            for y in 0..h {
-                u[y * w + x] = (acc * k) as f32;
-                acc += t[(h - 1).min(y + r + 1) * w + x] as f64
-                    - t[y.saturating_sub(r) * w + x] as f64;
-            }
-        }
-        s = u;
+        s = pass(&pass(&s, w, 1, h, w), h, w, w, 1);
     }
     s
 }
@@ -113,23 +114,17 @@ fn blobs(mask: &[u8], w: usize) -> (Vec<u32>, Vec<usize>) {
         while let Some(c) = stack.pop() {
             sz += 1;
             let x = c % w;
-            let mut push = |q: usize| {
+            let nb = [
+                (x > 0).then(|| c - 1),
+                (x < w - 1).then(|| c + 1),
+                (c >= w).then(|| c - w),
+                (c + w < n).then(|| c + w),
+            ];
+            for q in nb.into_iter().flatten() {
                 if mask[q] != 0 && lab[q] == 0 {
                     lab[q] = id;
                     stack.push(q);
                 }
-            };
-            if x > 0 {
-                push(c - 1);
-            }
-            if x < w - 1 {
-                push(c + 1);
-            }
-            if c >= w {
-                push(c - w);
-            }
-            if c + w < n {
-                push(c + w);
             }
         }
         sizes.push(sz);
@@ -138,20 +133,18 @@ fn blobs(mask: &[u8], w: usize) -> (Vec<u32>, Vec<usize>) {
 }
 
 /// The element at `min(len-1, floor(p*len))` of the sorted values (0 for no values, where JS gives NaN).
-fn pct(a: &[f32], p: f64) -> f32 {
+fn pct(a: &[f32], p: f64) -> f64 {
     if a.is_empty() {
         return 0.0;
     }
     let mut s = a.to_vec();
     let i = (s.len() - 1).min((p * s.len() as f64) as usize);
-    *s.select_nth_unstable_by(i, f32::total_cmp).1
+    up(*s.select_nth_unstable_by(i, f32::total_cmp).1)
 }
 
 fn norm(a: &mut [f32], p: f64) {
-    let m = (pct(a, p) as f64).max(1e-6);
-    for v in a.iter_mut() {
-        *v = (*v as f64 / m).min(1.0) as f32;
-    }
+    let m = pct(a, p).max(1e-6);
+    apply(a, |v| (v / m).min(1.0));
 }
 
 /// Pull values toward their rank among the selected cells (lower bound, equal values share a rank).
@@ -159,21 +152,17 @@ fn equalise(a: &mut [f32], sel: &[u8], mix: f64) {
     let mut s: Vec<f32> = a
         .iter()
         .zip(sel)
-        .filter(|(_, s)| **s != 0)
-        .map(|(v, _)| *v)
+        .filter(|p| *p.1 != 0)
+        .map(|p| *p.0)
         .collect();
     if s.len() < 2 {
         return;
     }
     s.sort_by(f32::total_cmp);
-    for (v, _) in a.iter_mut().zip(sel).filter(|(_, s)| **s != 0) {
+    for v in a.iter_mut().zip(sel).filter(|p| *p.1 != 0).map(|p| p.0) {
         let lo = s.partition_point(|x| *x < *v);
-        *v = (mix * lo as f64 / (s.len() - 1) as f64 + (1.0 - mix) * *v as f64) as f32;
+        *v = (mix * lo as f64 / (s.len() - 1) as f64 + (1.0 - mix) * up(*v)) as f32;
     }
-}
-
-fn f32s(a: &[u8]) -> Vec<f32> {
-    a.iter().map(|&v| v as f32).collect()
 }
 
 /// Maps for a `pw` x `ph` RGBA image (even sizes): `(m1, m2, clear)`, `(pw/2)*(ph/2)*4` f32 each, row 0 on top.
@@ -186,89 +175,62 @@ pub(crate) fn build_maps(
 ) -> Result<(Vec<f32>, Vec<f32>, bool), String> {
     let (pw, ph) = (pw as usize, ph as usize);
     if pw == 0 || ph == 0 || pw % 2 != 0 || ph % 2 != 0 || px.len() != pw * ph * 4 {
-        return Err(format!(
-            "build_maps: bad size {pw}x{ph} for {} bytes",
-            px.len()
-        ));
+        let len = px.len();
+        return Err(format!("build_maps: bad size {pw}x{ph} for {len} bytes"));
     }
     let (w, h) = (pw >> 1, ph >> 1);
     let n = w * h;
-    let lum: Vec<f32> = (0..pw * ph)
-        .map(|i| {
-            ((0.2126 * px[i * 4] as f64
-                + 0.7152 * px[i * 4 + 1] as f64
-                + 0.0722 * px[i * 4 + 2] as f64)
-                / 255.0) as f32
-        })
-        .collect();
-    let (mut l0, mut l1, mut l2, mut e, mut ch) = (
-        vec![0f32; n],
-        vec![0f32; n],
-        vec![0f32; n],
-        vec![0f32; n],
-        vec![0f32; n],
-    );
+    let p = |i: usize| px[i] as f64;
+    let lum = vf(pw * ph, |i| {
+        (0.2126 * p(i * 4) + 0.7152 * p(i * 4 + 1) + 0.0722 * p(i * 4 + 2)) / 255.0
+    });
+    let dx = |a: usize, b: usize| (up(lum[a]) - up(lum[b])).abs();
+    let xy = |c: usize| ((c % w) as f64, (c / w) as f64);
+    let [mut l0, mut l1, mut l2, mut e, mut ch] = std::array::from_fn(|_| vec![0f32; n]);
     let mut mean = [0f64; 3];
-    for y in 0..h {
-        for x in 0..w {
-            let (mut r, mut g, mut b, mut en) = (0f64, 0f64, 0f64, 0f64);
-            for j in 0..2 {
-                for i in 0..2 {
-                    let (fx, fy) = (x * 2 + i, y * 2 + j);
-                    let o = (fy * pw + fx) * 4;
-                    r += px[o] as f64;
-                    g += px[o + 1] as f64;
-                    b += px[o + 2] as f64;
-                    en += (lum[fy * pw + (pw - 1).min(fx + 1)] as f64
-                        - lum[fy * pw + fx.saturating_sub(1)] as f64)
-                        .abs()
-                        + (lum[(ph - 1).min(fy + 1) * pw + fx] as f64
-                            - lum[fy.saturating_sub(1) * pw + fx] as f64)
-                            .abs();
-                }
-            }
-            let (l, c) = (oklab(r / 4.0, g / 4.0, b / 4.0), y * w + x);
-            (l0[c], l1[c], l2[c], e[c], ch[c]) = (
-                l[0] as f32,
-                l[1] as f32,
-                l[2] as f32,
-                (en / 4.0) as f32,
-                l[1].hypot(l[2]) as f32,
-            );
-            for q in 0..3 {
-                mean[q] += l[q] / n as f64;
+    for c in 0..n {
+        let (x, y) = (c % w, c / w);
+        let (mut r, mut g, mut b, mut en) = (0f64, 0f64, 0f64, 0f64);
+        for j in 0..2 {
+            for i in 0..2 {
+                let (fx, fy) = (x * 2 + i, y * 2 + j);
+                let o = (fy * pw + fx) * 4;
+                (r, g, b) = (r + p(o), g + p(o + 1), b + p(o + 2));
+                en += dx(
+                    fy * pw + (pw - 1).min(fx + 1),
+                    fy * pw + fx.saturating_sub(1),
+                ) + dx(
+                    (ph - 1).min(fy + 1) * pw + fx,
+                    fy.saturating_sub(1) * pw + fx,
+                );
             }
         }
+        let l = oklab(r / 4.0, g / 4.0, b / 4.0);
+        (l0[c], l1[c], l2[c]) = (l[0] as f32, l[1] as f32, l[2] as f32);
+        (e[c], ch[c]) = ((en / 4.0) as f32, l[1].hypot(l[2]) as f32);
+        for q in 0..3 {
+            mean[q] += l[q] / n as f64;
+        }
     }
-    let cell = |c: usize| [l0[c] as f64, l1[c] as f64, l2[c] as f64];
-    let rl: Vec<[f64; 3]> = roles
-        .iter()
-        .map(|c| oklab(c[0] as f64, c[1] as f64, c[2] as f64))
-        .collect();
-    let rlin: Vec<[f64; 3]> = roles
-        .iter()
-        .map(|c| [lin(c[0] as f64), lin(c[1] as f64), lin(c[2] as f64)])
-        .collect();
-    let rc: Vec<f64> = rl.iter().map(|l| l[1].hypot(l[2])).collect();
+    let cell = |c: usize| [up(l0[c]), up(l1[c]), up(l2[c])];
+    let rf = roles.map(|c| c.map(f64::from));
+    let rl = rf.map(|c| oklab(c[0], c[1], c[2]));
+    let rlin = rf.map(|c| c.map(lin));
+    let rc = rl.map(|l| l[1].hypot(l[2]));
 
     // ----- colour roles: soft membership, tint, order -----
     let mut wk: Vec<Vec<f32>> = vec![vec![0f32; n]; 4];
     let mut tint: Vec<Vec<f32>> = vec![vec![0f32; n]; 3];
-    let (mut dk, mut cls, mut rmatch) = (vec![0f32; n], vec![0u8; n], vec![0f32; n]);
+    let (mut dk, mut rmatch, mut cnt) = (vec![0f32; n], vec![0f32; n], [0usize; 4]);
     for c in 0..n {
         let (mut best, mut bd, mut m, mut ts, mut tw) = (0usize, 9f64, [0f64; 3], 0f64, [0f64; 3]);
+        let dull = up(ch[c]) < 0.03;
         for k in 0..3 {
             let d = d2(cell(c), rl[k]).sqrt();
             if d < bd {
-                bd = d;
-                best = k;
+                (bd, best) = (d, k);
             }
-            m[k] = (-(d / 0.07).powi(2)).exp()
-                * if (ch[c] as f64) < 0.03 && rc[k] >= 0.03 {
-                    0.1
-                } else {
-                    1.0
-                };
+            m[k] = (-(d / 0.07).powi(2)).exp() * if dull && rc[k] >= 0.03 { 0.1 } else { 1.0 };
             tw[k] = (-(d / 0.16).powi(2)).exp() + 1e-4;
             ts += tw[k];
         }
@@ -277,103 +239,71 @@ pub(crate) fn build_maps(
         for k in 0..3 {
             wk[k][c] = (m[k] / sum) as f32;
             for q in 0..3 {
-                tint[q][c] = (tint[q][c] as f64 + tw[k] / ts * rlin[k][q]) as f32;
+                tint[q][c] = (up(tint[q][c]) + tw[k] / ts * rlin[k][q]) as f32;
             }
         }
         wk[3][c] = (rest / sum) as f32;
         dk[c] = bd as f32;
         rmatch[c] = m[0].max(m[1]).max(m[2]) as f32;
-        cls[c] = if bd < TAU && (ch[c] as f64 >= 0.03 || rc[best] < 0.03) {
-            best as u8
-        } else {
-            3
-        };
+        let ok = bd < TAU && (!dull || rc[best] < 0.03);
+        cnt[if ok { best } else { 3 }] += 1;
     }
-    let mut cnt = [0usize; 4];
-    for &c in &cls {
-        cnt[c as usize] += 1;
-    }
-    let mut min_pair = 9f64;
-    for i in 0..3 {
-        for j in i + 1..3 {
-            min_pair = min_pair.min(
-                d2(
-                    [rl[i][0] * 2.0, rl[i][1], rl[i][2]],
-                    [rl[j][0] * 2.0, rl[j][1], rl[j][2]],
-                )
-                .sqrt(),
-            );
-        }
-    }
+    let dbl = |l: [f64; 3]| [l[0] * 2.0, l[1], l[2]];
+    let min_pair = [(0, 1), (0, 2), (1, 2)]
+        .iter()
+        .fold(9f64, |m, &(i, j)| m.min(d2(dbl(rl[i]), dbl(rl[j])).sqrt()));
     let nonrest = n - cnt[3];
     let fallback = min_pair < 0.06
         || (nonrest > 0 && cnt[0].max(cnt[1]).max(cnt[2]) as f64 > 0.85 * nonrest as f64)
         || (nonrest as f64) < 0.1 * n as f64;
-    let all = vec![1u8; n];
-    let mut tc = vec![0f32; n];
-    if !fallback {
+    let mut tc = if fallback {
+        vf(n, |c| 1.0 - up(l0[c]))
+    } else {
         const START: [f64; 4] = [0.0, 0.2, 0.4, 0.58];
         const SPAN: f64 = 0.42; // role windows overlap by about half: one continuous sweep, never a stop
         let bw: Vec<Vec<f32>> = wk.iter().map(|a| box3(a, w, h, 2)).collect();
+        let mut tc = vec![0f32; n];
         for k in 0..4 {
-            let src: Vec<f32> = if k < 3 {
-                wk[k].clone()
-            } else {
-                wk[3].iter().map(|v| (1.0 - *v as f64) as f32).collect()
-            };
-            let dens = box3(&src, w, h, 10);
-            let mx = dens.iter().fold(1e-6f64, |m, v| m.max(*v as f64));
-            for c in 0..n {
-                let o = if k < 3 {
-                    0.4 * clamp(dk[c] as f64 / TAU, 0.0, 1.0) + 0.6 * (1.0 - dens[c] as f64 / mx)
+            let src = vf(n, |c| {
+                if k < 3 {
+                    up(wk[k][c])
                 } else {
-                    1.0 - dens[c] as f64 / mx
-                };
-                tc[c] = (tc[c] as f64 + bw[k][c] as f64 * (START[k] + SPAN * o)) as f32;
+                    1.0 - up(wk[3][c])
+                }
+            });
+            let dens = box3(&src, w, h, 10);
+            let mx = dens.iter().fold(1e-6f64, |m, v| m.max(up(*v)));
+            for c in 0..n {
+                let (a, b) = if k < 3 { (0.4, 0.6) } else { (0.0, 1.0) };
+                let o = a * clamp(up(dk[c]) / TAU, 0.0, 1.0) + b * (1.0 - up(dens[c]) / mx);
+                tc[c] = (up(tc[c]) + up(bw[k][c]) * (START[k] + SPAN * o)) as f32;
             }
         }
         for c in 0..n {
-            let s = bw[0][c] as f64 + bw[1][c] as f64 + bw[2][c] as f64 + bw[3][c] as f64;
-            tc[c] = (tc[c] as f64 / if s != 0.0 { s } else { 1.0 }) as f32;
+            let s = up(bw[0][c]) + up(bw[1][c]) + up(bw[2][c]) + up(bw[3][c]);
+            tc[c] = (up(tc[c]) / if s != 0.0 { s } else { 1.0 }) as f32;
         }
-    } else {
-        for c in 0..n {
-            tc[c] = (1.0 - l0[c] as f64) as f32;
-        }
-    }
+        tc
+    };
     tc = box3(&tc, w, h, if fallback { 3 } else { 2 });
-    let lo = tc.iter().fold(1e9f64, |m, v| m.min(*v as f64));
-    let hi = tc.iter().fold(-1e9f64, |m, v| m.max(*v as f64));
-    for v in tc.iter_mut() {
-        *v = ((*v as f64 - lo) / (hi - lo).max(1e-6)) as f32;
-    }
-    equalise(&mut tc, &all, 0.25);
+    let lo = tc.iter().fold(1e9f64, |m, v| m.min(up(*v)));
+    let hi = tc.iter().fold(-1e9f64, |m, v| m.max(up(*v)));
+    apply(&mut tc, |v| (v - lo) / (hi - lo).max(1e-6));
+    equalise(&mut tc, &vec![1u8; n], 0.25);
     tc = box3(&tc, w, h, 2);
     let bt: Vec<Vec<f32>> = tint.iter().map(|a| box3(a, w, h, 2)).collect();
 
     // ----- focus: cheap cues, no model -----
     let mut s = box3(&e, w, h, 3);
     norm(&mut s, 0.97);
-    let (s0, s1, s2) = (
-        box3(&l0, w, h, w >> 3),
-        box3(&l1, w, h, w >> 3),
-        box3(&l2, w, h, w >> 3),
-    );
-    let mut cc = vec![0f32; n];
-    for c in 0..n {
-        let v = [
-            0.5 * (l0[c] as f64 - s0[c] as f64),
-            l1[c] as f64 - s1[c] as f64,
-            l2[c] as f64 - s2[c] as f64,
-        ];
-        let u = [
-            0.5 * (l0[c] as f64 - mean[0]),
-            l1[c] as f64 - mean[1],
-            l2[c] as f64 - mean[2],
-        ];
-        let hyp = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        cc[c] = (hyp(v) + 0.5 * hyp(u)) as f32;
-    }
+    let [s0, s1, s2] = [&l0, &l1, &l2].map(|l| box3(l, w, h, w >> 3));
+    let hyp = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let mut cc = vf(n, |c| {
+        let l = cell(c);
+        let v = [0.5 * (l[0] - up(s0[c])), l[1] - up(s1[c]), l[2] - up(s2[c])];
+        let u = [0.5 * (l[0] - mean[0]), l[1] - mean[1], l[2] - mean[2]];
+        hyp(v) + 0.5 * hyp(u)
+    });
     norm(&mut cc, 0.97);
     let mut chn = ch.clone();
     norm(&mut chn, 0.97);
@@ -386,8 +316,7 @@ pub(crate) fn build_maps(
     const K: usize = 5;
     let mut cen: Vec<[f64; 4]> = (0..K)
         .map(|k| {
-            let c = bc[((k as f64 + 0.5) * bc.len() as f64 / K as f64) as usize];
-            let l = cell(c);
+            let l = cell(bc[((k as f64 + 0.5) * bc.len() as f64 / K as f64) as usize]);
             [l[0], l[1], l[2], 0.0]
         })
         .collect();
@@ -395,106 +324,66 @@ pub(crate) fn build_maps(
     for _ in 0..6 {
         let mut acc = [[0f64; 4]; K];
         for &c in &bc {
-            let mut b = 0;
-            for k in 1..K {
-                if bd2(c, &cen[k]) < bd2(c, &cen[b]) {
-                    b = k;
-                }
-            }
+            let b = (0..K)
+                .min_by(|&a, &b| bd2(c, &cen[a]).total_cmp(&bd2(c, &cen[b])))
+                .unwrap();
             let l = cell(c);
-            acc[b][0] += l[0];
-            acc[b][1] += l[1];
-            acc[b][2] += l[2];
-            acc[b][3] += 1.0;
-        }
-        for k in 0..K {
-            if acc[k][3] != 0.0 {
-                cen[k] = [
-                    acc[k][0] / acc[k][3],
-                    acc[k][1] / acc[k][3],
-                    acc[k][2] / acc[k][3],
-                    acc[k][3],
-                ];
+            for (a, v) in acc[b].iter_mut().zip([l[0], l[1], l[2], 1.0]) {
+                *a += v;
             }
         }
-    }
-    let mut b = vec![0f32; n];
-    for (c, bv) in b.iter_mut().enumerate() {
-        let mut m = 9f64;
-        for ce in &cen {
-            if ce[3] >= 0.08 * bc.len() as f64 {
-                m = m.min(bd2(c, ce));
-            }
+        for (ce, a) in cen.iter_mut().zip(acc).filter(|(_, a)| a[3] != 0.0) {
+            *ce = [a[0] / a[3], a[1] / a[3], a[2] / a[3], a[3]];
         }
-        *bv = if m > 8.0 { 0.0 } else { m.sqrt() as f32 };
     }
+    let mut b = vf(n, |c| {
+        let m = cen
+            .iter()
+            .filter(|ce| ce[3] >= 0.08 * bc.len() as f64)
+            .fold(9f64, |m, ce| m.min(bd2(c, ce)));
+        if m > 8.0 { 0.0 } else { m.sqrt() }
+    });
     norm(&mut b, 0.97);
-    let mut sal = vec![0f32; n];
-    for y in 0..h {
-        for x in 0..w {
-            let (c, u, v) = (
-                y * w + x,
-                x as f64 / w as f64 - 0.5,
-                y as f64 / h as f64 - 0.5,
-            );
-            let cb = (-(u * u / (2.0 * 0.3 * 0.3) + v * v / (2.0 * 0.36 * 0.36))).exp();
-            sal[c] = ((0.24 * s[c] as f64
-                + 0.22 * cc[c] as f64
-                + 0.10 * chn[c] as f64
-                + 0.10 * rmatch[c] as f64
-                + 0.34 * b[c] as f64)
-                * (0.5 + 0.5 * cb)) as f32;
-        }
-    }
+    let mut sal = vf(n, |c| {
+        let (x, y) = xy(c);
+        let (u, v) = (x / w as f64 - 0.5, y / h as f64 - 0.5);
+        let cb = (-(u * u / (2.0 * 0.3 * 0.3) + v * v / (2.0 * 0.36 * 0.36))).exp();
+        let cues = [s[c], cc[c], chn[c], rmatch[c], b[c]];
+        let k = [0.24, 0.22, 0.10, 0.10, 0.34];
+        (0..5).fold(0.0, |a, i| a + k[i] * up(cues[i])) * (0.5 + 0.5 * cb)
+    });
     // glare: a very bright area with no detail (sun haze, blown-out sky, fog) is light, not a subject
-    for c in 0..n {
-        let (bright, flat) = (
-            clamp((l0[c] as f64 - 0.8) / 0.15, 0.0, 1.0),
-            1.0 - clamp((s[c] as f64 - 0.1) / 0.3, 0.0, 1.0),
-        );
-        sal[c] = (sal[c] as f64 * (1.0 - 0.7 * bright * flat)) as f32;
-    }
+    sal = vf(n, |c| {
+        let bright = clamp((up(l0[c]) - 0.8) / 0.15, 0.0, 1.0);
+        let flat = 1.0 - clamp((up(s[c]) - 0.1) / 0.3, 0.0, 1.0);
+        up(sal[c]) * (1.0 - 0.7 * bright * flat)
+    });
     sal = box3(&sal, w, h, 4);
     // pull toward the saliency centroid so one subject wins over scattered detail
     let (mut sx, mut sy, mut sw) = (0f64, 0f64, 0f64);
-    for y in 0..h {
-        for x in 0..w {
-            let wt = (sal[y * w + x] as f64).powi(3);
-            sx += wt * x as f64;
-            sy += wt * y as f64;
-            sw += wt;
-        }
+    for (c, v) in sal.iter().enumerate() {
+        let (x, y) = xy(c);
+        let wt = up(*v).powi(3);
+        (sx, sy, sw) = (sx + wt * x, sy + wt * y, sw + wt);
     }
     let (cx, cy) = (sx / sw, sy / sw);
+    let r2 = |c: usize| (xy(c).0 - cx).powi(2) + (xy(c).1 - cy).powi(2);
     let mut sp = 0f64;
-    for y in 0..h {
-        for x in 0..w {
-            sp += (sal[y * w + x] as f64).powi(3)
-                * ((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2));
-        }
+    for (c, v) in sal.iter().enumerate() {
+        sp += up(*v).powi(3) * r2(c);
     }
     let sig = (1.5 * (sp / sw).sqrt()).max(0.18 * w as f64);
-    for y in 0..h {
-        for x in 0..w {
-            let v = &mut sal[y * w + x];
-            *v = (*v as f64
-                * (0.45
-                    + 0.55
-                        * (-((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2))
-                            / (2.0 * sig * sig))
-                            .exp())) as f32;
-        }
-    }
+    let sg = 2.0 * sig * sig;
+    sal = vf(n, |c| up(sal[c]) * (0.45 + 0.55 * (-r2(c) / sg).exp()));
     norm(&mut sal, 0.995);
     // Otsu threshold on a 64-bin histogram
-    let mut hist = [0f64; 64];
+    let (mut hist, mut tot) = ([0f64; 64], 0f64);
     for v in &sal {
-        hist[63.min((*v as f64 * 64.0) as usize)] += 1.0;
+        let bin = 63.min((up(*v) * 64.0) as usize);
+        hist[bin] += 1.0;
+        tot += bin as f64; // integers, so the sum is exact in any order
     }
-    let (mut tot, nf) = (0f64, n as f64);
-    for (i, hv) in hist.iter().enumerate() {
-        tot += i as f64 * hv;
-    }
+    let nf = n as f64;
     let (mut wb, mut sb, mut best_v, mut th) = (0f64, 0f64, -1f64, 32f64);
     for (i, hv) in hist.iter().enumerate() {
         wb += hv;
@@ -505,153 +394,88 @@ pub(crate) fn build_maps(
         let (mb, mf) = (sb / wb, (tot - sb) / (nf - wb));
         let v = wb * (nf - wb) * (mb - mf).powi(2);
         if v > best_v {
-            best_v = v;
-            th = (i + 1) as f64;
+            (best_v, th) = (v, (i + 1) as f64);
         }
     }
-    let mut mask: Vec<u8> = sal.iter().map(|v| (*v as f64 * 64.0 >= th) as u8).collect();
+    let mut mask: Vec<u8> = sal.iter().map(|v| (up(*v) * 64.0 >= th) as u8).collect();
     // keep the largest connected blob and any blob at least 30% of it
     let (lab, sizes) = blobs(&mask, w);
     let big = *sizes.iter().max().unwrap_or(&0) as f64;
-    let mut area = 0f64;
     for c in 0..n {
         mask[c] = (mask[c] != 0 && sizes[lab[c] as usize] as f64 >= 0.3 * big) as u8;
-        area += mask[c] as f64;
     }
-    area /= nf;
-    let (mut in_s, mut out_s) = (0f64, 0f64);
-    for c in 0..n {
-        if mask[c] != 0 {
-            in_s += sal[c] as f64
-        } else {
-            out_s += sal[c] as f64
-        }
-    }
-    let ratio = (in_s / (area * nf).max(1.0)) / (out_s / ((1.0 - area) * nf).max(1.0)).max(1e-6);
+    let area = mask.iter().filter(|m| **m != 0).count() as f64 / nf;
+    let sum = |on: bool| {
+        (0..n)
+            .filter(|&c| (mask[c] != 0) == on)
+            .fold(0f64, |t, c| t + up(sal[c]))
+    };
+    let ratio =
+        (sum(true) / (area * nf).max(1.0)) / (sum(false) / ((1.0 - area) * nf).max(1.0)).max(1e-6);
     let mut clear = area > 0.03 && area < 0.5 && ratio > 1.6;
     // ----- figure in front of a backdrop: a compact figure-sized blob that pops out of its surround, lying on the salient blob -----
-    let (f0, f1, f2) = (
-        box3(&l0, w, h, 20),
-        box3(&l1, w, h, 20),
-        box3(&l2, w, h, 20),
-    );
-    let pop: Vec<f32> = (0..n)
-        .map(|c| {
-            ((l0[c] as f64 - f0[c] as f64).powi(2)
-                + (l1[c] as f64 - f1[c] as f64).powi(2)
-                + (l2[c] as f64 - f2[c] as f64).powi(2))
-            .sqrt() as f32
-        })
-        .collect();
-    let pthr = 0.12f64.max(0.6 * pct(&pop, 0.995) as f64);
-    let fm = box3(
-        &pop.iter()
-            .map(|v| (*v as f64 > pthr) as u8 as f32)
-            .collect::<Vec<_>>(),
-        w,
-        h,
-        2,
-    );
+    let [f0, f1, f2] = [&l0, &l1, &l2].map(|l| box3(l, w, h, 20));
+    let sq = |a: &[f32], b: &[f32], c: usize| (up(a[c]) - up(b[c])).powi(2);
+    let pop = vf(n, |c| {
+        (sq(&l0, &f0, c) + sq(&l1, &f1, c) + sq(&l2, &f2, c)).sqrt()
+    });
+    let pthr = 0.12f64.max(0.6 * pct(&pop, 0.995));
+    let fm = box3(&on(pop.iter().map(|v| up(*v) > pthr)), w, h, 2);
     let fig: Vec<u8> = fm.iter().map(|v| (*v > 0.5) as u8).collect();
-    let near = box3(&f32s(&mask), w, h, 6);
+    let near = box3(&on(mask.iter().map(|m| *m != 0)), w, h, 6);
     let (flab, fsizes) = blobs(&fig, w);
-    #[derive(Clone)]
-    struct St {
-        n: f64,
-        x0: usize,
-        x1: usize,
-        y0: usize,
-        y1: usize,
-        d: f64,
-        on: f64,
-        sx: f64,
-        sy: f64,
+    // per blob: n, x0, x1, y0, y1, sum of pop, cells near the salient mask, sum x, sum y
+    let mut st = vec![[0.0, w as f64, 0.0, h as f64, 0.0, 0.0, 0.0, 0.0, 0.0]; fsizes.len()];
+    for c in (0..n).filter(|&c| flab[c] != 0) {
+        let (x, y) = xy(c);
+        let q = &mut st[flab[c] as usize];
+        q[0] += 1.0;
+        (q[1], q[2], q[3], q[4]) = (q[1].min(x), q[2].max(x), q[3].min(y), q[4].max(y));
+        q[5] += up(pop[c]);
+        q[6] += (up(near[c]) > 0.1) as u8 as f64;
+        (q[7], q[8]) = (q[7] + x, q[8] + y);
     }
-    let mut st = vec![
-        St {
-            n: 0.0,
-            x0: w,
-            x1: 0,
-            y0: h,
-            y1: 0,
-            d: 0.0,
-            on: 0.0,
-            sx: 0.0,
-            sy: 0.0
-        };
-        fsizes.len()
-    ];
-    for y in 0..h {
-        for x in 0..w {
-            let c = y * w + x;
-            if flab[c] == 0 {
-                continue;
-            }
-            let q = &mut st[flab[c] as usize];
-            q.n += 1.0;
-            (q.x0, q.x1, q.y0, q.y1) = (q.x0.min(x), q.x1.max(x), q.y0.min(y), q.y1.max(y));
-            q.d += pop[c] as f64;
-            q.on += (near[c] as f64 > 0.1) as u8 as f64;
-            q.sx += x as f64;
-            q.sy += y as f64;
-        }
-    }
-    let (mut lp, mut sp_, mut pn) = (0f64, 0f64, 0f64); // mean lightness and sharpness of the salient blob
-    for c in 0..n {
-        if mask[c] != 0 {
-            lp += l0[c] as f64;
-            sp_ += s[c] as f64;
-            pn += 1.0;
-        }
-    }
-    (lp, sp_) = (lp / pn.max(1.0), sp_ / pn.max(1.0));
+    // mean of `a` over the cells `sel` picks
+    let avg = |a: &[f32], sel: &dyn Fn(usize) -> bool| {
+        let (t, k) = (0..n)
+            .filter(|&c| sel(c))
+            .fold((0f64, 0f64), |(t, k), c| (t + up(a[c]), k + 1.0));
+        t / k.max(1.0)
+    };
+    let in_mask = |c: usize| mask[c] != 0;
+    let (lp, sp_) = (avg(&l0, &in_mask), avg(&s, &in_mask)); // lightness and sharpness of the salient blob
     let mut best: Option<(usize, f64, f64, f64)> = None; // id, score, v, aspect
-    for (id, q) in st.iter().enumerate().skip(1) {
-        let (bw_, bh_) = ((q.x1 - q.x0 + 1) as f64, (q.y1 - q.y0 + 1) as f64);
-        let (u, v) = (q.sx / q.n / w as f64 - 0.5, q.sy / q.n / h as f64 - 0.5);
-        if !(q.n >= 0.004 * nf
-            && q.n <= (0.12 * nf).min(0.35 * area * nf)
+    for (id, &[cn, x0, x1, y0, y1, dsum, nr, sx, sy]) in st.iter().enumerate().skip(1) {
+        let (bw_, bh_) = (x1 - x0 + 1.0, y1 - y0 + 1.0);
+        let (u, v) = (sx / cn / w as f64 - 0.5, sy / cn / h as f64 - 0.5);
+        if !(cn >= 0.004 * nf
+            && cn <= (0.12 * nf).min(0.35 * area * nf)
             && bh_ >= 0.12 * h as f64
-            && q.n / (bw_ * bh_) >= 0.3
-            && q.on / q.n >= 0.5
-            && q.y0 > 0
-            && q.x0 > 0
-            && q.x1 < w - 1)
+            && cn / (bw_ * bh_) >= 0.3
+            && nr / cn >= 0.5
+            && y0 > 0.0
+            && x0 > 0.0
+            && x1 < (w - 1) as f64)
         {
             continue;
         }
-        let score = q.d / q.n
-            * (q.n / nf).sqrt()
+        let score = dsum / cn
+            * (cn / nf).sqrt()
             * (-(u * u / (2.0 * 0.3 * 0.3) + v * v / (2.0 * 0.4 * 0.4))).exp();
         if best.is_none_or(|b| score > b.1) {
             best = Some((id, score, v, bh_ / bw_));
         }
     }
     if let Some((id, _, _, asp)) = best.filter(|b| b.2.abs() <= 0.3) {
-        let (mut l, mut sh, mut k) = (0f64, 0f64, 0f64);
-        for c in 0..n {
-            if flab[c] as usize == id {
-                l += l0[c] as f64;
-                sh += s[c] as f64;
-                k += 1.0;
-            }
-        }
+        let in_fig = |c: usize| flab[c] as usize == id;
         // a figure on a glow is clearly more detailed than the glow, or it is a tall dark shape on a bright one
-        if sh / k - sp_ >= 0.15 || (lp - l / k >= 0.3 && asp >= 1.5) {
-            let g = box3(
-                &flab
-                    .iter()
-                    .map(|v| (*v as usize == id) as u8 as f32)
-                    .collect::<Vec<_>>(),
-                w,
-                h,
-                4,
-            );
+        if avg(&s, &in_fig) - sp_ >= 0.15 || (lp - avg(&l0, &in_fig) >= 0.3 && asp >= 1.5) {
+            let g = box3(&on((0..n).map(in_fig)), w, h, 4);
             // the figure joins the salient blob; it stands alone only when that blob is no subject
-            let ga = g.iter().filter(|v| **v as f64 > 0.12).count() as f64;
+            let ga = g.iter().filter(|v| up(**v) > 0.12).count() as f64;
             if clear || ga >= 0.03 * nf {
                 for c in 0..n {
-                    mask[c] = ((clear && mask[c] != 0) || g[c] as f64 > 0.12) as u8;
+                    mask[c] = ((clear && mask[c] != 0) || up(g[c]) > 0.12) as u8;
                 }
                 clear = true;
             }
@@ -659,76 +483,61 @@ pub(crate) fn build_maps(
     }
     if !clear {
         // no clear subject: a soft ellipse at the point of interest, so the picture still opens from somewhere sensible
-        for y in 0..h {
-            for x in 0..w {
-                mask[y * w + x] = (((x as f64 - cx) / (0.2 * w as f64)).powi(2)
-                    + ((y as f64 - cy) / (0.26 * h as f64)).powi(2)
-                    < 1.0) as u8;
-            }
+        let (ex, ey) = (0.2 * w as f64, 0.26 * h as f64);
+        for (c, m) in mask.iter_mut().enumerate() {
+            let (x, y) = xy(c);
+            *m = (((x - cx) / ex).powi(2) + ((y - cy) / ey).powi(2) < 1.0) as u8;
         }
     }
-    let mut f = box3(&f32s(&mask), w, h, 2);
-    let closed: Vec<f32> = f.iter().map(|v| (*v as f64 > 0.4) as u8 as f32).collect(); // fills small holes
+    let mut f = box3(&on(mask.iter().map(|m| *m != 0)), w, h, 2);
+    let closed = on(f.iter().map(|v| up(*v) > 0.4)); // fills small holes
     f = box3(&closed, w, h, if clear { 2 } else { 8 });
     if clear {
         // snap the soft mask to colour edges: two cross-bilateral passes guided by the picture
+        let off = [-4isize, -2, 0, 2, 4];
         for _ in 0..2 {
-            let mut g = vec![0f32; n];
-            for y in 0..h {
-                for x in 0..w {
-                    let c = y * w + x;
-                    let (mut a, mut wt) = (0f64, 0f64);
-                    for j in [-4isize, -2, 0, 2, 4] {
-                        for i in [-4isize, -2, 0, 2, 4] {
-                            let q = (y as isize + j).clamp(0, h as isize - 1) as usize * w
-                                + (x as isize + i).clamp(0, w as isize - 1) as usize;
-                            let k = (-d2(cell(c), cell(q)) / (2.0 * 0.04 * 0.04)).exp();
-                            a += k * f[q] as f64;
-                            wt += k;
-                        }
+            f = vf(n, |c| {
+                let (x, y) = ((c % w) as isize, (c / w) as isize);
+                let (mut a, mut wt) = (0f64, 0f64);
+                for j in off {
+                    for i in off {
+                        let q = (y + j).clamp(0, h as isize - 1) as usize * w
+                            + (x + i).clamp(0, w as isize - 1) as usize;
+                        let k = (-d2(cell(c), cell(q)) / (2.0 * 0.04 * 0.04)).exp();
+                        (a, wt) = (a + k * up(f[q]), wt + k);
                     }
-                    g[c] = (a / wt) as f32;
                 }
-            }
-            f = g;
+                a / wt
+            });
         }
         f = box3(&f, w, h, 1);
     }
     let inside: Vec<u8> = f.iter().map(|v| (*v > 0.5) as u8).collect();
     let outside: Vec<u8> = inside.iter().map(|v| 1 - v).collect();
     let (mut ts, mut dd) = (dt(&outside, w, h), dt(&inside, w, h));
-    let (mut mi, mut mo) = (1e-6f64, 1e-6f64);
-    for c in 0..n {
-        if ts[c] < 1e8 {
-            mi = mi.max(ts[c] as f64);
-        }
-        if dd[c] < 1e8 {
-            mo = mo.max(dd[c] as f64);
-        }
-    }
-    for c in 0..n {
-        ts[c] = (1.0 - (ts[c] as f64 / mi).min(1.0)) as f32;
-        dd[c] = (dd[c] as f64 / mo).min(1.0) as f32;
-    }
+    let reach = |a: &[f32]| {
+        a.iter()
+            .filter(|v| **v < 1e8)
+            .fold(1e-6f64, |m, v| m.max(up(*v)))
+    };
+    let (mi, mo) = (reach(&ts), reach(&dd));
+    apply(&mut ts, |v| 1.0 - (v / mi).min(1.0));
+    apply(&mut dd, |v| (v / mo).min(1.0));
     ts = box3(&ts, w, h, 2);
     dd = box3(&dd, w, h, 3);
     equalise(&mut dd, &outside, 0.5);
     // Tb: background arrival for the subject-first styles (half colour order, half distance from the subject), stretched to use the whole time
-    let mut tb: Vec<f32> = (0..n)
-        .map(|c| (0.5 * tc[c] as f64 + 0.5 * dd[c] as f64) as f32)
-        .collect();
+    let mut tb = vf(n, |c| 0.5 * up(tc[c]) + 0.5 * up(dd[c]));
     let tv: Vec<f32> = (0..n).filter(|&c| outside[c] != 0).map(|c| tb[c]).collect();
-    let (p2, p98) = (pct(&tv, 0.02) as f64, pct(&tv, 0.98) as f64);
-    for v in tb.iter_mut() {
-        *v = clamp((*v as f64 - p2) / (p98 - p2).max(1e-6), 0.0, 1.0) as f32;
-    }
+    let (p2, p98) = (pct(&tv, 0.02), pct(&tv, 0.98));
+    let span = (p98 - p2).max(1e-6);
+    apply(&mut tb, |v| clamp((v - p2) / span, 0.0, 1.0));
     equalise(&mut tb, &outside, 0.25);
     tb = box3(&tb, w, h, 2);
-    let (mut m1, mut m2) = (vec![0f32; n * 4], vec![0f32; n * 4]);
-    for c in 0..n {
-        m1[c * 4..c * 4 + 4].copy_from_slice(&[f[c], ts[c], dd[c], tb[c]]);
-        m2[c * 4..c * 4 + 4].copy_from_slice(&[bt[0][c], bt[1][c], bt[2][c], tc[c]]);
-    }
+    let m1 = (0..n).flat_map(|c| [f[c], ts[c], dd[c], tb[c]]).collect();
+    let m2 = (0..n)
+        .flat_map(|c| [bt[0][c], bt[1][c], bt[2][c], tc[c]])
+        .collect();
     Ok((m1, m2, clear))
 }
 
@@ -736,21 +545,15 @@ pub(crate) fn build_maps(
 /// Not part of the parity check: the JS reference feeds Lanczos (node) or the browser's filter (page).
 pub(crate) fn downscale(rgba: &[u8], w: u32, h: u32) -> Result<(Vec<u8>, u32, u32), String> {
     if w == 0 || h == 0 || rgba.len() != w as usize * h as usize * 4 {
-        return Err(format!(
-            "downscale: bad size {w}x{h} for {} bytes",
-            rgba.len()
-        ));
+        let len = rgba.len();
+        return Err(format!("downscale: bad size {w}x{h} for {len} bytes"));
     }
-    let (dw, dh) = (
-        512usize,
-        2 * (256.0 * h as f64 / w as f64).round().max(1.0) as usize,
-    );
+    let dw = 512usize;
+    let dh = 2 * (256.0 * h as f64 / w as f64).round().max(1.0) as usize;
     let (sw, sh) = (w as usize, h as usize);
     let span = |i: usize, d: usize, s: usize| {
-        (
-            i * s / d,
-            ((i + 1) * s).div_ceil(d).max(i * s / d + 1).min(s),
-        )
+        let a = i * s / d;
+        (a, ((i + 1) * s).div_ceil(d).max(a + 1).min(s))
     };
     let mut out = vec![0u8; dw * dh * 4];
     for y in 0..dh {

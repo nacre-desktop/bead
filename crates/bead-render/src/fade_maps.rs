@@ -19,9 +19,8 @@ pub struct FadeMaps {
 /// Build the maps for a new wallpaper: `rgba` is `w * h` RGBA8 pixels (row 0 at the top) and
 /// `roles` its primary, secondary and tertiary colours (sRGB). Off the main thread, once per pick.
 ///
-/// The contract is the colour transition preview's `buildMaps3`, ported in `fade_maps_heuristic` (B0481):
-/// the picture box-downscaled to 512 wide, cues per cell giving a soft focus mask with a clear-subject
-/// test, and maps of `256 x (aspect * 256 / 2)` cells (256x144 for 16:9), sampled `UPSAMPLE` times finer.
+/// The contract is the preview's `buildMaps3`, ported in `fade_maps_heuristic` (B0481): the picture
+/// box-downscaled to 512 wide, maps of 256 x 144 cells for 16:9, sampled `UPSAMPLE` times finer.
 pub fn build(rgba: &[u8], w: u32, h: u32, roles: [[u8; 3]; 3]) -> Result<FadeMaps, String> {
     let bytes = (w as usize)
         .checked_mul(h as usize)
