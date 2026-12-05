@@ -1034,11 +1034,12 @@ impl WallpaperFader {
     /// B0480: upload a picked wallpaper's maps for `WallpaperBlend::LineToLight`; the context
     /// must be current. GL state is left as it was.
     pub fn set_maps(&mut self, maps: &crate::fade_maps::FadeMaps) -> Result<()> {
-        let cells = maps.w as usize * maps.h as usize * 4;
-        if cells == 0 || maps.m1.len() != cells || maps.m2.len() != cells {
+        let cells = maps.w as usize * maps.h as usize;
+        if cells == 0 || maps.m1.len() != cells * 2 || maps.m2.len() != cells * 4 {
             return Err("maps: size mismatch".into());
         }
-        let layout = (glow::RGBA16F as i32, glow::RGBA, glow::FLOAT);
+        let rg = (glow::RG16F as i32, glow::RG, glow::FLOAT);
+        let rgba = (glow::RGBA16F as i32, glow::RGBA, glow::FLOAT);
         let size = (maps.w as i32, maps.h as i32);
         // SAFETY: the context is current; each upload holds exactly its texture's texels.
         unsafe {
@@ -1048,7 +1049,7 @@ impl WallpaperFader {
                 for old in line.textures.drain(1..) {
                     line.gl.delete_texture(old);
                 }
-                for map in [&maps.m1, &maps.m2] {
+                for (map, layout) in [(&maps.m1, rg), (&maps.m2, rgba)] {
                     let texels =
                         std::slice::from_raw_parts(map.as_ptr().cast(), size_of_val(&map[..]));
                     let made = texture(&line.gl, layout, size, texels);
@@ -1196,7 +1197,7 @@ const TEXTURE_PARAMETERS: [(u32, i32); 4] = [
 struct Line {
     gl: glow::Context,
     program: Option<LineProgram>,
-    /// The noise (R8), then the maps (RGBA16F).
+    /// The noise (R8), then the maps (RG16F, RGBA16F).
     textures: Vec<glow::Texture>,
 }
 impl Line {
@@ -1205,7 +1206,7 @@ impl Line {
         // SAFETY: the noise holds NOISE texels.
         unsafe {
             if self.program.is_none() {
-                self.program = Some(compile(&self.gl)?);
+                self.program = Some(compile(&self.gl, include_str!("line_to_light.frag"))?);
             }
             if self.textures.is_empty() {
                 let layout = (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE);
@@ -1262,7 +1263,7 @@ type LineProgram = (
 );
 /// B0480: the pass in this context's GLSL (ES needs highp ints for the dither); an error keeps
 /// the info logs. The context is current; the program is left current.
-unsafe fn compile(gl: &glow::Context) -> Result<LineProgram> {
+unsafe fn compile(gl: &glow::Context, frag: &str) -> Result<LineProgram> {
     let header = match gl.version().is_embedded {
         true => "#version 300 es\nprecision highp float;\nprecision highp int;\n",
         false => "#version 330 core\n",
@@ -1273,7 +1274,7 @@ unsafe fn compile(gl: &glow::Context) -> Result<LineProgram> {
         let mut log = String::new();
         for (kind, source) in [
             (glow::VERTEX_SHADER, include_str!("line_to_light.vert")),
-            (glow::FRAGMENT_SHADER, include_str!("line_to_light.frag")),
+            (glow::FRAGMENT_SHADER, frag),
         ] {
             let shader = gl.create_shader(kind).map_err(fail)?;
             gl.shader_source(shader, &format!("{header}{source}"));

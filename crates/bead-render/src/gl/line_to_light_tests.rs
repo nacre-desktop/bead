@@ -6,6 +6,7 @@ use glutin::{api::egl, config::ConfigSurfaceTypes};
 
 const SIZE: (u32, u32) = (40, 30);
 const SOFT: f32 = 0.4;
+const FRAG: &str = include_str!("../line_to_light.frag");
 
 /// B0480: the baked noise is the preview's fbm: smooth, spread over 0..1 (GLSL's fract taken
 /// as Rust's, which keeps the sign, would pin about half of it at 0).
@@ -92,13 +93,13 @@ fn picture(seed: u8) -> Vec<u8> {
         })
         .collect()
 }
-/// A SIZE RGBA8 texture in a framebuffer bound for drawing.
-unsafe fn target(gl: &glow::Context) -> glow::Texture {
+/// A `size` RGBA8 texture in a framebuffer bound for drawing.
+unsafe fn target(gl: &glow::Context, size: (u32, u32)) -> glow::Texture {
     // SAFETY: the caller's context is current.
     unsafe {
         let texture = gl.create_texture().unwrap();
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-        let (w, h) = (SIZE.0 as i32, SIZE.1 as i32);
+        let (w, h) = (size.0 as i32, size.1 as i32);
         let (rgba, bytes) = (glow::RGBA, glow::UNSIGNED_BYTE);
         let none = glow::PixelUnpackData::Slice(None);
         gl.tex_image_2d(
@@ -179,7 +180,7 @@ fn the_program_compiles_and_links_for_desktop_gl_and_gles() {
         assert_eq!(gl.version().is_embedded, matches!(api, ContextApi::Gles(_)));
         // SAFETY: the context is current.
         let log = unsafe {
-            let (program, ..) = compile(&gl).unwrap_or_else(|e| panic!("{api:?}: {e}"));
+            let (program, ..) = compile(&gl, FRAG).unwrap_or_else(|e| panic!("{api:?}: {e}"));
             gl.get_program_info_log(program)
         };
         println!("LINE_TO_LIGHT_PROGRAM api={api:?} log={log:?}");
@@ -207,7 +208,7 @@ fn the_pass_runs_from_old_to_new_and_a_retarget_continues_upright() {
     let maps = build(&to, SIZE.0, SIZE.1, [[0; 3]; 3]).unwrap();
     fader.set_maps(&maps).unwrap();
     // SAFETY: the context is current.
-    let texture = unsafe { target(&gl) };
+    let texture = unsafe { target(&gl, SIZE) };
     let fbo = unsafe { gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) };
     let fbo = NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer);
     let frame = |fader: &mut WallpaperFader, blend| {
@@ -258,8 +259,8 @@ fn the_pass_and_the_map_upload_leave_the_saved_gl_state_as_they_found_it() {
     // SAFETY: the context is current; every name is made here.
     unsafe {
         // Unusual values for every saved state, so a reset to defaults would show.
-        target(&gl);
-        gl.use_program(Some(compile(&gl).unwrap().0));
+        target(&gl, SIZE);
+        gl.use_program(Some(compile(&gl, FRAG).unwrap().0));
         gl.bind_vertex_array(gl.create_vertex_array().ok());
         for unit in 0..5 {
             gl.active_texture(glow::TEXTURE0 + unit);
@@ -334,4 +335,218 @@ fn femtovgs_next_frame_after_the_pass_is_unchanged() {
     let changed = differ(&frame(), &alone);
     assert_eq!(changed, 0, "bytes of femtovg's next frame that changed");
     fader.canvas.delete_image(image);
+}
+
+/// B0483: B0480's approved pass, verbatim, as the reference for the comparison.
+const REF_FRAG: &str = include_str!("../../tests/line_to_light_ref.frag");
+const ROLES: [[u8; 3]; 3] = [[200, 80, 60], [60, 100, 220], [240, 240, 240]];
+/// B0483: a synthetic picture, or a bundled demo from `cmp-inputs/` (runtime only, never
+/// committed) cover-fitted: "disc" is a ringed subject on a dark gradient (a clear subject, so
+/// full-strength lines), "stripes" fine coloured stripes under a ramp (edges everywhere).
+fn input(name: &str, (w, h): (u32, u32)) -> Vec<u8> {
+    let pixel = |x: u32, y: u32| {
+        let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+        let ramp = (40. + 80. * (u + v)) as u8;
+        let d = (u - 0.45).hypot((v - 0.5) * h as f32 / w as f32);
+        let [r, g, b] = match name {
+            "disc" if d < 0.16 => [255, 40 + 120 * ((d * 300.) as u8 % 2), 90],
+            "disc" => [ramp / 4, ramp / 4, ramp / 4 + 10],
+            _ => [
+                [ramp, 30, 200 - ramp / 2],
+                [30, ramp, 90],
+                [220, 200 - ramp / 2, ramp],
+            ][((x / 6 + y / 9) % 3) as usize],
+        };
+        [r, g, b, 255]
+    };
+    if matches!(name, "disc" | "stripes") {
+        return (0..w * h).flat_map(|n| pixel(n % w, n / w)).collect();
+    }
+    let path = format!("{}/../../cmp-inputs/{name}.jpg", env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let filter = image::imageops::FilterType::Triangle;
+    image.resize_to_fill(w, h, filter).to_rgba8().into_raw()
+}
+/// One `line` draw into `fbo`, finished: its pixels (when `pixels`) and wall ms.
+fn shot(
+    fader: &mut WallpaperFader,
+    (fbo, frame): (Option<glow::Framebuffer>, glow::Texture),
+    (t, soft): (f32, f32),
+    pixels: bool,
+) -> (Vec<u8>, f64) {
+    let began = std::time::Instant::now();
+    // SAFETY: the fader's context is current; the test's framebuffer.
+    unsafe { fader.line.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, fbo) };
+    fader.line(false, t, soft).unwrap();
+    // SAFETY: as above.
+    unsafe { fader.line.gl.finish() };
+    let ms = began.elapsed().as_secs_f64() * 1e3;
+    // SAFETY: as above.
+    let read = pixels.then(|| unsafe { read(&fader.line.gl, frame, fader.size) });
+    (read.unwrap_or_default(), ms)
+}
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// B0483: the pass against B0480's approved one, frame-matched (same pictures, cells, noise, t
+/// and dither): the 8-bit per-channel difference per input, t and upsample factor k, within an
+/// approximate change's limits (p99 <= 1, max <= 3) at `UPSAMPLE`, and both costs.
+#[test]
+#[ignore = "needs a GL device (Mesa llvmpipe) and cmp-inputs/: run by the B0483 night checks"]
+fn ltl_frame_matched_against_the_approved_pass() {
+    use crate::{
+        fade_maps::{UPSAMPLE, finer},
+        fade_maps_heuristic::{build_maps, downscale},
+    };
+    let transport = transport(desktop());
+    let gl = functions(&transport);
+    // SAFETY: the context is current.
+    let reference = unsafe { compile(&gl, REF_FRAG) }.unwrap();
+    let full = (2880, 1800);
+    let pairs = [
+        ("disc", "forest", full),
+        ("stripes", "disc", full),
+        ("aurora", "stripes", full),
+        ("canyon", "aurora", full),
+        ("coast", "canyon", full),
+        ("forest", "coast", full),
+        ("coast", "aurora", (3440, 1440)),
+    ];
+    let mut worst = std::collections::BTreeMap::new();
+    let mut costs = std::collections::BTreeMap::new();
+    for (to_name, from_name, size) in pairs {
+        let (to, from) = (input(to_name, size), input(from_name, size));
+        let (small, pw, ph) = downscale(&to, size.0, size.1).unwrap();
+        let (m1, m2, clear) = build_maps(&small, pw, ph, ROLES).unwrap();
+        let (w, h, soft) = (pw / 2, ph / 2, if clear { 1. } else { 0.4 });
+        let mut fader = WallpaperFader::new(&transport, size, &from, &to).unwrap();
+        // The reference's maps as B0480 uploads them, beside the pass's noise.
+        fader.prepare_line().unwrap();
+        let layout = (glow::RGBA16F as i32, glow::RGBA, glow::FLOAT);
+        let mut other = (Some(reference), vec![fader.line.textures[0]]);
+        for map in [&m1, &m2] {
+            // SAFETY: the context is current; the slice holds the map's texels.
+            let made = unsafe {
+                let texels = std::slice::from_raw_parts(map.as_ptr().cast(), size_of_val(&map[..]));
+                texture(&gl, layout, (w as i32, h as i32), texels)
+            };
+            other.1.push(made.unwrap());
+        }
+        // SAFETY: the context is current.
+        let (frame, fbo) = unsafe {
+            let frame = target(&gl, size);
+            let fbo = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            (
+                frame,
+                NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer),
+            )
+        };
+        // Toggles the fader between the pass and the reference.
+        let mut swap = |fader: &mut WallpaperFader| {
+            std::mem::swap(&mut fader.line.program, &mut other.0);
+            std::mem::swap(&mut fader.line.textures, &mut other.1);
+        };
+        for k in [2, 4] {
+            let began = std::time::Instant::now();
+            let maps = finer(&m1, &m2, (w, h), clear, k);
+            let finer_ms = began.elapsed().as_secs_f64() * 1e3;
+            let uploads = (0..10).map(|_| {
+                let began = std::time::Instant::now();
+                fader.set_maps(&maps).unwrap();
+                // SAFETY: the context is current.
+                unsafe { gl.finish() };
+                began.elapsed().as_secs_f64() * 1e3
+            });
+            let upload = median(uploads.collect());
+            let mb = f64::from(maps.w * maps.h * (4 + 8)) / 1e6;
+            println!(
+                "LTL_MAPS input={to_name} k={k} cells={w}x{h} clear={clear} finer_ms={finer_ms:.1} set_maps_ms={upload:.2} gpu_mb={mb:.2}"
+            );
+            for t in [0.1, 0.25, 0.4, 0.55, 0.7, 0.85] {
+                let (new, _) = shot(&mut fader, (fbo, frame), (t, soft), true);
+                swap(&mut fader);
+                let (old, _) = shot(&mut fader, (fbo, frame), (t, soft), true);
+                swap(&mut fader);
+                let mut histogram = [0u64; 256];
+                for (i, (a, b)) in new.iter().zip(&old).enumerate() {
+                    if i % 4 != 3 {
+                        histogram[usize::from(a.abs_diff(*b))] += 1;
+                    }
+                }
+                let n: u64 = histogram.iter().sum();
+                let max = histogram.iter().rposition(|&c| c > 0).unwrap();
+                let mut below = 0;
+                let p99 = histogram.iter().position(|&c| {
+                    below += c;
+                    below * 100 >= n * 99
+                });
+                let p99 = p99.unwrap();
+                let sum: u64 = histogram
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &c)| d as u64 * c)
+                    .sum();
+                let mean = sum as f64 / n as f64;
+                let (sx, sy) = size;
+                println!(
+                    "LTL_CMP k={k} input={to_name} size={sx}x{sy} t={t} max={max} p99={p99} mean={mean:.4}"
+                );
+                let at = format!("{to_name}@{sx}x{sy} t={t}");
+                let entry = worst
+                    .entry(k)
+                    .or_insert(((0, String::new()), (0, String::new())));
+                entry.0 = entry.0.clone().max((max, at.clone()));
+                entry.1 = entry.1.clone().max((p99, at));
+                if matches!(to_name, "disc" | "forest") && size == full {
+                    // Alternating draws, the reference first: [reference, pass] times.
+                    let mut times = [Vec::new(), Vec::new()];
+                    for _ in 0..10 {
+                        for kind in &mut times {
+                            swap(&mut fader);
+                            kind.push(shot(&mut fader, (fbo, frame), (t, soft), false).1);
+                        }
+                    }
+                    let [old, new] = times.map(median);
+                    let ratio = new / old;
+                    println!(
+                        "LTL_COST k={k} input={to_name} t={t} ref={old:.1} new={new:.1} ratio={ratio:.3}"
+                    );
+                    let entry = costs.entry(k).or_insert((0f64, 0f64, Vec::new()));
+                    (entry.0, entry.1) = (entry.0.max(old), entry.1.max(new));
+                    entry.2.push(ratio);
+                }
+            }
+        }
+        // SAFETY: the context is current; the reference maps and the target are the test's.
+        unsafe {
+            for map in other.1.drain(1..) {
+                gl.delete_texture(map);
+                count(-1);
+            }
+            gl.delete_texture(frame);
+            gl.delete_framebuffer(fbo.unwrap());
+        }
+    }
+    for (k, (old, new, ratios)) in &costs {
+        let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
+        println!(
+            "LTL_COST k={k} ref={old:.1} new={new:.1} ratio={:.3} mean_ratio={mean:.3} (slowest frame ms, llvmpipe)",
+            new / old
+        );
+    }
+    for (k, (max, p99)) in &worst {
+        let pass = max.0 <= 3 && p99.0 <= 1;
+        let verdict = if pass { "PASS" } else { "FAIL" };
+        println!(
+            "LTL_CMP summary k={k} max={} at {} p99={} at {} {verdict} (limits p99 <= 1, max <= 3)",
+            max.0, max.1, p99.0, p99.1
+        );
+    }
+    let (max, p99) = &worst[&UPSAMPLE];
+    assert!(
+        max.0 <= 3 && p99.0 <= 1,
+        "outside p99 <= 1, max <= 3 at k={UPSAMPLE}: {max:?} {p99:?}"
+    );
 }
