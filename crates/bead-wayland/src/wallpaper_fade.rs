@@ -315,6 +315,14 @@ pub(crate) struct StartInfo {
     pub(crate) start_ms: f64,
     pub(crate) upload_wait_ms: f64,
 }
+/// B0484: ` gpu_ms=median/max gpu_n=` of a fade's timed draws, or nothing without a timer.
+fn gpu_suffix(mut ms: Vec<f32>) -> String {
+    ms.sort_by(f32::total_cmp);
+    match (ms.get(ms.len() / 2), ms.last()) {
+        (Some(median), Some(max)) => format!(" gpu_ms={median:.2}/{max:.2} gpu_n={}", ms.len()),
+        _ => String::new(),
+    }
+}
 fn ms_since(began: std::time::Instant) -> f64 {
     began.elapsed().as_secs_f64() * 1e3
 }
@@ -1179,6 +1187,7 @@ impl App {
         run.final_slot = None;
         run.generation += 1;
         run.gaps = GapProbe::default();
+        run.fader.take_gpu_ms();
         (run.clock, run.held_since, run.done) = (None, self.started.elapsed().as_secs_f64(), false);
         run.spec = spec;
         run.palette = frame.palette.clone();
@@ -1847,9 +1856,9 @@ impl App {
         if let Some(run) = surface.fade.as_mut().filter(|_| !holding) {
             run.gaps.committed(now, cpu_start, end);
         }
-        if let (Some(slide), Some(run)) = (slide, &surface.fade) {
+        if let (Some(slide), Some(run)) = (slide, surface.fade.as_mut()) {
             println!(
-                "{}",
+                "{}{}",
                 transition_marker(
                     &name,
                     run.spec.kind,
@@ -1862,7 +1871,8 @@ impl App {
                     run.clock.unwrap_or_default(),
                     (run.gaps.peer_ms(), run.gaps.step_ms(), run.step_max_ms),
                     &run.start,
-                )
+                ),
+                gpu_suffix(run.fader.take_gpu_ms())
             );
         }
         if let Some((revision, token)) = surface.fade.as_mut().and_then(|run| run.commit.take()) {
@@ -2816,6 +2826,13 @@ mod tests {
             line.contains(" render_cpu_top=4:1.2,9:0.8 palette_steps=10"),
             "{line}"
         );
+    }
+    #[test]
+    fn a_fades_gpu_times_print_as_median_and_max() {
+        // B0484: the summary WALLPAPER_TRANSITION ends with, and nothing without a timer.
+        assert_eq!(gpu_suffix(vec![]), "");
+        assert_eq!(gpu_suffix(vec![3., 1., 2.]), " gpu_ms=2.00/3.00 gpu_n=3");
+        assert_eq!(gpu_suffix(vec![4., 1.]), " gpu_ms=4.00/4.00 gpu_n=2");
     }
     #[test]
     fn the_gap_probe_charges_the_largest_gap_with_the_other_cpu_time_before_its_frame() {

@@ -170,6 +170,28 @@ fn fader(transport: &Transport, from: &[u8], to: &[u8]) -> WallpaperFader {
     fader
 }
 
+/// B0484: the fader times its draws without frame trace (timer queries, nothing waits).
+#[test]
+#[ignore = "needs a GL device (Mesa llvmpipe): run by the B0480 night checks"]
+fn the_fader_times_its_draws_without_frame_trace() {
+    assert!(!bead_core::profile::frame_trace());
+    let transport = transport(desktop());
+    let gl = functions(&transport);
+    let (from, to) = (picture(0), picture(90));
+    let mut fader = fader(&transport, &from, &to);
+    // SAFETY: the context is current.
+    let _texture = unsafe { target(&gl, SIZE) };
+    for step in 0..12 {
+        let _ = fader.draw("test", step as f32 / 12., WallpaperBlend::Fade);
+        // SAFETY: the context is current; the test waits so earlier results are ready.
+        unsafe { gl.finish() };
+    }
+    let ms = fader.take_gpu_ms();
+    assert!(!ms.is_empty(), "no timed draws");
+    assert!(ms.iter().all(|m| m.is_finite() && *m >= 0.), "{ms:?}");
+    assert!(fader.take_gpu_ms().is_empty(), "taking empties the list");
+}
+
 /// B0480 (a): the pass builds on both GLSL flavours with no error in its log.
 #[test]
 #[ignore = "needs a GL device (Mesa llvmpipe): run by the B0480 night checks"]

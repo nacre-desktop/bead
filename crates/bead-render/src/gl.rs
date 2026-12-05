@@ -729,13 +729,17 @@ struct GpuTimer {
     ring: Ring<Pending>,
     open: Option<Pending>,
     draws: u64,
+    /// B0484: on without frame trace (the wallpaper fader), keeping finished draws' ms for its
+    /// summary. Timer queries only: nothing waits on the GPU.
+    always: bool,
+    samples: Vec<f32>,
 }
 impl GpuTimer {
     /// The context must be current. Disables the probe for the process when a proc is missing.
     fn load(&mut self, display: &Display) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.procs.is_some()
-            || !bead_core::profile::frame_trace()
+            || !(self.always || bead_core::profile::frame_trace())
             || GPU_TIMER_DISABLED.load(Relaxed)
         {
             return;
@@ -778,6 +782,9 @@ impl GpuTimer {
             unsafe { (procs.result)(done.queries[0], GL_QUERY_RESULT, &mut start) };
             // SAFETY: the queries belong to this current context.
             unsafe { (procs.delete)(2, done.queries.as_ptr()) };
+            if self.always && self.samples.len() < 1024 {
+                self.samples.push(ns.saturating_sub(start) as f32 / 1e6);
+            }
             bead_core::profile::trace(stage, || {
                 format!(
                     "surface={} gpu_ms={:.3} frames_late={} dropped_total={}",
@@ -860,6 +867,10 @@ pub struct WallpaperFader {
     pub setup_ms: (f64, f64),
 }
 impl WallpaperFader {
+    /// B0484: GPU ms of the draws finished since the last call (the newest few arrive later).
+    pub fn take_gpu_ms(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.gpu.samples)
+    }
     /// The EGL context must be current (`Transport::activate`). Both uploads happen here, so the
     /// first moving frame costs like the others.
     pub fn new(transport: &Transport, size: (u32, u32), from: &[u8], to: &[u8]) -> Result<Self> {
@@ -895,6 +906,7 @@ impl WallpaperFader {
             }
         };
         let mut gpu = GpuTimer::default();
+        gpu.always = true;
         gpu.load(display);
         Ok(Self {
             canvas,
