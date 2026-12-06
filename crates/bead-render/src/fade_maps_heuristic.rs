@@ -56,7 +56,8 @@ fn d2(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0.5 * (a[0] - b[0])).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
-fn dt(seed: &[u8], w: usize, h: usize) -> Vec<f32> {
+/// Two-pass chamfer distance (1 / 1.414) from the `seed` cells, travelling only through `ok` cells.
+fn dt(seed: &[u8], ok: &[u8], w: usize, h: usize) -> Vec<f32> {
     let mut d: Vec<f32> = seed.iter().map(|&s| 1e9 * (s == 0) as u8 as f32).collect();
     let (wi, hi) = (w as isize, h as isize);
     for fw in [1isize, -1] {
@@ -65,7 +66,8 @@ fn dt(seed: &[u8], w: usize, h: usize) -> Vec<f32> {
             let (x, y) = ((c % w) as isize, (c / w) as isize);
             for (ox, oy, wt) in [(-1, 0, 1.0), (0, -1, 1.0), (-1, -1, 1.414), (1, -1, 1.414)] {
                 let (nx, ny) = (x + fw * ox, y + fw * oy);
-                if nx >= 0 && ny >= 0 && nx < wi && ny < hi {
+                let in_grid = nx >= 0 && ny >= 0 && nx < wi && ny < hi;
+                if ok[c] != 0 && in_grid && ok[(ny * wi + nx) as usize] != 0 {
                     d[c] = up(d[c]).min(up(d[(ny * wi + nx) as usize]) + wt) as f32;
                 }
             }
@@ -165,14 +167,11 @@ fn equalise(a: &mut [f32], sel: &[u8], mix: f64) {
     }
 }
 
-/// Maps for a `pw` x `ph` RGBA image (even sizes): `(m1, m2, clear)`, `(pw/2)*(ph/2)*4` f32 each, row 0 on top.
-/// m1 = F, Ts, Do, Tb; m2 = linear tint r, g, b, Tc; `clear` is false when no subject was found.
-pub(crate) fn build_maps(
-    px: &[u8],
-    pw: u32,
-    ph: u32,
-    roles: [[u8; 3]; 3],
-) -> Result<(Vec<f32>, Vec<f32>, bool), String> {
+type Maps = (Vec<f32>, Vec<f32>, Vec<f32>, bool);
+/// Maps for a `pw` x `ph` RGBA image (even sizes): `(m1, m2, lz, clear)`, `(pw/2)*(ph/2)*4` f32 each
+/// (lz one per cell), row 0 on top. m1 = F, Ts, Do, Tb; m2 = linear tint r, g, b, Tc; lz = the
+/// lines-only zone; `clear` is false when no subject was found.
+pub(crate) fn build_maps(px: &[u8], pw: u32, ph: u32, roles: [[u8; 3]; 3]) -> Result<Maps, String> {
     let (pw, ph) = (pw as usize, ph as usize);
     if pw == 0 || ph == 0 || pw % 2 != 0 || ph % 2 != 0 || px.len() != pw * ph * 4 {
         let len = px.len();
@@ -514,7 +513,8 @@ pub(crate) fn build_maps(
     }
     let inside: Vec<u8> = f.iter().map(|v| (*v > 0.5) as u8).collect();
     let outside: Vec<u8> = inside.iter().map(|v| 1 - v).collect();
-    let (mut ts, mut dd) = (dt(&outside, w, h), dt(&inside, w, h));
+    let all = vec![1; n];
+    let (mut ts, mut dd) = (dt(&outside, &all, w, h), dt(&inside, &all, w, h));
     let reach = |a: &[f32]| {
         a.iter()
             .filter(|v| **v < 1e8)
@@ -538,7 +538,17 @@ pub(crate) fn build_maps(
     let m2 = (0..n)
         .flat_map(|c| [bt[0][c], bt[1][c], bt[2][c], tc[c]])
         .collect();
-    Ok((m1, m2, clear))
+    // C9 (B0486): the lines also reach limbs, hair and frame-touching bodies: cells at least 75% as salient as the
+    // Otsu threshold, connected to the subject through such cells, at most 24 cells out. No subject, no growth.
+    let mut lz = vec![0f32; n];
+    if clear {
+        let ok: Vec<u8> = (0..n)
+            .map(|c| (mask[c] != 0 || up(sal[c]) * 64.0 >= 0.75 * th) as u8)
+            .collect();
+        let d = dt(&mask, &ok, w, h);
+        lz = box3(&on((0..n).map(|c| d[c] <= 24.0 && mask[c] == 0)), w, h, 2);
+    }
+    Ok((m1, m2, lz, clear))
 }
 
 /// Area-average (box) downscale of a `w` x `h` RGBA image to 512 wide and `2*round(256*h/w)` tall.
@@ -618,7 +628,7 @@ mod tests {
 
     #[test]
     fn figure_on_a_background_is_the_subject() {
-        let (m1, _, clear) = build_maps(&synth(), 512, 288, ROLES).unwrap();
+        let (m1, _, _, clear) = build_maps(&synth(), 512, 288, ROLES).unwrap();
         assert!(clear);
         let (i, o) = (mean_f(&m1, true), mean_f(&m1, false));
         assert!(i > 0.7 && o < 0.2, "inside {i} outside {o}");
@@ -626,19 +636,28 @@ mod tests {
 
     #[test]
     fn channels_stay_in_range_and_runs_are_identical() {
-        let (a1, a2, _) = build_maps(&synth(), 512, 288, ROLES).unwrap();
-        let (b1, b2, _) = build_maps(&synth(), 512, 288, ROLES).unwrap();
+        let (a1, a2, al, _) = build_maps(&synth(), 512, 288, ROLES).unwrap();
+        let (b1, b2, bl, _) = build_maps(&synth(), 512, 288, ROLES).unwrap();
         assert!(
             a1.iter()
                 .chain(&a2)
+                .chain(&al)
                 .all(|v| (-1e-4..=1.0 + 1e-4).contains(v))
         );
         assert!(
             a1.iter()
                 .chain(&a2)
-                .zip(b1.iter().chain(&b2))
+                .chain(&al)
+                .zip(b1.iter().chain(&b2).chain(&bl))
                 .all(|(x, y)| x.to_bits() == y.to_bits())
         );
+    }
+
+    /// B0486: the distance stops at a cell that is not allowed.
+    #[test]
+    fn distance_travels_only_through_allowed_cells() {
+        let d = dt(&[1, 0, 0, 0, 0], &[1, 1, 0, 1, 1], 5, 1);
+        assert_eq!(d, [0.0, 1.0, 1e9, 1e9, 1e9]);
     }
 
     #[test]
@@ -655,8 +674,12 @@ mod tests {
     #[test]
     fn a_flat_image_has_no_subject() {
         let px = [90u8, 120, 200, 255].repeat(512 * 288);
-        let (m1, m2, clear) = build_maps(&px, 512, 288, ROLES).unwrap();
+        let (m1, m2, lz, clear) = build_maps(&px, 512, 288, ROLES).unwrap();
         assert!(!clear && m1.len() == 256 * 144 * 4 && m2.len() == m1.len());
+        assert!(
+            lz.len() == 256 * 144 && lz.iter().all(|v| *v == 0.0),
+            "no subject, no growth"
+        );
     }
 
     #[test]
@@ -692,7 +715,7 @@ mod tests {
             .collect()
     }
 
-    /// Against the JS reference: `<id>.<h>.rgba` (512 wide), `<id>.m1.f32`, `<id>.m2.f32` and `<id>.txt` ("clear=1 rrggbb rrggbb rrggbb").
+    /// Against the JS reference: `<id>.<h>.rgba` (512 wide), `<id>.m1.f32`, `<id>.m2.f32`, `<id>.lz.f32` and `<id>.txt` ("clear=1 rrggbb rrggbb rrggbb").
     #[test]
     #[ignore]
     fn fade_maps_parity() {
@@ -715,11 +738,12 @@ mod tests {
                 [hex[3], hex[4], hex[5]],
                 [hex[6], hex[7], hex[8]],
             ];
-            let (m1, m2, clear) =
+            let (m1, m2, lz, clear) =
                 build_maps(&fs::read(p).unwrap(), 512, h.parse().unwrap(), roles).unwrap();
-            let (r1, r2) = (
+            let (r1, r2, rl) = (
                 f32s(p.with_file_name(format!("{id}.m1.f32"))),
                 f32s(p.with_file_name(format!("{id}.m2.f32"))),
+                f32s(p.with_file_name(format!("{id}.lz.f32"))),
             );
             let mut diff = [0f32; 8];
             let mut wc = (0f32, 0usize, 0f32, 0f32);
@@ -730,15 +754,20 @@ mod tests {
                     wc = ((a - b).abs(), i, *a, *b);
                 }
             }
-            let mx = diff.iter().cloned().fold(0f32, f32::max);
+            // B0486: the lines-only zone, one per cell
+            let dl = lz
+                .iter()
+                .zip(&rl)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            let mx = diff.iter().cloned().fold(dl, f32::max);
             println!(
-                "PARITY {id:12} clear {clear}/{js_clear} max {mx:.2e} channels {:?} worst cell {} rust {} js {}",
+                "PARITY {id:12} clear {clear}/{js_clear} max {mx:.2e} channels {:?} lz {dl:.0e} worst cell {} rust {} js {}",
                 diff.map(|d| format!("{d:.0e}")),
                 wc.1,
                 wc.2,
                 wc.3
             );
-            if clear == js_clear && mx <= 1e-3 {
+            if clear == js_clear && mx <= 1e-3 && lz.len() == rl.len() {
                 pass += 1;
             }
         }

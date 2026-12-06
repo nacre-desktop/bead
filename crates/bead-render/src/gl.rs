@@ -1047,10 +1047,11 @@ impl WallpaperFader {
     /// must be current. GL state is left as it was.
     pub fn set_maps(&mut self, maps: &crate::fade_maps::FadeMaps) -> Result<()> {
         let cells = maps.w as usize * maps.h as usize;
-        if cells == 0 || maps.m1.len() != cells * 2 || maps.m2.len() != cells * 4 {
+        if cells == 0 || maps.m1.len() != cells * 3 || maps.m2.len() != cells * 4 {
             return Err("maps: size mismatch".into());
         }
-        let rg = (glow::RG16F as i32, glow::RG, glow::FLOAT);
+        // RGB16F filters on GLES 3.0; float RGB rows keep the default 4-byte unpack alignment.
+        let rgb = (glow::RGB16F as i32, glow::RGB, glow::FLOAT);
         let rgba = (glow::RGBA16F as i32, glow::RGBA, glow::FLOAT);
         let size = (maps.w as i32, maps.h as i32);
         // SAFETY: the context is current; each upload holds exactly its texture's texels.
@@ -1061,7 +1062,7 @@ impl WallpaperFader {
                 for old in line.textures.drain(1..) {
                     line.gl.delete_texture(old);
                 }
-                for (map, layout) in [(&maps.m1, rg), (&maps.m2, rgba)] {
+                for (map, layout) in [(&maps.m1, rgb), (&maps.m2, rgba)] {
                     let texels =
                         std::slice::from_raw_parts(map.as_ptr().cast(), size_of_val(&map[..]));
                     let made = texture(&line.gl, layout, size, texels);
@@ -1209,7 +1210,7 @@ const TEXTURE_PARAMETERS: [(u32, i32); 4] = [
 struct Line {
     gl: glow::Context,
     program: Option<LineProgram>,
-    /// The noise (R8), then the maps (RG16F, RGBA16F).
+    /// The noise (R8), then the maps (RGB16F, RGBA16F).
     textures: Vec<glow::Texture>,
 }
 impl Line {

@@ -4,7 +4,8 @@
 // bilinear tap each; F and Tb alone in an RG map; no work whose result is exactly 0 (lines outside zone, aL and 1 - r; the
 // old picture where r = 1; the new one where r = 0).
 // B0485: softer after a live review: line gain 0.88, tip flash 0.70, line whiteness 0.10, edge glow 0.10 (B0480: 1.1, 1.6, 0.25, 0.2).
-uniform sampler2D uFrom, uTo, uM1, uM2, uNoise;  // uM1 = focus F, background order Tb (RG); uM2 = role tint rgb, colour order Tc
+// B0486: the lines' zone zL reaches limbs, hair and frame-touching bodies (m1.b = max(F, lz)); darkening and reveal keep F.
+uniform sampler2D uFrom, uTo, uM1, uM2, uNoise;  // uM1 = focus F, background order Tb, lines' zone max(F, lz) (RGB); uM2 = role tint rgb, colour order Tc
 uniform float uT, uSoft, uFromFlip, uToFlip;     // uSoft: 1 = clear subject, lower = no clear subject (lines toned down); flip 1 = rows bottom-up
 in vec2 vUv;
 out vec4 outColor;
@@ -33,7 +34,7 @@ void main() {
   vec4 m1 = texture(uM1, uvT), m2 = texture(uM2, uvT);
   float F = clamp(m1.r, 0.0, 1.0), Tb = m1.g, Tc = m2.a;
   // Thin bright lines drawn corner to corner on a near-black subject; colour waits until the drawing is done.
-  float zone = smoothstep(0.1, 0.6, F), Al = 0.02 + 0.15 * (uvT.x + uvT.y);
+  float zone = smoothstep(0.1, 0.6, F), zL = smoothstep(0.1, 0.6, clamp(m1.b, 0.0, 1.0)), Al = 0.02 + 0.15 * (uvT.x + uvT.y);
   float aL = smoothstep(Al, Al + 0.05, t), head = aL * (1.0 - smoothstep(Al + 0.05, Al + 0.14, t));
   float As = 0.46 + 0.20 * Tc + 0.04 * nz, rS = smoothstep(As - 0.08, As + 0.08, t);
   float Ab = 0.58 + 0.30 * Tb + 0.04 * nz, rB = smoothstep(Ab - 0.10, Ab + 0.10, t);
@@ -45,7 +46,7 @@ void main() {
     vec3 a = toLin(textureLod(uFrom, uvF, 0.0).rgb);
     vec3 a2 = a * (1.0 - smoothstep(0.0, 0.2, t) * (0.50 + 0.40 * zone));
     col = mix(a2, col, r) + tint * 4.0 * r * (1.0 - r) * 0.10;
-    if (zone > 0.0 && aL > 0.0) col += glow * lineArt(uvT, px * 0.9) * zone * uSoft * aL * (0.88 + 0.70 * head) * (1.0 - r);
+    if (zL > 0.0 && aL > 0.0) col += glow * lineArt(uvT, px * 0.9) * zL * uSoft * aL * (0.88 + 0.70 * head) * (1.0 - r);
   }
   outColor = vec4(toSrgb(clamp(col, 0.0, 1.0)) + (dither(uvec2(gl_FragCoord.xy)) - 0.5) / 255.0, 1.0);   // dither against banding in the wide soft fronts
 }
