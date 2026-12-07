@@ -99,15 +99,15 @@ A valid save swaps the new view in. A broken one keeps the last working UI on sc
 
 Bead alone, running [`examples/tour-bar`](examples/tour-bar/). Memory and CPU count the `bead` process only.
 
-| Measure | Result | Bead |
-| --- | --- | --- |
-| Memory (PSS), 10 min idle after 60 s | 18.3 MiB median (18.1 to 18.4, n = 61 samples every 10 s) | `202d6fb1` |
-| Idle CPU, same 10 min | 0.18% of one core (0.1 to 0.3% per 10 s, n = 60), with the cursor blinking once a second | `202d6fb1` |
-| Start-up to first frame | 41.4 ms median (41.0 to 42.1 ms, n = 5), after one first start following the build (43.1 ms) | `202d6fb1` |
-| Validated reload, save to swapped frame | 57.7 ms median (55.7 to 61.2 ms, n = 4); rebuilding and validating the new view took 3.7 ms (3.6 to 3.9 ms, n = 5). A broken save was rejected and the last good bar kept | `5bda6d4b` |
-| `cal` panel slide, 5 opens and 5 closes | open: 30 to 32 frames in 203 to 205 ms; close: 25 frames in 181 to 185 ms; longest gap between frames 8.7 ms (one frame is 8.3 ms) | `5bda6d4b` |
+| Measure | Result |
+| --- | --- |
+| Memory (PSS), 10 min idle after 60 s | 18.3 MiB median (18.1 to 18.4, n = 61 samples every 10 s) |
+| Idle CPU, same 10 min | 0.18% of one core (0.1 to 0.3% per 10 s, n = 60), with the cursor blinking once a second |
+| Start-up to first frame | 41.4 ms median (41.0 to 42.1 ms, n = 5), after one first start following the build (43.1 ms) |
+| Validated reload, save to swapped frame | 57.7 ms median (55.7 to 61.2 ms, n = 4); rebuilding and validating the new view took 3.7 ms (3.6 to 3.9 ms, n = 5). A broken save was rejected and the last good bar kept |
+| `cal` panel slide, 5 opens and 5 closes | open: 30 to 32 frames in 203 to 205 ms; close: 25 frames in 181 to 185 ms; longest gap between frames 8.7 ms (one frame is 8.3 ms) |
 
-Measured on 7 Dec 2026 in two sessions on one machine, at the Bead revisions in the table (the last two rows predate the cursor's change from a per-frame pulse to a once-a-second blink): release build (rustc 1.100.0), AMD Ryzen 5 7600, Linux 7.3.6, a private headless sway 1.12 rendering with GLES2 on the Radeon 610M (radeonsi, Mesa 26.3.1), one 2560x1440 output at scale 2 and 120 Hz; Bead drew with its CPU renderer.
+Measured on 7 Dec 2026 in two sessions on one machine, with the framework at `66ee7bcf` and the tour apps as committed here (the reload and slide rows were measured before the tour bar's cursor changed from a per-frame pulse to a once-a-second blink): release build (rustc 1.100.0), AMD Ryzen 5 7600, Linux 7.3.6, a private headless sway 1.12 rendering with GLES2 on the Radeon 610M (radeonsi, Mesa 26.3.1), one 2560x1440 output at scale 2 and 120 Hz; Bead drew with its CPU renderer.
 
 ## Documentation
 
