@@ -425,7 +425,8 @@ pub(super) fn layer_motion_completion_uses_cpu_reveal(
         && !compositor_has_contour
 }
 
-fn copy_layer_motion_pixels(target: &mut [u8], pixels: &[u8]) -> bool {
+/// SlotPool rounds each slot up to 64 bytes, so a canvas may be longer than its pixels (B0487).
+pub(super) fn copy_into_slot(target: &mut [u8], pixels: &[u8]) -> bool {
     let Some(target) = target.get_mut(..pixels.len()) else {
         return false;
     };
@@ -552,18 +553,18 @@ mod keyboard_policy_tests {
 
 #[cfg(test)]
 mod layer_motion_buffer_tests {
-    use super::copy_layer_motion_pixels;
+    use super::copy_into_slot;
 
     #[test]
     fn atlas_upload_accepts_slot_pool_alignment_padding_only_after_valid_pixels() {
         let pixels = (0..127).map(|value| value as u8).collect::<Vec<_>>();
         let mut padded = vec![0xEE; pixels.len() + 16];
-        assert!(copy_layer_motion_pixels(&mut padded, &pixels));
+        assert!(copy_into_slot(&mut padded, &pixels));
         assert_eq!(&padded[..pixels.len()], pixels);
         assert!(padded[pixels.len()..].iter().all(|byte| *byte == 0xEE));
 
         let mut short = vec![0; pixels.len() - 1];
-        assert!(!copy_layer_motion_pixels(&mut short, &pixels));
+        assert!(!copy_into_slot(&mut short, &pixels));
     }
 }
 
@@ -3187,7 +3188,7 @@ impl App {
                             .buffer
                             .canvas(&mut s.pool)
                             .ok_or("layer motion buffer is still compositor-owned")?;
-                        if !copy_layer_motion_pixels(target, &pixels) {
+                        if !copy_into_slot(target, &pixels) {
                             return Err(
                                 "reusable layer motion slot is smaller than its atlas".into()
                             );
@@ -3202,7 +3203,7 @@ impl App {
                             plan.atlas.stride as i32,
                             buffer_format,
                         )?;
-                        if !copy_layer_motion_pixels(bytes, &pixels) {
+                        if !copy_into_slot(bytes, &pixels) {
                             return Err("new layer motion slot is smaller than its atlas".into());
                         }
                         s.buffers.push(Reusable {
@@ -3233,7 +3234,7 @@ impl App {
                                 .buffer
                                 .canvas(&mut s.pool)
                                 .ok_or("terminal layer motion buffer is still compositor-owned")?;
-                            if !copy_layer_motion_pixels(target, &pixels) {
+                            if !copy_into_slot(target, &pixels) {
                                 return Err(
                                     "reusable terminal layer motion slot is too small".into()
                                 );
@@ -3252,7 +3253,7 @@ impl App {
                                 terminal.stride as i32,
                                 buffer_format,
                             )?;
-                            if !copy_layer_motion_pixels(bytes, &pixels) {
+                            if !copy_into_slot(bytes, &pixels) {
                                 return Err("new terminal layer motion slot is too small".into());
                             }
                             buffer.activate()?;

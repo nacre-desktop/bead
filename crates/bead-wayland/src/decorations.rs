@@ -350,7 +350,9 @@ impl App {
             if (*rw, *rh) != (w, h) {
                 return Err("Static decoration size mismatch".into());
             }
-            bytes.copy_from_slice(pixels);
+            if !super::rendering::copy_into_slot(bytes, pixels) {
+                return Err("Static decoration slot is smaller than its tile".into());
+            }
             role.set_position(spec.rect.x.round() as i32, spec.rect.y.round() as i32);
             role.set_desync();
             // The half-stroke inside the bar must remain visible too. Tiles
@@ -489,6 +491,17 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(inline, thread);
+    }
+    #[test]
+    fn an_unaligned_tile_fits_its_rounded_slot() {
+        // B0487: a 13x1014 tile is 52728 bytes; SlotPool hands out a 52736-byte slot for it.
+        let (specs, _) = specs("#336699");
+        let tile = &raster_tiles(&specs[..1], &[(13, 1014)], 1.).unwrap()[0].3;
+        let mut slot = vec![0xEE; tile.len().next_multiple_of(64)];
+        assert_eq!((tile.len(), slot.len()), (52728, 52736));
+        assert!(super::super::rendering::copy_into_slot(&mut slot, tile));
+        assert_eq!(&slot[..tile.len()], &tile[..]);
+        assert!(slot[tile.len()..].iter().all(|b| *b == 0xEE));
     }
     #[test]
     fn the_newest_palette_wins_with_one_job_at_a_time() {
