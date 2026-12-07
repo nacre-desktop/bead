@@ -97,17 +97,17 @@ A valid save swaps the new view in. A broken one keeps the last working UI on sc
 
 ## Performance
 
-Figures for Bead alone, measured on [`examples/tour-bar`](examples/tour-bar/), with their date, revision and setup.
+Bead alone, running [`examples/tour-bar`](examples/tour-bar/). Memory and CPU count the `bead` process only.
 
 | Measure | Result |
 | --- | --- |
-| Memory (PSS) after 60 s idle | TBD (measured on 10 Dec 2026) |
-| Idle CPU | TBD (measured on 10 Dec 2026) |
-| Start-up to first frame | TBD (measured on 10 Dec 2026) |
-| Validated reload, save to swapped frame | TBD (measured on 10 Dec 2026) |
-| Frame times while the `cal` panel slides | TBD (measured on 10 Dec 2026) |
+| Memory (PSS), 10 min idle after 60 s | 21.2 MiB median (19.1 to 22.0, n = 61 samples every 10 s) |
+| Idle CPU, same 10 min | 5.2% of one core (4.0 to 6.6% per 10 s, n = 60). The bar's blinking cursor repaints every frame; with the cursor held still: 0.01% and 18.2 MiB (5 min, n = 30) |
+| Start-up to first frame | 41.5 ms median (40.4 to 1499 ms, n = 5; only the first start after the build was slow) |
+| Validated reload, save to swapped frame | 57.7 ms median (55.7 to 61.2 ms, n = 4); rebuilding and validating the new view took 3.7 ms (3.6 to 3.9 ms, n = 5). A broken save was rejected and the last good bar kept |
+| `cal` panel slide, 5 opens and 5 closes | open: 30 to 32 frames in 203 to 205 ms; close: 25 frames in 181 to 185 ms; longest gap between frames 8.7 ms (one frame is 8.3 ms) |
 
-Setup: TBD (measured on 10 Dec 2026).
+Measured on 7 Dec 2026: Bead `5bda6d4b`, release build (rustc 1.100.0), AMD Ryzen 5 7600, Linux 7.3.6, a private headless sway 1.12 rendering with GLES2 on the Radeon 610M (radeonsi, Mesa 26.3.1), one 2560x1440 output at scale 2 and 120 Hz; Bead drew with its CPU renderer.
 
 ## Documentation
 
