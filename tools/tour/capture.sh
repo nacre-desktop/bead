@@ -41,8 +41,8 @@ PY
 }
 
 # shot NAME WALLPAPER STEPS APP...: start sway, run each app (2 s apart, so later ones stack on top), run
-# STEPS in the driver (`p ARGS` sends one private-pointer command, positions in logical px), then take one
-# frame with grim. Every process lives inside that sway session and ends with it.
+# STEPS in the driver (`p ARGS` sends one private-pointer command, positions in logical px; `even` waits for
+# the bar's cursor), then take one frame with grim. Every process lives inside that sway session and ends with it.
 shot() {
 	local name=$1 wall=$2 steps=$3 app
 	shift 3
@@ -52,6 +52,8 @@ shot() {
 		echo "set -u; exec > '$dir/drive.log' 2>&1; trap 'swaymsg exit' EXIT"
 		echo "exec 3> >(BEAD_PRIVATE_INPUT_PROOF=1 '$BIN/examples/private-pointer' > '$dir/pointer.log' 2>&1)"
 		echo "p() { if [ \$1 = move ]; then echo \"move \$2 \$3 1280 720\" >&3; else echo \"\$*\" >&3; fi; sleep .2; }"
+		# The bar's cursor shows on even seconds: land the shot (1.5 s after the steps) 0.4 s into one.
+		echo "even() { python3 -c 'import time; time.sleep((0.9 - time.time()) % 2)'; }"
 		for app in "$@"; do
 			echo "'$BIN/bead' run '$app' --seconds 60 > '$dir/$(basename "$app").log' 2>&1 &"
 			echo "sleep 2"
@@ -71,7 +73,7 @@ fonts || { echo "fonts failed" >&2; exit 1; }
 python3 "$TOUR/art.py" "$WORK/art" || exit 1
 W=$TOUR/wallpapers A=$WORK/art E=examples
 rc=0
-shot bar "$A/topo.jpg" "p move 1237 17; p click; sleep 1; p move 640 420" $E/tour-bar || rc=1
+shot bar "$A/topo.jpg" "p move 1237 17; p click; sleep 1; p move 640 420; even" $E/tour-bar || rc=1
 shot dock "$W/coast.jpg" "p move 534 668" $E/tour-dock || rc=1
 shot launcher "$A/bauhaus.png" "p move 640 34; p click; sleep 1; p move 1000 650" $E/tour-launcher || rc=1
 shot notifications "$W/canyon.jpg" "p move 1210 154; p click; sleep 1; p move 300 420" $E/tour-notifications || rc=1
@@ -86,7 +88,7 @@ for app in monitor now-playing notifications dock bar; do
 		cp "$TOUR/hero-palette.json" "$WORK/hero-apps/tour-$app/palette.json" || rc=1
 done
 H=$WORK/hero-apps
-shot hero "$W/jellyfish.jpg" "" $H/tour-monitor $H/tour-now-playing $H/tour-notifications $H/tour-dock $H/tour-bar || rc=1
+shot hero "$W/jellyfish.jpg" "even" $H/tour-monitor $H/tour-now-playing $H/tour-notifications $H/tour-dock $H/tour-bar || rc=1
 
 # WebP: the hero at 1920x1080, each tour picture cropped to its piece (16:9 boxes in physical px) at 1280x720.
 # The launcher's box starts below its strip, so the picture shows the panel without the strip's search button.

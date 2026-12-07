@@ -6,5 +6,11 @@ return {
         focus = function(s, n) s.focused = n end,
         noop = function() end,
     },
-    computed = {},
+    computed = {
+        -- The cursor shows on even seconds of the clock service's "HH:MM:SS" tick (and stays on without it).
+        cursor_on = function(s)
+            local second = tonumber(string.match(tostring(s["desktop.clock.seconds"]), "(%d+)$"))
+            return second == nil or second % 2 == 0
+        end,
+    },
 }

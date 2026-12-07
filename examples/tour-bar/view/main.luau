@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: MIT
 -- A minimal top bar in a terminal style: one monospace face, an inverse block for the focused workspace,
--- phosphor green on near-black and a cursor that blinks with ui.pulse (sampled by the paint stage, so the
--- blink runs no Luau). Workspaces, the prompt and the readings on the right are demo data; the clock is the
+-- phosphor green on near-black and a block cursor that blinks on and off with the clock's seconds tick
+-- (`cursor_on` in behavior.luau; `ui.pick` swaps the fill without rerunning this view, and nothing is drawn
+-- between ticks). Workspaces, the prompt and the readings on the right are demo data; the clock is the
 -- desktop clock service. Click a workspace to focus it, or the clock for `cal`.
 local ui = require("bead.ui")
 local MONO = "JetBrains Mono" -- any monospace face works; without it Bead falls back to the system font
@@ -34,7 +35,7 @@ return ui.Column { id = "bar", width = "fill", height = "fill", fill = ui.alpha(
             t("cwd", "~/src/bead ", "tertiary"), t("git", "git:(", "outline"), t("branch", "main", "secondary"),
             t("git-end", ") ", "outline"), t("cmd", "nvim view/main.luau ", "onSurfaceVariant"),
             ui.Box { id = "cursor", width = 8, height = 16, radius = 0,
-                fill = ui.alpha("primary", ui.pulse("cursor", 1.2, .15, .9)) } },
+                fill = ui.alpha("primary", ui.animated("cursor", ui.pick(ui.bind("cursor_on"), .9, 0), 0, "linear")) } },
         ui.Row { id = "readings", height = 18, gap = 10, align = "center",
             reading("cpu", "cpu", "12%", t("cpu-spark", "▁▂▄▃▅▆▃▂", "primary")), sep(1),
             reading("mem", "mem", "6.2G"), sep(2),

@@ -9,7 +9,7 @@ bead check examples/tour-bar
 bead run examples/tour-bar
 ```
 
-- Click a workspace to focus it; click the clock for the month. The cursor blinks with `ui.pulse`, which the paint stage samples, so the blink runs no Luau.
+- Click a workspace to focus it; click the clock for the month. The cursor blinks on and off once a second: a `computed` value follows the clock service's seconds and `ui.pick` swaps the cursor's fill, so the view does not rerun and nothing is drawn between ticks.
 - The clock and the month come from the `clock` desktop service. Workspaces, the prompt and the readings are **demo data**.
 - Style: phosphor green on near-black from `palette.json` roles; the face is JetBrains Mono (OFL), and Bead falls back to the system font without it.
 - Art: the wallpaper in the picture is `topo.jpg` from [`tools/tour/art.py`](../../tools/tour/art.py) (procedural, fixed seed). How the picture was taken: [`tools/tour`](../../tools/tour/README.md).
