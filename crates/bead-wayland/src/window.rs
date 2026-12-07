@@ -152,6 +152,7 @@ pub(super) fn key_command(keysym: Keysym, ctrl: bool) -> Option<&'static str> {
         Keysym::c if ctrl => "clipboard-copy",
         Keysym::x if ctrl => "clipboard-cut",
         Keysym::v if ctrl => "clipboard-paste",
+        Keysym::k if ctrl => "find",
         _ => return None,
     })
 }
@@ -1042,5 +1043,7 @@ mod key_command_tests {
         assert_eq!(key_command(Keysym::Page_Down, false), Some("page-down"));
         assert_eq!(key_command(Keysym::KP_Page_Up, false), Some("page-up"));
         assert_eq!(key_command(Keysym::KP_Page_Down, false), Some("page-down"));
+        assert_eq!(key_command(Keysym::k, true), Some("find"));
+        assert_eq!(key_command(Keysym::k, false), None);
     }
 }
