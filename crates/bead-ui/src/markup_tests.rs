@@ -5628,3 +5628,72 @@ return ui.Column{id="root",width=720,height=200,
     s.commit(scene);
     assert_eq!(store(&s, "last"), Value::Text("cancel".into()));
 }
+
+/// B0490: kit.TableEditor lays out 40 px rows of index, short and long fields, sends "<row>:<column>",
+/// edits one cell in place and goes quiet when disabled.
+#[test]
+fn table_editor_rows_click_edit_in_place_and_disabled() {
+    let f = fixture();
+    write_palette(&f);
+    let write = |editing: &str, enabled: &str| {
+        fs::write(
+            f.0.join("ui/main.luau"),
+            format!(
+                r#"local ui=require("bead.ui") local kit=require("bead.kit")
+return ui.Column{{id="root",width=400,height=200,
+ kit.TableEditor{{id="table",label="Workspace",field=ui.bind("query"),editing={editing},enabled={enabled},
+  rows={{{{index="1",short="home",long="Home"}},{{index="2",short="",long=""}}}},
+  on_edit="select",on_save=ui.action("select","saved"),on_cancel=ui.action("select","cancelled")}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    let geometry = |s: &Session, id: &str| {
+        let node = s.current_nodes.iter().find(|n| n.id.ends_with(id)).unwrap();
+        rect(&node.draw)
+    };
+    write("nil", "true");
+    let mut s = session(&f);
+    let (short1, long1, short2) = (
+        geometry(&s, "row-1.short"),
+        geometry(&s, "row-1.long"),
+        geometry(&s, "row-2.short"),
+    );
+    assert_eq!((short1.w, short1.h, long1.h), (64., 34., 34.));
+    assert_eq!(short2.y - short1.y, 40., "rows are 40 px apart");
+    assert_eq!(long1.x - short1.x, 64. + 10., "10 px between cells");
+    assert!(long1.w > 64.);
+    assert!(texts(&s).iter().any(|t| t == "—") && texts(&s).iter().any(|t| t == "Name"));
+    let (x, y) = node_center(&s, "row-2.short");
+    let scene = s.click(x, y).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "selected"), Value::Text("2:short".into()));
+    let (x, y) = node_center(&s, "row-1.long");
+    let scene = s.click(x, y).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "selected"), Value::Text("1:long".into()));
+    // The edited cell is an autofocused input with Escape, in the same box; the others stay buttons.
+    write(r#"{row=2,column="long"}"#, "true");
+    let scene = s.reload().unwrap();
+    s.commit(scene);
+    let edited = s
+        .current_nodes
+        .iter()
+        .find(|n| n.id.ends_with("row-2.long"))
+        .unwrap();
+    assert!(edited.input.is_some() && edited.autofocus && edited.on_cancel.is_some());
+    assert_eq!(rect(&edited.draw).h, 34.);
+    let short = s
+        .current_nodes
+        .iter()
+        .find(|n| n.id.ends_with("row-2.short"))
+        .unwrap();
+    assert!(short.input.is_none());
+    // Disabled: no cell is an interactive node.
+    write("nil", "false");
+    let scene = s.reload().unwrap();
+    s.commit(scene);
+    for id in ["row-1.short", "row-1.long", "row-2.short", "row-2.long"] {
+        assert!(!s.current_nodes.iter().any(|n| n.id.ends_with(id)), "{id}");
+    }
+}

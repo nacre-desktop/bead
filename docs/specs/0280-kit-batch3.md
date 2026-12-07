@@ -17,6 +17,8 @@ The design review's parked framework asks (0274 "Not built"): hover-only childre
 
 B0488 (Settings kit pass): `Switch` colours (on: `secondaryContainer` track, `primary` knob; off: outlined), `TextInput{outlined}`, `TextRow`/`ListEditor` editing in place with Escape, `SecretRow` outlined, autofocused and with a `hint`, `DeviceRow` `busy`/`error`, `ListEditor` Add as a `PillButton`; framework: `ui.TextInput` `on_cancel` (Escape, `Session::cancel_action`/`cancel_focused`), `autofocus` and `focus_border_width` (drawn by `decorate_inputs`), and a press on a text input only focuses it (it ran its Enter action).
 
+B0490 (settings overhaul K2): `kit.TableEditor`, rows of (index, short field, long field) edited in place; a click sends `on_edit` the argument "<row>:<column>", `editing` is `{row, column}`, the edited cell is an autofocused outlined `TextInput` (Enter saves, Escape cancels).
+
 ## Shell changes (next pin bump)
 
 - Replace `prewarm_osd_shadows()` with `bead::render::prewarm_shadows(&[(Rect::new(0., 0., 360., 64.), 32.)], 1.5)` (the review's OSD pill; one call with every shape) and drop the 396 px stand-in shape.

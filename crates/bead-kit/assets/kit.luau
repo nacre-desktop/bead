@@ -728,6 +728,38 @@ return function(ui, tokens)
         end
         return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=p.enabled,table.unpack(children)}
     end
+    -- N rows of (index, short field, long field), 40 px high (B0490): `rows` is `{index,short,long}`; an empty
+    -- cell shows its muted placeholder. A click sends `on_edit` (an action name) the argument "<row>:<column>"
+    -- (column "short" or "long"); `editing` is `{row=i,column=...}` and that cell becomes the outlined input in the
+    -- same box (Enter runs `on_save`, Escape `on_cancel`). `short_family` is the short column's font (e.g. icons).
+    function kit.TableEditor(p)
+        local on=p.enabled~=false
+        local label=p.label or ""
+        local ed=p.editing
+        local rows={id=p.id,width="fill",shrink=0}
+        for i,row in ipairs(p.rows) do
+            local cells={id="row-"..i,width="fill",height=40,gap=10,align="center",
+                ui.Text{id="index",text=row.index,width=22,shrink=0,text_align="center",font_size=tx.caption*4/3,color="onSurfaceVariant"}}
+            for _,c in ipairs{{"short",64,row.short,p.short_placeholder or "—","symbol",p.short_family},
+                    {"long","fill",row.long,p.long_placeholder or "Name","name"}} do
+                local col,width,text,hint,noun,family=table.unpack(c)
+                local shown=(text or "")~=""
+                local name=label.." "..row.index.." "..noun
+                local grow=width=="fill" and 1 or nil
+                if ed and ed.row==i and ed.column==col then
+                    cells[#cells+1]=kit.TextInput{id=col,text=p.field,width=width,grow=grow,height=34,outlined=true,autofocus=true,
+                        on_activate=p.on_save,on_cancel=p.on_cancel,aria_label=name}
+                else
+                    cells[#cells+1]=kit.Button(props(FIELD,{id=col,text=shown and text or hint,width=width,grow=grow,height=34,
+                        padding=sp.sm,press_scale=1,family=shown and family or nil,hover_fill=hover_tint("surface"),
+                        color=(shown and on) and "onSurface" or "onSurfaceVariant",aria_label=name,
+                        on_activate=maybe(ui.action(p.on_edit,i..":"..col),on)}))
+                end
+            end
+            rows[i]=ui.Row(cells)
+        end
+        return ui.Column(rows)
+    end
     function kit.ListEditor(p)
         local on=p.enabled~=false
         local rows={}

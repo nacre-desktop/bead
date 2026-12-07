@@ -2,7 +2,7 @@
 return {
     stores = { mode = "dark", volume = 60, muted = false, wifi = true, filter = "all", next_toast = 4,
         toasts = { { id = "t1", title = "First" }, { id = "t2", title = "Second" }, { id = "t3", title = "Third" } },
-        city = "Oslo", city_edit = "", editing = false, zone = "Europe/Oslo", ["join.secret"] = "", revealed = false },
+        city = "Oslo", city_edit = "", cell = "", editing = false, zone = "Europe/Oslo", ["join.secret"] = "", revealed = false },
     actions = {
         set_mode = function(s, id) s.mode = id end,
         set_volume = function(s, v) s.volume = v end,
