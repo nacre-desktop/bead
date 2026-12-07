@@ -17,16 +17,16 @@
 - `VirtualGrid`: virtualized keyed model; `model`, `key`, `render`, `scroll`.
 - `Transcript`: scrolling message list; `cells` (windowed model), `extent`, `width`, `on_action`. The Rust `transcript::Entry` that produces the cells takes `align_end` and `max_width` (a fraction of the row; 0 = full) per message, and an empty `label` drops the caption band (spec 0274).
 - `Composer`: multi-line message input; `text`, `placeholder`, `on_activate` (Enter; Shift+Enter breaks the line).
-- `PasswordField`: masked/revealed text; `text`, `revealed`, `on_toggle`.
+- `PasswordField`: masked/revealed text; `text`, `revealed`, `on_toggle`; `outlined`, `autofocus` and `on_cancel` go to its input (outlined, the reveal button sits inside the field's end).
 - `ActionButton`, `PillButton`, `ConfirmButton`: action variants; label/text and activation props.
-- `List`, `ListRow`, `Card`, `TextInput`, `Pill`: scrolling, row, container, input, and compact row primitives; `Card { shadow = true }` draws the panel shadow (spec 0280).
+- `List`, `ListRow`, `Card`, `TextInput`, `Pill`: scrolling, row, container, input, and compact row primitives; `Card { shadow = true }` draws the panel shadow (spec 0280). `TextInput { outlined = true }` is the form field: surface fill, a 1 px `outline` border, 12 px sides and a 2 px `primary` border while focused; it also takes `ui.TextInput`'s `on_cancel` (Escape) and `autofocus` (B0488).
 - `Badge`: 15 px count pill anchored to its parent's top-right corner (spec 0264); `text`, `tone` (fill role; ink is its on-colour or `surface`), optional `top`/`right`/`fill`/`color`; hidden for `""` or `"0"`.
 - `Bar`, `Panel`, `Popover`, `Tooltip`: edge-placed containers; `edge`, dimensions and children; `Popover` and `Tooltip` sit `bar_size` plus spacing from that edge. `Peek` is an alias of `Popover`.
 - `CollectionSwitcher`, `CollectionSwitcherMenu`: collection selection; `groups` (`{id, label}`), `current`, `on_toggle` / `on_switch`, `on_rename`, `editing`, `actions`. Every menu row is the kit's 40 px control height; `CollectionSwitcherMenuHeight(props)` returns the menu's natural content height for the same props, so a host can size its popout (B0366).
 - `LevelMeter`, `HelpText`, `Swatch`: meter, helper copy, and color sample primitives.
-- `FormRow`, `ToggleRow`, `ChoiceRow`, `NumberRow`, `TextRow`, `ListEditor`, `InfoRow`, `ChipsRow`, `DeviceRow`: settings/form rows; label, value, enabled, description and row-specific callbacks.
+- `FormRow`, `ToggleRow`, `ChoiceRow`, `NumberRow`, `TextRow`, `ListEditor`, `InfoRow`, `ChipsRow`, `DeviceRow`: settings/form rows; label, value, enabled, description and row-specific callbacks. `Switch` (B0488): on is a `secondaryContainer` track with a `primary` knob, off an outlined track with an `outline` knob. `TextRow` shows its value in an outlined field; editing puts the input in the same box (save and cancel inside its end), focused on mount, and Escape runs `on_cancel` (`ListEditor` likewise; its Add is a `PillButton`). `DeviceRow` takes `busy` (a busy ring, static, in place of the buttons) and `error` (a line in the `error` colour under the detail; the row grows).
 - `PickerList`: searchable item list; items, field, selection callback.
-- `SecretRow`: password/join row; field, revealed state, join and cancel actions.
+- `SecretRow`: password/join row; field, revealed state, join and cancel actions; an outlined `PasswordField` focused on mount (Escape runs `on_cancel`) and an optional `hint` line under the row (B0488).
 - `ApplyBar`: pending change prompt; text, apply/discard labels and callbacks.
 - `Select`, `SelectRow`: choice fields; options, selected text, open state, filter and actions.
 - `BlurredArtwork`: blurred image; `icon`, dimensions.

@@ -143,6 +143,13 @@ pub struct Node {
     /// TextInput shows one bullet per character and never exposes its value.
     #[serde(default)]
     pub masked: bool,
+    /// TextInput: the action Escape runs while it is focused, and its argument (B0488).
+    #[serde(default)]
+    pub on_cancel: Option<(String, Option<Value>)>,
+    #[serde(default)]
+    pub autofocus: bool,
+    #[serde(default)]
+    pub focus_border_width: f32,
     #[serde(default)]
     pub drag: bool,
     /// Opaque source data captured for pointer-driven surface transfers.

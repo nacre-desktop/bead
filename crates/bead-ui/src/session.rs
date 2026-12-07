@@ -592,6 +592,12 @@ impl Session {
                 .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
         }
         let (mut scene, mut nodes) = generation.materialize(&stores, &palette, self.viewport)?;
+        if let Some(id) = super::interaction::autofocus(&self.current_nodes, &nodes, &stores) {
+            stores
+                .commit(BTreeMap::from([("bead.focused".into(), Value::Text(id))]))
+                .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
+            (scene, nodes) = generation.materialize(&stores, &palette, self.viewport)?;
+        }
         if let Some(Value::Text(focused)) = stores.get("bead.focused")
             && !focused.is_empty()
             && !nodes
@@ -1075,6 +1081,12 @@ impl Session {
                     .map_err(|e| generation.script.error(e))?;
                 (scene, nodes) = materialize(&stores)?;
             }
+        }
+        if let Some(id) = super::interaction::autofocus(&self.current_nodes, &nodes, &stores) {
+            stores
+                .commit(BTreeMap::from([("bead.focused".into(), Value::Text(id))]))
+                .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
+            (scene, nodes) = materialize(&stores)?;
         }
         if let Some(Value::Text(focused)) = stores.get("bead.focused")
             && !focused.is_empty()

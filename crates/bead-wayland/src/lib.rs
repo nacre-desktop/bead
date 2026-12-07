@@ -722,6 +722,10 @@ pub trait SceneSource {
     fn focused_dismiss(&self) -> bool {
         false
     }
+    /// The focused input takes Escape (its `on_cancel`), so Escape does not close the panel (B0488).
+    fn focused_cancel(&self) -> bool {
+        false
+    }
     fn dismiss_at(&self, x: f32, y: f32) -> bool {
         self.input_regions()
             .iter()

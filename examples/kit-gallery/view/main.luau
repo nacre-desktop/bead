@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: MIT
--- One of each kit component added in specs 0274, 0276 and 0280, on a dark palette.
+-- One of each kit component added in specs 0274, 0276 and 0280, and the B0488 Settings pass, on a dark palette.
 local ui = require("bead.ui")
 local kit = require("bead.kit")
 local function caption(text) return ui.Text { text = text, height = 18, font_size = 12, color = "onSurfaceVariant" } end
@@ -17,6 +17,31 @@ local batch3 = ui.Column { id = "batch3", width = 400, gap = 10,
             return kit.NoticeRow { id = item.id, width = 380, caption = "Mail · now", title = item.title, body = "Lunch at noon?",
                 on_dismiss = ui.action("drop_toast", item.id) }
         end } },
+}
+-- B0488: the Settings kit pass. The first text row is live: click it, Escape cancels, check saves.
+local settings = ui.Column { id = "settings", width = 600, gap = 10,
+    caption("Switch: on, off, disabled"),
+    ui.Row { id = "switches", height = 32, gap = 12, align = "center",
+        kit.Switch { id = "on", checked = ui.bind("wifi"), aria_label = "Wi-Fi", on_activate = ui.action("toggle_wifi") },
+        kit.Switch { id = "off", checked = false, aria_label = "Quiet", on_activate = ui.action("noop") },
+        kit.Switch { id = "disabled", checked = true, aria_label = "Locked" } },
+    caption("TextRow at rest and editing"),
+    kit.TextRow { id = "city", label = "Home city", description = "Shown under the clock", text = ui.resolve_for_check(ui.bind("city")),
+        editing = ui.resolve_for_check(ui.bind("editing")), field = ui.bind("city_edit"), on_edit = ui.action("edit"),
+        on_save = ui.action("save"), on_cancel = ui.action("cancel"), save_label = "Save", cancel_label = "Cancel" },
+    kit.TextRow { id = "zone", label = "Time zone", editing = true, field = ui.bind("zone"), on_save = ui.action("noop"),
+        on_cancel = ui.action("noop"), save_label = "Save", cancel_label = "Cancel" },
+    caption("SecretRow with a hint"),
+    kit.SecretRow { id = "secret", label = "Password", field = ui.bind("join.secret"), revealed = ui.bind("revealed"),
+        on_toggle = ui.action("toggle_reveal"), on_join = ui.action("noop"), on_cancel = ui.action("noop"), join_label = "Join",
+        cancel_label = "Cancel", show_label = "Show password", hide_label = "Hide password",
+        hint = "Workshop · at least 8 characters · Enter joins, Escape cancels" },
+    caption("DeviceRow, busy with an error"),
+    kit.DeviceRow { id = "device", icon = "wifi", title = "Workshop", detail = "Connecting…", busy = true,
+        error = "The first try timed out; trying again." },
+    caption("ListEditor"),
+    kit.ListEditor { id = "list", label = "Startup apps", items = { { id = "mail", label = "Mail" } }, add_label = "Add",
+        remove_label = "Remove", on_remove = "noop", on_edit = ui.action("noop") },
 }
 return ui.Row { id = "page", width = "fill", height = "fill", fill = "surface",
   ui.Column {
@@ -51,4 +76,5 @@ return ui.Row { id = "page", width = "fill", height = "fill", fill = "surface",
         on_activate = ui.action("noop") },
   },
   ui.Column { id = "right", width = 440, height = "fill", padding = 20, batch3 },
+  ui.Column { id = "kit-b0488", width = 640, height = "fill", padding = 20, settings },
 }

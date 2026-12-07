@@ -4,5 +4,5 @@ view = "view/main.luau"
 palette = "palette.json"
 
 [window]
-size = [900, 860]
-min_size = [880, 820]
+size = [1540, 860]
+min_size = [1520, 820]

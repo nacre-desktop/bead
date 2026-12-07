@@ -37,16 +37,20 @@ return function(ui, tokens)
         return kit.Button(props(p,{width=40,padding=0,text_align="center",family=tokens.fonts.icon,font_size=tokens.icons.large*4/3}))
     end
     function kit.StatusIcon(p) return kit.Button(p) end
+    -- A 38x22 track in a 46x32 hit box (B0488). On: a secondaryContainer track with an 18 px primary knob (the
+    -- owner's preference, readable in the Orient palette); off: an outlined track with a 14 px outline knob.
     function kit.Switch(p)
         local checked=value(p.checked,false)
         local opacity=p.on_activate~=nil and 1 or .4
         local out=props(p,{width=46,height=32,padding=0,fill="transparent",
             radius=16,hover_fill="transparent",selected_fill="transparent",clip_children=true,
             aria_label=checked and "On" or "Off"},{checked=true})
-        out[1]=ui.Box{id="track",position="absolute",left=4,top=5,width=38,height=22,radius=11,
-            fill=ui.alpha(checked and "primaryVivid" or "surfaceContainerHighest",opacity),
-            ui.Box{id="thumb",position="absolute",left=checked and 19 or 3,top=3,width=16,height=16,radius=8,
-                fill=ui.alpha(checked and "onPrimaryVivid" or "onSurfaceVariant",opacity)}}
+        local knob=checked and 18 or 14
+        out[1]=ui.Box{id="track",position="absolute",left=4,top=5,width=38,height=22,radius=11,border_width=1,
+            fill=ui.alpha(checked and "secondaryContainer" or "surfaceContainerHighest",opacity),
+            border_color=ui.alpha(checked and "secondaryContainer" or "outline",opacity),
+            ui.Box{id="thumb",position="absolute",left=checked and 18 or 4,top=(22-knob)/2,width=knob,height=knob,radius=knob/2,
+                fill=ui.alpha(checked and "primary" or "outline",opacity)}}
         return kit.Button(out)
     end
     -- A rounded track, filled part, and handle, all inset 6 px.
@@ -402,14 +406,20 @@ return function(ui, tokens)
     -- Secret input plus a show/hide button. `text` must be a mutable store named `*.secret`
     -- (kept out of traces and saved state); `revealed` is a bool, `on_toggle` flips it and
     -- `on_activate` runs on Enter. Masked fields stay out of accessibility, IME context and copy.
+    -- `outlined`, `autofocus` and `on_cancel` (Escape) go to the input; outlined, the button sits inside the field's end.
     function kit.PasswordField(p)
         local shown=value(p.revealed,false)
         local out=props(p,{gap=tokens.spacing.xs,align="center",height=40},
-            {text=true,revealed=true,on_toggle=true,on_activate=true,placeholder=true,show_label=true,hide_label=true,aria_label=true})
-        out[1]=kit.TextInput{id="field",text=p.text,placeholder=p.placeholder,masked=not shown,grow=1,
-            aria_label=p.aria_label,on_activate=p.on_activate}
-        out[2]=kit.IconButton{id="reveal",text=shown and "visibility_off" or "visibility",
+            {text=true,revealed=true,on_toggle=true,on_activate=true,placeholder=true,show_label=true,hide_label=true,aria_label=true,
+                outlined=true,autofocus=true,on_cancel=true})
+        out[1]=kit.TextInput{id="field",text=p.text,placeholder=p.placeholder,masked=not shown,grow=1,aria_label=p.aria_label,
+            on_activate=p.on_activate,on_cancel=p.on_cancel,autofocus=p.autofocus,outlined=p.outlined,padding_right=p.outlined and 40 or nil}
+        local reveal={id="reveal",text=shown and "visibility_off" or "visibility",
             aria_label=shown and p.hide_label or p.show_label,on_activate=p.on_toggle}
+        if p.outlined then
+            reveal.position,reveal.right,reveal.top,reveal.width,reveal.height,reveal.fill="absolute",tokens.spacing.xs,(out.height-32)/2,32,32,"transparent"
+        end
+        out[2]=kit.IconButton(reveal)
         return ui.Row(out)
     end
     -- Text button for forms and prompts: centred label, `primary` fills with the primary role while
@@ -486,7 +496,14 @@ return function(ui, tokens)
     -- `label_size`, `label_zoom`, `max_labels`, `lod_zoom`, `far_edge_alpha`).
     function kit.GraphCanvas(p) return ui.Graph(props(p,{width="fill",height="fill",fill="surface",radius=tokens.radii.small})) end
     function kit.Card(p) return ui.Column(props(p,{padding=tokens.spacing.md,gap=tokens.spacing.sm,radius=tokens.radii.medium,fill="surfaceContainer"})) end
-    function kit.TextInput(p) return ui.TextInput(props(p,{height=40,padding=tokens.spacing.sm,radius=tokens.radii.small,font_size=tokens.text.body*4/3})) end
+    -- The form field look (B0488): surface fill, a 1 px outline border and 12 px sides.
+    local FIELD=table.freeze{fill="surface",border_width=1,border_color="outline",padding_left=tokens.spacing.md,padding_right=tokens.spacing.md}
+    -- `outlined` takes the form field look, with a 2 px primary border while focused.
+    function kit.TextInput(p)
+        local base={height=40,padding=tokens.spacing.sm,radius=tokens.radii.small,font_size=tokens.text.body*4/3}
+        if p.outlined then base=props(FIELD,base) base.focus_border_width=2 end
+        return ui.TextInput(props(p,base,{outlined=true}))
+    end
     function kit.Pill(p) return ui.Row(p) end
     -- Count badge (spec 0264): a 15 px pill anchored to the top-right corner of its parent, an icon box
     -- with a size. `tone` is the fill role; the ink is its on-colour, or the surface colour for host
@@ -692,19 +709,23 @@ return function(ui, tokens)
             ui.Text{id="value",text=p.text..(p.unit or ""),width=64,height=24,text_align="center",font_size=tx.body*4/3,color="onSurface"},
             kit.IconButton{id="increase",text="add",aria_label=p.label.." +",on_activate=maybe(p.on_increase,on and not p.at_max)}}
     end
-    -- Value as a button; editing shows the shared text field with save and cancel.
+    -- The value in an outlined field; editing swaps in the text input in the same box (focused on mount, Escape
+    -- runs `on_cancel`) with save and cancel inside its end, so nothing moves.
     function kit.TextRow(p)
         local on=p.enabled~=false
-        if p.editing then
-            return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=p.enabled,
-                kit.TextInput{id="field",text=p.field,width=220,aria_label=p.label},
-                kit.IconButton{id="save",text="check",aria_label=p.save_label,on_activate=p.on_save},
-                kit.IconButton{id="cancel",text="close",aria_label=p.cancel_label,on_activate=p.on_cancel}}
-        end
         local children={}
         if p.swatch then table.insert(children,kit.Swatch{id="swatch",color=p.swatch,label=p.label}) end
-        table.insert(children,kit.Button{id="edit",text=p.text,width=220,height=32,padding=sp.xs,padding_left=sp.sm,aria_label=p.label..": "..p.text,
-            on_activate=maybe(p.on_edit,on)})
+        if p.editing then
+            local icon={position="absolute",top=sp.xs,width=32,height=32,fill="transparent"}
+            table.insert(children,ui.Box{width=240,height=40,shrink=0,
+                kit.TextInput{id="field",text=p.field,width=240,outlined=true,padding_right=32*2+sp.xs*3,aria_label=p.label,
+                    autofocus=true,on_cancel=p.on_cancel},
+                kit.IconButton(props(icon,{id="save",text="check",right=32+sp.xs*2,aria_label=p.save_label,on_activate=p.on_save})),
+                kit.IconButton(props(icon,{id="cancel",text="close",right=sp.xs,aria_label=p.cancel_label,on_activate=p.on_cancel}))})
+        else
+            table.insert(children,kit.Button(props(FIELD,{id="edit",text=p.text,width=240,height=40,padding=sp.sm,press_scale=1,
+                hover_fill=hover_tint("surface"),aria_label=p.label..": "..p.text,on_activate=maybe(p.on_edit,on)})))
+        end
         return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=p.enabled,table.unpack(children)}
     end
     function kit.ListEditor(p)
@@ -726,11 +747,11 @@ return function(ui, tokens)
         local add
         if p.editing then
             add=ui.Row{id="add",width="fill",gap=sp.sm,align="center",
-                kit.TextInput{id="field",text=p.field,grow=1,aria_label=p.label},
+                kit.TextInput{id="field",text=p.field,grow=1,outlined=true,autofocus=true,on_cancel=p.on_cancel,aria_label=p.label},
                 kit.IconButton{id="save",text="check",aria_label=p.save_label,on_activate=p.on_save},
                 kit.IconButton{id="cancel",text="close",aria_label=p.cancel_label,on_activate=p.on_cancel}}
         else
-            add=kit.Button{id="add",text=p.add_label,height=32,width=120,padding=sp.xs,padding_left=sp.sm,on_activate=maybe(p.on_edit,on)}
+            add=kit.PillButton{id="add",glyph="add",label=p.add_label,on_activate=maybe(p.on_edit,on)}
         end
         return ui.Column{id=p.id,width="fill",shrink=0,gap=sp.xs,padding=sp.sm,
             ui.Text{id="label",text=p.label,height=20,font_size=tx.body*4/3,color=on and "onSurface" or "onSurfaceVariant"},
@@ -757,6 +778,7 @@ return function(ui, tokens)
     -- A device or entity line: icon, title and detail on the left, buttons on the right, and an optional
     -- slider line below (`slider`: `{value,min,max,step,label,prefix,text,enabled}`; the new value goes to
     -- `on_action` as `prefix..value`). `buttons`: `{id,label,icon,selected,enabled}`; `id` is the argument.
+    -- `busy` shows a busy ring in place of the buttons; `error` is a line in the error colour under the detail.
     function kit.DeviceRow(p)
         local on=p.enabled~=false
         local buttons={id="buttons",gap=sp.xs,align="center"}
@@ -773,15 +795,21 @@ return function(ui, tokens)
                     aria_label=p.title..": "..b.label,on_activate=action}
             end
         end
-        local head={id=p.slider and "head" or p.id,width="fill",height=56,shrink=0,gap=sp.md,align="center",padding_left=sp.sm,padding_right=sp.sm,
-            radius=tokens.radii.small}
+        local err=(p.error or "")~=""
+        local head={id=p.slider and "head" or p.id,width="fill",height=err and 74 or 56,shrink=0,gap=sp.md,align="center",padding_left=sp.sm,
+            padding_right=sp.sm,radius=tokens.radii.small}
         if p.icon then
             head[#head+1]=ui.Text{id="icon",text=p.icon,width=24,height=24,shrink=0,family=tokens.fonts.icon,font_size=tokens.icons.large*4/3,color="onSurfaceVariant"}
         end
         head[#head+1]=ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
             ui.Text{id="label",text=p.title,font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
-            ui.Text{id="description",text=p.detail or "",visible=(p.detail or "")~="",font_size=tx.caption*4/3,height=16,color="onSurfaceVariant"}}
-        head[#head+1]=ui.Row(buttons)
+            ui.Text{id="description",text=p.detail or "",visible=(p.detail or "")~="",font_size=tx.caption*4/3,height=16,color="onSurfaceVariant"},
+            err and ui.Text{id="error",text=p.error,font_size=tx.caption*4/3,height=16,color="error"} or nil}
+        -- shortcut: the ring does not turn (an Arc angle marker relayouts every frame); animate it if Arc angles patch.
+        head[#head+1]=p.busy and ui.Box{id="busy",width=24,height=24,shrink=0,
+            ui.Arc{id="track",position="absolute",left=3,top=3,width=18,height=18,start_angle=0,sweep_angle=360,stroke_width=2,color="outlineVariant"},
+            ui.Arc{id="head",position="absolute",left=3,top=3,width=18,height=18,start_angle=-90,sweep_angle=90,stroke_width=2,color="primary"}}
+            or ui.Row(buttons)
         head=ui.Row(head)
         if not p.slider then return head end
         local s=p.slider
@@ -813,14 +841,20 @@ return function(ui, tokens)
             kit.TextInput{id="filter",text=p.field,placeholder=p.placeholder,width="fill",aria_label=p.placeholder},
             ui.Column(rows)}
     end
-    -- Ask for a secret in a form: label, the masked field (`field` is a `*.secret` store) and two buttons.
+    -- Ask for a secret in a form: label, the outlined masked field (`field` is a `*.secret` store; focused on mount,
+    -- Escape runs `on_cancel`), two buttons and an optional `hint` line under the row.
     function kit.SecretRow(p)
         local on=p.enabled~=false
-        return kit.FormRow{id=p.id,label=p.label,description="",enabled=on,height=56,
+        local hint=(p.hint or "")~=""
+        local row=kit.FormRow{id=hint and "row" or p.id,label=p.label,description="",enabled=on,height=56,
             kit.PasswordField{id="password",text=p.field,revealed=p.revealed,on_toggle=p.on_toggle,on_activate=maybe(p.on_join,on),width=240,
-                placeholder=p.label,show_label=p.show_label,hide_label=p.hide_label,aria_label=p.label},
-            kit.Button{id="join",text=p.join_label,width=88,height=32,padding=sp.xs,fill="primaryContainer",color="onPrimaryContainer",on_activate=maybe(p.on_join,on)},
-            kit.Button{id="cancel",text=p.cancel_label,width=88,height=32,padding=sp.xs,on_activate=p.on_cancel}}
+                placeholder=p.label,show_label=p.show_label,hide_label=p.hide_label,aria_label=p.label,
+                outlined=true,autofocus=true,on_cancel=p.on_cancel},
+            kit.Button{id="join",text=p.join_label,width=88,height=32,padding=sp.xs,text_align="center",fill="primaryContainer",color="onPrimaryContainer",on_activate=maybe(p.on_join,on)},
+            kit.Button{id="cancel",text=p.cancel_label,width=88,height=32,padding=sp.xs,text_align="center",on_activate=p.on_cancel}}
+        if not hint then return row end
+        return ui.Column{id=p.id,width="fill",shrink=0,row,
+            ui.Text{id="hint",text=p.hint,width="fill",height=16,padding_left=sp.sm,font_size=tx.caption*4/3,color="onSurfaceVariant"}}
     end
     -- A choice that needs an explicit apply: shows what is pending and offers both ways out. The buttons keep
     -- their width (`shrink=0`); the sentence takes what is left and clips.

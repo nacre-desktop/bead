@@ -25,6 +25,7 @@ struct Mirror {
     wakeup_at: Option<std::time::Instant>,
     drag_visuals: Vec<crate::DragVisual>,
     focused_dismiss: bool,
+    focused_cancel: bool,
     tracks_origin: bool,
     outside_dismiss: bool,
     scroll_regions: Vec<Rect>,
@@ -76,6 +77,7 @@ impl Mirror {
             wakeup_at,
             drag_visuals: source.drag_visuals(),
             focused_dismiss: source.focused_dismiss(),
+            focused_cancel: source.focused_cancel(),
             tracks_origin: source.tracks_origin(),
             outside_dismiss: source.outside_dismiss(),
             scroll_regions: source.scroll_regions(),
@@ -1577,6 +1579,9 @@ impl SceneSource for Source {
     }
     fn focused_dismiss(&self) -> bool {
         self.mirror.focused_dismiss
+    }
+    fn focused_cancel(&self) -> bool {
+        self.mirror.focused_cancel
     }
     fn pointer_cursor(&self, x: f32, y: f32) -> &str {
         self.mirror.region_at(x, y).map_or("default", |r| r.cursor)

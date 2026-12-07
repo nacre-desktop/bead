@@ -2006,7 +2006,12 @@ impl App {
             let command = window::key_command(event.keysym, self.modifiers.ctrl);
             if let Some(command) = command {
                 if panel
-                    && ((command == "escape" && self.pearl.is_none())
+                    && ((command == "escape"
+                        && self.pearl.is_none()
+                        && !self
+                            .panel_runtime
+                            .as_ref()
+                            .is_some_and(|r| r.focused_cancel()))
                         || (command == "enter"
                             && self
                                 .panel_runtime

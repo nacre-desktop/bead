@@ -57,7 +57,10 @@ ui.Button { id="save", text="Save", on_activate=ui.action("save") }
 ```
 ```luau
 ui.TextInput { id="name", text=ui.bind("name"), placeholder="Name" }
--- Editable input; text must bind to a mutable store.
+-- Editable input; text must bind to a mutable store. on_activate runs on Enter (a click only focuses it),
+-- on_cancel=ui.action(...) on Escape (consumed: a panel stays open), autofocus=true takes the focus when it
+-- first appears unless another input has it, focus_border_width=2 draws its own border that wide in primary while focused
+-- (with the caret, by Session::decorate_inputs).
 ```
 ```luau
 ui.Image { id="image", path="logo.png", width=120, height=80 }

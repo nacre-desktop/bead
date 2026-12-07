@@ -1495,6 +1495,7 @@ impl SceneSource for FolderView {
             UiEvent::Drag { x, y } => self.session.drag_action(*x, *y),
             UiEvent::Command { command, .. } => match command.as_str() {
                 "enter" | "space" => self.session.focused_action(),
+                "escape" => self.session.cancel_action(),
                 "left" | "right" => self.session.range_action(command == "left"),
                 _ => None,
             },
@@ -1548,7 +1549,10 @@ impl SceneSource for FolderView {
             UiEvent::Command { command, shift } => match command.as_str() {
                 "tab" => self.session.focus_next(shift)?,
                 "enter" | "space" => self.session.activate_focused()?,
-                "escape" => self.session.graph_key("escape")?.flatten(),
+                "escape" => match self.session.cancel_focused()? {
+                    Some(scene) => scene,
+                    None => self.session.graph_key("escape")?.flatten(),
+                },
                 "left" => self
                     .session
                     .edit_key(crate::ui::input::EditKey::Left, shift)?,
@@ -1768,6 +1772,9 @@ impl SceneSource for FolderView {
     }
     fn surrounding_text(&self) -> Option<(String, i32, i32)> {
         self.session.surrounding_text()
+    }
+    fn focused_cancel(&self) -> bool {
+        self.session.cancel_action().is_some()
     }
     fn accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
         Some(self.session.accessibility_tree())

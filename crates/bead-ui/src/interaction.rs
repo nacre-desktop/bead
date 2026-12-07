@@ -14,6 +14,15 @@ pub(super) fn deferred_matches(nodes: &[Node], pending: &super::session::Deferre
                 && node.action_arg.clone().unwrap_or(Value::Bool(true)) == pending.argument
         })
 }
+/// `autofocus` (B0488): an input that was not in `before` takes the focus, unless an input has it.
+pub(super) fn autofocus(before: &[Node], nodes: &[Node], stores: &Stores) -> Option<String> {
+    let mounted = nodes
+        .iter()
+        .find(|n| n.autofocus && n.input.is_some() && before.iter().all(|b| b.id != n.id))?;
+    let typing = matches!(stores.get("bead.focused"), Some(Value::Text(id))
+        if nodes.iter().any(|n| &n.id == id && n.input.is_some()));
+    (!typing).then(|| mounted.id.clone())
+}
 fn defers_for_transfer(node: &Node, nodes: &[Node], x: f32, y: f32) -> bool {
     node.action.is_some()
         && nodes.iter().any(|source| {
@@ -224,6 +233,7 @@ impl Session {
         let hit = self.hit(x, y, false);
         let deferred = hit.is_some_and(|node| {
             node.action.is_some()
+                && node.input.is_none()
                 && (node.activate_on_release
                     || defers_for_transfer(node, &self.current_nodes, x, y))
         });
@@ -243,7 +253,12 @@ impl Session {
         let (action, focused, deferred_action, action_arg) =
             hit.map_or((None, String::new(), None, Value::Bool(true)), |node| {
                 (
-                    if deferred { None } else { node.action.clone() },
+                    // A text input's `on_activate` is its Enter action: a press only focuses it.
+                    if deferred || node.input.is_some() {
+                        None
+                    } else {
+                        node.action.clone()
+                    },
                     if (!deferred || node.input.is_some())
                         && (node.input.is_some() || node.focusable)
                     {
@@ -758,7 +773,7 @@ impl Session {
         if self.scrollbar_hit(x, y).is_some() {
             return None;
         }
-        let node = self.hit(x, y, false)?;
+        let node = self.hit(x, y, false).filter(|node| node.input.is_none())?;
         Some((
             node.id.clone(),
             node.action.clone()?,
@@ -1046,6 +1061,27 @@ impl Session {
         )?;
         self.stage_state(stores)
     }
+    /// Escape in the focused text input: its `on_cancel` as `(id, action, argument)` (B0488).
+    pub fn cancel_action(&self) -> Option<(String, String, Value)> {
+        let Value::Text(focused) = self.stores.get("bead.focused")? else {
+            return None;
+        };
+        let node = self.current_nodes.iter().find(|n| &n.id == focused)?;
+        let (action, argument) = node.on_cancel.clone()?;
+        Some((
+            node.id.clone(),
+            action,
+            argument.unwrap_or(Value::Bool(true)),
+        ))
+    }
+    /// Escape: run the focused input's `on_cancel`; None (the key goes on) when it has none.
+    pub fn cancel_focused(&mut self) -> Result<Option<Option<Scene>>, Diagnostic> {
+        let Some((_, action, argument)) = self.cancel_action() else {
+            return Ok(None);
+        };
+        let stores = self.act(&action, &self.stores, argument)?;
+        self.stage_state(stores).map(Some)
+    }
     pub(super) fn focused_input(&self) -> Option<(String, String, String)> {
         let Value::Text(focused) = self.stores.get("bead.focused")? else {
             return None;
@@ -1223,6 +1259,24 @@ impl Session {
         let Some(node) = nodes.iter().find(|n| &n.id == focused && n.input.is_some()) else {
             return Ok(());
         };
+        // `focus_border_width` (B0488): the input's own box is outlined that wide in `primary` while focused.
+        let own_box = scene
+            .layers
+            .iter()
+            .find(|layer| layer.id == node.id)
+            .and_then(|layer| {
+                layer
+                    .own
+                    .clone()
+                    .find(|&i| matches!(scene.primitives[i], Primitive::Rounded { .. }))
+            });
+        if node.focus_border_width > 0.
+            && let Some(Primitive::Rounded { border, .. }) =
+                own_box.map(|i| &mut scene.primitives[i])
+        {
+            let primary = self.palette.get("primary").unwrap_or([120, 120, 120, 255]);
+            *border = Some((primary, node.focus_border_width));
+        }
         let Some(Value::Text(value)) = stores.get(node.input.as_ref().unwrap()) else {
             return Ok(());
         };

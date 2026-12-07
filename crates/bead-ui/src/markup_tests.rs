@@ -5473,3 +5473,158 @@ return ui.Panel{id="panel",width=300,height=60,
     empty_updates(&mut s, 1);
     assert_eq!(calls.get(), mid + 1);
 }
+
+fn store(s: &Session, name: &str) -> Value {
+    s.stores.get(name).cloned().unwrap()
+}
+
+#[test]
+fn escape_in_a_text_input_runs_its_on_cancel_and_only_there() {
+    let f = fixture();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui")
+return ui.Panel{id="panel",width=300,height=200,padding=0,
+ ui.TextInput{id="edit",text=ui.bind("query"),on_cancel=ui.action("select","cancelled"),width=280,height=40},
+ ui.TextInput{id="plain",text=ui.bind("query"),width=280,height=40},
+ ui.Button{id="nav",text="Home",on_activate=ui.action("select","a")}}"#,
+    )
+    .unwrap();
+    let mut s = session(&f);
+    let scene = s.focus_id("panel.edit").unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(
+        s.cancel_action(),
+        Some((
+            "panel.edit".into(),
+            "select".into(),
+            Value::Text("cancelled".into())
+        ))
+    );
+    let scene = s.cancel_focused().unwrap().unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "selected"), Value::Text("cancelled".into()));
+    // Another input or a button has no on_cancel: Escape goes on to the host.
+    for id in ["panel.plain", "panel.nav"] {
+        let scene = s.focus_id(id).unwrap().unwrap();
+        s.commit(scene);
+        assert!(s.cancel_action().is_none(), "{id}");
+        assert!(s.cancel_focused().unwrap().is_none(), "{id}");
+    }
+    // The property belongs to text inputs.
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui")
+return ui.Panel{id="panel",width=300,height=200,
+ ui.Button{id="nav",text="Home",on_cancel=ui.action("select","a")}}"#,
+    )
+    .unwrap();
+    let error = s.reload().err().unwrap().message;
+    assert!(error.contains("on_cancel needs a TextInput"), "{error}");
+}
+
+#[test]
+fn autofocus_takes_the_focus_when_an_input_mounts_never_from_a_focused_input() {
+    let f = fixture();
+    fs::write(
+        f.0.join("ui/behavior.luau"),
+        r#"return {stores={open=false,a="",b=""},actions={toggle=function(s) s.open=not s.open end},computed={}}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui")
+local open=ui.resolve_for_check(ui.bind("open"))
+return ui.Panel{id="panel",width=300,height=200,padding=0,
+ ui.Button{id="open",text="Open",width=80,height=40,on_activate=ui.action("toggle")},
+ ui.TextInput{id="other",text=ui.bind("b"),width=280,height=40},
+ open and ui.TextInput{id="field",text=ui.bind("a"),autofocus=true,width=280,height=40} or nil}"#,
+    )
+    .unwrap();
+    let mut s = session(&f);
+    let (x, y) = node_center(&s, "panel.open");
+    let scene = s.click(x, y).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "bead.focused"), Value::Text("panel.field".into()));
+    // Mount only: a later rebuild leaves the focus where the user put it.
+    let scene = s.focus_id("panel.open").unwrap().unwrap();
+    s.commit(scene);
+    let scene = s
+        .update(BTreeMap::from([("a".into(), Value::Text("x".into()))]))
+        .unwrap()
+        .unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "bead.focused"), Value::Text("panel.open".into()));
+    // Unmount, then mount it while another input has the focus: that input keeps it.
+    let scene = s.click(x, y).unwrap().unwrap();
+    s.commit(scene);
+    assert!(!s.current_nodes.iter().any(|n| n.id == "panel.field"));
+    let scene = s.focus_id("panel.other").unwrap().unwrap();
+    s.commit(scene);
+    let scene = s
+        .update(BTreeMap::from([("open".into(), Value::Bool(true))]))
+        .unwrap()
+        .unwrap();
+    s.commit(scene);
+    assert!(s.current_nodes.iter().any(|n| n.id == "panel.field"));
+    assert_eq!(store(&s, "bead.focused"), Value::Text("panel.other".into()));
+}
+
+/// D2 (B0488): a click on a masked kit.PasswordField in a kit.SecretRow focused it and ran its Enter
+/// action (Join); a host that routes that action never focused the field, so typing went nowhere.
+#[test]
+fn secret_row_field_takes_focus_on_click_and_typed_text_without_joining() {
+    let f = fixture();
+    write_palette(&f);
+    fs::write(
+        f.0.join("ui/behavior.luau"),
+        r#"return {stores={["form.secret"]="",shown=false,joined=0,last=""},
+ actions={join=function(s) s.joined=s.joined+1 end,cancel=function(s) s.last="cancel" end,reveal=function(s) s.shown=not s.shown end},computed={}}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui") local kit=require("bead.kit")
+return ui.Column{id="root",width=720,height=200,
+ kit.SecretRow{id="secret",label="Password",field=ui.bind("form.secret"),revealed=ui.bind("shown"),on_toggle=ui.action("reveal"),
+  on_join=ui.action("join"),on_cancel=ui.action("cancel"),join_label="Join",cancel_label="Cancel",hint="At least 8 characters"}}"#,
+    )
+    .unwrap();
+    let mut s = session(&f);
+    let field = "root.secret.row.password.field";
+    assert_eq!(
+        store(&s, "bead.focused"),
+        Value::Text(field.into()),
+        "focused on mount"
+    );
+    let scene = s.focus_id("root.secret.row.join").unwrap().unwrap();
+    s.commit(scene);
+    let (x, y) = node_center(&s, field);
+    assert!(s.press_action_at(x, y).is_none(), "a press is no Join");
+    let scene = s.click(x, y).unwrap().unwrap();
+    s.commit(scene);
+    if let Some(scene) = s.release().unwrap() {
+        s.commit(scene);
+    }
+    assert_eq!(store(&s, "bead.focused"), Value::Text(field.into()));
+    assert_eq!(store(&s, "joined"), Value::Number(0.));
+    let scene = s.key("hunter22", false).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "form.secret"), Value::Text("hunter22".into()));
+    assert!(texts(&s).iter().any(|t| t == "••••••••"));
+    assert!(texts(&s).iter().any(|t| t == "At least 8 characters"));
+    // Focused, the outlined field draws its own border 2 px in primary.
+    let bounds = rect(&s.current_nodes.iter().find(|n| n.id == field).unwrap().draw);
+    let mut scene = s.current.clone();
+    s.decorate_inputs(&mut scene).unwrap();
+    assert!(scene.primitives.iter().any(|p| matches!(p,
+        Primitive::Rounded { rect, border: Some((color, width)), .. }
+            if *rect == bounds && *width == 2. && *color == [0x90, 0xc0, 0xf0, 255])));
+    // Enter joins; Escape cancels.
+    let scene = s.activate_focused().unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "joined"), Value::Number(1.));
+    let scene = s.cancel_focused().unwrap().unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "last"), Value::Text("cancel".into()));
+}

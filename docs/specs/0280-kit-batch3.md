@@ -15,6 +15,8 @@ The design review's parked framework asks (0274 "Not built"): hover-only childre
 
 `kit.Button` defaults to `press_scale=.97`; `Chip`, `Segment` options, `PillButton` and tile buttons get `pressed_fill` (the hover tint at .12) instead of reading `bead.pressed` in Luau (each press re-ran the view); tiles scale as a whole (inner buttons `press_scale=1`). `NoticeRow`'s dismiss is `visible_on_hover` its row. `Card{shadow=true}` passes through. `examples/kit-gallery` shows all of them plus a reflowing toast stack.
 
+B0488 (Settings kit pass): `Switch` colours (on: `secondaryContainer` track, `primary` knob; off: outlined), `TextInput{outlined}`, `TextRow`/`ListEditor` editing in place with Escape, `SecretRow` outlined, autofocused and with a `hint`, `DeviceRow` `busy`/`error`, `ListEditor` Add as a `PillButton`; framework: `ui.TextInput` `on_cancel` (Escape, `Session::cancel_action`/`cancel_focused`), `autofocus` and `focus_border_width` (drawn by `decorate_inputs`), and a press on a text input only focuses it (it ran its Enter action).
+
 ## Shell changes (next pin bump)
 
 - Replace `prewarm_osd_shadows()` with `bead::render::prewarm_shadows(&[(Rect::new(0., 0., 360., 64.), 32.)], 1.5)` (the review's OSD pill; one call with every shape) and drop the 396 px stand-in shape.

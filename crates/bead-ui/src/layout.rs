@@ -203,6 +203,9 @@ pub const PROPERTIES: &[&str] = &[
     "reflow",
     "multiline",
     "masked",
+    "on_cancel",
+    "autofocus",
+    "focus_border_width",
     "graph",
     "style",
     "highlight",
@@ -253,6 +256,11 @@ pub struct ViewSpec {
     pub multiline: bool,
     /// TextInput value is drawn as bullets and kept out of accessibility, IME and copy.
     pub masked: bool,
+    /// TextInput (B0488): Escape while focused runs `on_cancel`; `autofocus` takes the focus when the
+    /// input first appears; `focus_border_width` draws its own border that wide in `primary` while focused.
+    pub on_cancel: Option<(String, Option<Value>)>,
+    pub autofocus: bool,
+    pub focus_border_width: f32,
     pub scroll: Option<String>,
     /// A non-Scroll node's `scroll = ui.action(..)`; the action takes the wheel delta.
     pub scroll_action: Option<String>,
@@ -1404,6 +1412,12 @@ impl ViewSpec {
             if let Some(k) = scroll_only.filter(|_| raw.kind != Widget::Scroll) {
                 return Err(source.error(format!("{k} needs a Scroll")));
             }
+            let input_only = ["on_cancel", "autofocus", "focus_border_width"]
+                .into_iter()
+                .find(|k| p.contains_key(k));
+            if let Some(k) = input_only.filter(|_| raw.kind != Widget::TextInput) {
+                return Err(source.error(format!("{k} needs a TextInput")));
+            }
             let on_settle = parse_action("on_settle")?.map(|(name, _)| name);
             let snap = number(p, "snap", 0., source)?;
             if snap < 0. {
@@ -1548,6 +1562,9 @@ impl ViewSpec {
                 input,
                 multiline: boolean(p, "multiline", false, source)?,
                 masked: boolean(p, "masked", false, source)?,
+                on_cancel: parse_action("on_cancel")?,
+                autofocus: boolean(p, "autofocus", false, source)?,
+                focus_border_width: number(p, "focus_border_width", 0., source)?,
                 scroll,
                 scroll_action,
                 scroll_steps,
@@ -2339,6 +2356,9 @@ pub fn layout(
                 focusable: view.action.is_some() || view.input.is_some() || view.graph.is_some(),
                 multiline: view.multiline && view.input.is_some(),
                 masked: view.masked && view.input.is_some(),
+                on_cancel: view.on_cancel.clone(),
+                autofocus: view.autofocus,
+                focus_border_width: view.focus_border_width,
                 drag: view.drag,
                 clip,
                 hit_polygon: view.clip_polygon.clone(),
