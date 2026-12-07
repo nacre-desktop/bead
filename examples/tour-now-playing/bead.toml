@@ -1,0 +1,9 @@
+id = "org.bead.Tour.NowPlaying"
+title = "Tour: now playing"
+
+# A card on the right edge, above where a dock sits; the layer reserves no space and only the card
+# takes input (`input = "children"` in the view).
+[layer]
+edge = "right"
+size = 440
+exclusive = false

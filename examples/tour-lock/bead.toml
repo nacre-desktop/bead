@@ -1,0 +1,10 @@
+id = "org.bead.Tour.Lock"
+title = "Tour: lock screen"
+
+# A window, so it runs anywhere; make it fullscreen for the full effect. It shows the look of a lock
+# screen and locks nothing: folder apps have no session-lock surface.
+[window]
+size = [1280, 720]
+
+[services]
+desktop = ["clock"]

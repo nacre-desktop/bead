@@ -1,0 +1,29 @@
+{
+ "formatVersion": 1,
+ "mode": "dark",
+ "colours": {
+  "surface": "0d0221",
+  "surfaceContainerLow": "13042b",
+  "surfaceContainer": "1a0838",
+  "surfaceContainerHigh": "240d4a",
+  "surfaceContainerHighest": "30135e",
+  "onSurface": "f7ecff",
+  "onSurfaceVariant": "bba4db",
+  "outline": "7b5da9",
+  "outlineVariant": "3b2467",
+  "primary": "ff2fd0",
+  "onPrimary": "1a0016",
+  "primaryContainer": "5c0c4e",
+  "onPrimaryContainer": "ffc6f2",
+  "secondary": "ffb84d",
+  "onSecondary": "2b1600",
+  "secondaryContainer": "5a3500",
+  "onSecondaryContainer": "ffe0b0",
+  "tertiary": "22e4ff",
+  "onTertiary": "00222a",
+  "tertiaryContainer": "00495a",
+  "onTertiaryContainer": "b8f6ff",
+  "error": "ff5470",
+  "onError": "2a0008"
+ }
+}

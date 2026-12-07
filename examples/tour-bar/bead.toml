@@ -1,0 +1,13 @@
+id = "org.bead.Tour.Bar"
+title = "Tour: terminal bar"
+
+[layer]
+edge = "top"
+size = 34
+
+[services]
+desktop = ["clock"]
+
+[panels.cal]
+view = "view/cal.luau"
+size = [300, 262]

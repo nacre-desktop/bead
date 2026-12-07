@@ -1,0 +1,13 @@
+id = "org.bead.Tour.ControlCentre"
+title = "Tour: control centre"
+
+[layer]
+edge = "top"
+size = 48
+
+[services]
+desktop = ["clock"]
+
+[panels.centre]
+view = "view/centre.luau"
+size = [440, 584]

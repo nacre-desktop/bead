@@ -1,0 +1,9 @@
+id = "org.bead.Tour.Dock"
+title = "Tour: floating dock"
+
+# A bottom layer that does not reserve space: the dock floats over windows, and only the glass shelf
+# takes pointer input (`input = "children"` in the view).
+[layer]
+edge = "bottom"
+size = 124
+exclusive = false

@@ -1,0 +1,8 @@
+id = "org.bead.Tour.Monitor"
+title = "Tour: system monitor"
+
+# A desktop widget on the left edge; it reserves no space and only the panel takes input.
+[layer]
+edge = "left"
+size = 400
+exclusive = false

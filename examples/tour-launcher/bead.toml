@@ -1,0 +1,13 @@
+id = "org.bead.Tour.Launcher"
+title = "Tour: launcher"
+
+# A slim strip that reserves no space: only its search button takes input. The button opens the
+# launcher panel below it.
+[layer]
+edge = "top"
+size = 72
+exclusive = false
+
+[panels.launcher]
+view = "view/launcher.luau"
+size = [780, 540]

@@ -68,6 +68,7 @@ jobs:
           cargo run -p bead-cli --locked -j2 -- check examples/graph-demo
           cargo run -p bead-cli --locked -j2 -- check examples/kit-gallery
           cargo run -p bead-cli --locked -j2 -- check examples/showcase
+          for ex in examples/tour-*; do cargo run -p bead-cli --locked -j2 -- check "$ex"; done
       - name: Private service owner lifecycle
         run: python3 tools/check-private-services.py
       - name: Private SNI and DBusMenu lifecycle

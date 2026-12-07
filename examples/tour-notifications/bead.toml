@@ -1,0 +1,11 @@
+id = "org.bead.Tour.Notifications"
+title = "Tour: notification centre"
+
+# A column on the right edge that reserves no space; only the cards take input (`input = "children"`).
+[layer]
+edge = "right"
+size = 440
+exclusive = false
+
+[services]
+desktop = ["clock"]
