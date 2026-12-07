@@ -1,8 +1,9 @@
 -- SPDX-License-Identifier: MIT
 -- Demo unlock: the password is `bead`. Nothing is locked or unlocked; the message only changes. The
--- field's store ends in `.secret`, so its text stays out of traces and saved state.
+-- field's store ends in `.secret`, so its text stays out of traces and saved state; it starts with a
+-- wrong demo password so the field shows masked dots.
 return {
-    stores = { ["password.secret"] = "", revealed = false, message = "" },
+    stores = { ["password.secret"] = "aurora", revealed = false, message = "" },
     actions = {
         reveal = function(s) s.revealed = not s.revealed end,
         noop = function() end,

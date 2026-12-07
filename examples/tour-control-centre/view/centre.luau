@@ -38,7 +38,8 @@ local function toggle(key, label, on_detail, off_detail, glyph, container, ink)
 end
 
 local playing = ui.resolve_for_check(ui.bind("playing"))
-local body = ui.Column { id = "body", position = "absolute", left = 22, top = 8, width = W + 36, height = 560, padding = 18, gap = 12,
+-- 536 = the content: 2 x 18 padding, 44 + 180 + 56 + 56 + 68 + 36 for the six rows, 5 x 12 gaps.
+local body = ui.Column { id = "body", position = "absolute", left = 22, top = 8, width = W + 36, height = 536, padding = 18, gap = 12,
     radius = 30, fill = ui.alpha("surface", .92), border_width = 1, border_color = ui.alpha("surface", 1),
     shadow = { blur = 28, dy = 10, alpha = .16 },
     ui.Row { id = "header", width = W, height = 44, gap = 12, align = "center",

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: MIT
--- Demo catalogue and search: every app, file and command below is made up. Typing filters by name;
+-- Demo catalogue and search: every app, file and command below is made up. The field starts with the demo
+-- text "te" so the first look shows a filtered list; typing filters by name;
 -- a category chip narrows it; Enter or a click "opens" an item, which only records its name.
 local CATALOGUE = {
     { id = "terminal", name = "Terminal", kind = "apps", glyph = "terminal", recent = true },
@@ -32,7 +33,7 @@ local function results(s)
 end
 
 return {
-    stores = { query = "", category = "all", opened = "" },
+    stores = { query = "te", category = "all", opened = "" },
     actions = {
         set_category = function(s, id) s.category = id end,
         open = function(s, id) s.opened = id end,

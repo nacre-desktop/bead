@@ -9,7 +9,7 @@ bead check examples/tour-launcher
 bead run examples/tour-launcher
 ```
 
-- Type to filter; the chips narrow the results; Enter or a click "opens" the first item. The filter is a `computed` list in `view/behavior.luau`, drawn with `ui.Repeat`, and rows slide to their new places (`reflow`).
+- The field starts with the demo text `te`; type to filter, the chips narrow the results; Enter or a click "opens" the first item. The filter is a `computed` list in `view/behavior.luau`, drawn with `ui.Repeat`, and rows slide to their new places (`reflow`).
 - The hard print shadows are plain boxes: `view/style.luau` puts an `outline` box five pixels behind each face, shared by the strip and the panel through `require("style")`.
 - Every app, file and command is **demo data**.
 - Style: cream, ink and three loud roles (`primary`, `secondary`, `tertiary`) from `palette.json`; the face is Space Grotesk (OFL).

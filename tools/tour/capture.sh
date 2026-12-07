@@ -89,12 +89,13 @@ H=$WORK/hero-apps
 shot hero "$W/jellyfish.jpg" "" $H/tour-monitor $H/tour-now-playing $H/tour-notifications $H/tour-dock $H/tour-bar || rc=1
 
 # WebP: the hero at 1920x1080, each tour picture cropped to its piece (16:9 boxes in physical px) at 1280x720.
+# The launcher's box starts below its strip, so the picture shows the panel without the strip's search button.
 python3 - "$OUT" <<'PY' || rc=1
 import sys
 from pathlib import Path
 from PIL import Image
 out = Path(sys.argv[1])
-boxes = {"hero": None, "bar": None, "dock": (320, 360, 2240, 1440), "launcher": (214, 0, 2346, 1200),
+boxes = {"hero": None, "bar": None, "dock": (320, 360, 2240, 1440), "launcher": (302, 136, 2258, 1236),
          "notifications": None, "now-playing": (853, 300, 2560, 1260), "monitor": (0, 0, 2240, 1260),
          "lock": None, "control-centre": (320, 0, 2560, 1260)}
 for name, box in boxes.items():
