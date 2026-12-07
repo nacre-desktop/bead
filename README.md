@@ -1,90 +1,124 @@
 # Bead
 
-![The Showcase example: a translucent top bar and a dashboard panel built only from Bead's kit widgets, over a generated wallpaper.](docs/images/showcase.png)
-*[`examples/showcase`](examples/showcase/README.md) running on Bead in a private headless Wayland session at output scale 2 (cropped to the bar and panel). Everything except the clock is demo data; the wallpaper is generated, and the palette is picked from it.*
+**Build your own Wayland shell.** Bars, docks, launchers, notification centres, lock screens: in Bead each one is a folder with a `bead.toml` and a few Luau files. Bead draws it, animates it and reloads it live while you edit. MIT licensed, written in Rust, no Rust needed to use it.
 
-Bead is an MIT-licensed Rust framework for building Wayland shells. Write a bar, panel or window as a `bead.toml` and a few Luau files; Bead provides rendering, input, layer-shell surfaces, reusable widgets and optional desktop services. Edits reload live: Bead validates the complete new view before swapping it in, so a broken edit keeps the last working UI and reports its file and line.
+![A desktop at output scale 2: a terminal-style top bar, a system monitor with graphs on the left, a notification and a now-playing card on the right and a glass dock at the bottom, all in one amber and navy palette, over a night photo of a lake with a glowing jellyfish in the sky.](docs/images/tour/hero.webp)
+<sub>Five of the tour apps below running together, re-themed by one shared palette ([`tools/tour/hero-palette.json`](tools/tour/hero-palette.json)) in place of their own. Headless sway at output scale 2; everything but the clock is demo data. Photo: "Celestial Jellyfish - photomotage" by W.carter, [CC0](https://commons.wikimedia.org/wiki/File:Celestial_Jellyfish_-_photomotage.jpg).</sub>
 
-- **Luau views and `bead.toml`:** a folder app is a manifest plus Luau files, with no Rust needed ([manifest](docs/reference/manifest.md), [Luau UI](docs/reference/luau-ui.md)).
-- **Validated live reload:** a broken edit keeps the last working UI and reports file and line.
-- **Layer-shell bars, panels and popups** with display-rate motion ([spec 0263](docs/specs/0263-motion-tokens-and-retarget.md)).
-- **Kit widgets:** tiles, sliders, chips, rows, cards, a graph canvas and more ([kit reference](docs/reference/kit.md)).
-- **Tokens and theming:** palette roles and a size scale instead of hard-coded colours ([components](docs/COMPONENTS.md)).
-- **A CPU check renderer:** `bead check` validates and renders an app without a compositor.
-- **MIT licensed.**
+## Tour
 
-Bead is independent of any one desktop. Applications built on it supply their own identity, shell content, assets, configuration, service routes and installation policy.
+Eight small apps, one folder each, each in its own style. Every picture is a real `bead run` in a private headless Wayland session at output scale 2, with made-up data and generated or CC0 art ([how they were made](tools/tour/README.md)). Click one for its code.
 
-**Status:** actively developed. The crates are not published to crates.io; applications pin a reviewed Git revision, and APIs may change between revisions.
+<table>
+<tr>
+<td width="50%"><a href="examples/tour-bar/"><img src="docs/images/tour/bar.webp" width="400" alt="A terminal-style bar and its cal dropdown over green contour lines."></a><br><b><a href="examples/tour-bar/">Terminal bar</a></b>: one monospace face, an inverse-block workspace and a <code>cal</code> dropdown.</td>
+<td width="50%"><a href="examples/tour-dock/"><img src="docs/images/tour/dock.webp" width="400" alt="A translucent glass dock over a clear sea."></a><br><b><a href="examples/tour-dock/">Floating dock</a></b>: a glass shelf, app tiles that press in and name tags on hover.</td>
+</tr>
+<tr>
+<td><a href="examples/tour-launcher/"><img src="docs/images/tour/launcher.webp" width="400" alt="A flat, bold launcher with ink borders and hard shadows over a Bauhaus pattern."></a><br><b><a href="examples/tour-launcher/">Launcher</a></b>: flat and bold, with results that filter as you type.</td>
+<td><a href="examples/tour-notifications/"><img src="docs/images/tour/notifications.webp" width="400" alt="An editorial notification centre in espresso and terracotta over a canyon at sunset."></a><br><b><a href="examples/tour-notifications/">Notification centre</a></b>: warm editorial, from one toast to a page grouped by app.</td>
+</tr>
+<tr>
+<td><a href="examples/tour-now-playing/"><img src="docs/images/tour/now-playing.webp" width="400" alt="A neon media card over a synthwave sunset."></a><br><b><a href="examples/tour-now-playing/">Now playing</a></b>: dark neon, blurred album art and a pulsing equalizer.</td>
+<td><a href="examples/tour-monitor/"><img src="docs/images/tour/monitor.webp" width="400" alt="A graphite system monitor with charts over a night lake."></a><br><b><a href="examples/tour-monitor/">System monitor</a></b>: an instrument panel of charts, rings, meters and processes.</td>
+</tr>
+<tr>
+<td><a href="examples/tour-lock/"><img src="docs/images/tour/lock.webp" width="400" alt="A lock screen with a large clock over the northern lights."></a><br><b><a href="examples/tour-lock/">Lock screen</a></b>: smoked glass, an oversized clock and a masked password field.</td>
+<td><a href="examples/tour-control-centre/"><img src="docs/images/tour/control-centre.webp" width="400" alt="A pastel control centre with rounded toggles and sliders."></a><br><b><a href="examples/tour-control-centre/">Control centre</a></b>: soft pastels, big toggles, sliders and a mini player.</td>
+</tr>
+</table>
 
-![The dashboard panel sliding open and closed, played at real speed.](docs/images/showcase-slide.gif)
-*The dashboard sliding open and closed (clock button, then the clock button again). How it was made: the example was run with the slide stretched to 6.6 s (30 times its normal 0.22 s) in headless sway, `grim` took a frame about every 20 ms, and the frames whose capture times best match every 20 ms of the real 0.22 s slide were assembled at 20 ms per frame (11 frames open, 10 closed), so the clip plays at the true speed of the real animation.*
+## Quick start
 
-## Get started
-
-Build the `bead` CLI from this checkout, then run a folder app in your Wayland session:
+Build the `bead` CLI from this checkout and run any example in your Wayland session. The build needs the Rust toolchain from [`rust-toolchain.toml`](rust-toolchain.toml) and the system packages in the first step of [CI](.github/workflows/ci.yml).
 
 ```sh
 cargo build --release --locked -p bead-cli
-target/release/bead run examples/hello-bar
+target/release/bead run examples/tour-dock
 ```
 
-The build needs the Rust toolchain from `rust-toolchain.toml` and the system packages installed by the first step of [CI](.github/workflows/ci.yml). Put `target/release/bead` on your `PATH` to use `bead` as the docs do. `bead check examples/hello-bar` validates and renders an app on the CPU without a compositor; `bead run <folder> --seconds N` exits after N seconds.
+Your own bar is four small files. `my-bar/bead.toml`:
 
-Then follow the [path in the documentation index](docs/README.md#start-here): your first bar in about 15 minutes with the [bar tutorial](docs/tutorial/bar.md), then a widget, a popup, growing panels, the kit gallery and a Rust host.
+```toml
+id = "org.example.MyBar"
+title = "My bar"
 
-### Live reload
+[layer]
+edge = "top"
+size = 32
 
-Save a view, break it, and the UI stays. This is `bead run examples/showcase` in headless sway: the first strip is the working bar, the second after a valid edit (workspace 4 focused instead of 2), the third after a syntax error was saved to `view/main.luau`. Bead keeps drawing the last working view and shows the error, and `bead run` prints:
-
-```text
-UI_ERROR view/main.luau:32:1: syntax error: view/main.luau:32: Expected <eof>, got 'local'
+[services]
+desktop = ["clock"]
 ```
 
-![Three strips of the bar: working, after a valid edit, and after a broken edit with a Reload failed notice over the unchanged bar.](docs/images/live-reload.png)
+`my-bar/palette.json`:
+
+```json
+{ "formatVersion": 1, "colours": { "surface": "16161e", "onSurface": "e4e4ef", "primary": "8ab4ff" } }
+```
+
+`my-bar/view/behavior.luau` holds the app's state and actions; this bar has none:
+
+```luau
+return { stores = {}, actions = {}, computed = {} }
+```
+
+`my-bar/view/main.luau`:
+
+```luau
+local ui = require("bead.ui")
+return ui.Row { id = "bar", width = "fill", height = "fill", align = "center", padding_left = 14, padding_right = 14,
+    fill = "surface",
+    ui.Text { id = "hello", text = "hello, bead", width = 0, grow = 1, height = 20, color = "primary" },
+    ui.Text { id = "clock", text = ui.bind("desktop.clock"), width = "content", height = 20, color = "onSurface" },
+}
+```
+
+Check it without a compositor, then run it and edit `main.luau` while it runs:
+
+```sh
+target/release/bead check my-bar
+target/release/bead run my-bar
+```
+
+A valid save swaps the new view in. A broken one keeps the last working UI on screen and names the file and line, for example `UI_ERROR view/main.luau:3:1: syntax error`. Next: the [bar tutorial](docs/tutorial/bar.md) (about 15 minutes), then a [widget](docs/tutorial/widget.md) and a [popup](docs/tutorial/popup.md).
+
+## Features
+
+- **Folder apps.** A manifest and Luau views; Rust only if you want your own host. See the [manifest](docs/reference/manifest.md) and [Luau UI](docs/reference/luau-ui.md) references.
+- **Validated live reload.** Bead builds the complete new view before it swaps it in, so a broken edit never blanks the screen.
+- **Bars, floating layers, popup panels and edge lips** on any screen edge, with keyboard focus, Escape and click-outside handled ([manifest](docs/reference/manifest.md)).
+- **Motion that runs no Luau per frame.** `ui.animated`, `ui.pulse` and tracks are sampled by the paint stage; panels reveal and slide with one motion profile ([motion](docs/reference/luau-ui.md#motion)).
+- **Kit components.** Tiles, sliders, chips, segments, notification rows, a password field, a graph canvas and more ([kit](docs/reference/kit.md)).
+- **Palette roles and tokens.** Views paint with roles such as `surface` and `primary`, so a new `palette.json` re-themes an app ([components](docs/COMPONENTS.md)).
+- **Desktop services as stores.** Clock, audio, battery, network, Bluetooth, media players, power profiles, workspaces and the tray, opt-in per app ([services](docs/reference/services.md)).
+- **Checks without a compositor.** `bead check` validates and renders every view on the CPU, so CI can run it.
+- **Embeddable.** A Rust host can mount the same views ([Rust hosts](docs/reference/rust-hosts.md), [`examples/minimal-shell`](examples/minimal-shell/README.md)).
 
 ## Performance
 
-**Against the same shell written in QML, counting the shell and its daemon: about 5× less memory (105.8 vs 552.2 MiB), 4× lower idle CPU (0.53% vs 2.17% of a core), less than half the idle power (+0.65 vs +1.47 W), and 17% less CPU during interaction (47.35% vs 57.30%). The shell process alone: about 10× less memory (52 vs 511 MiB) and 20× lower idle CPU (0.10% vs 2.02%).**
+Figures for Bead alone, measured on [`examples/tour-bar`](examples/tour-bar/), with their date, revision and setup.
 
-Numbers below are measurements with their date, revision and setup; nothing here is a claim beyond them.
+| Measure | Result |
+| --- | --- |
+| Memory (PSS) after 60 s idle | TBD (measured on 10 Dec 2026) |
+| Idle CPU | TBD (measured on 10 Dec 2026) |
+| Start-up to first frame | TBD (measured on 10 Dec 2026) |
+| Validated reload, save to swapped frame | TBD (measured on 10 Dec 2026) |
+| Frame times while the `cal` panel slides | TBD (measured on 10 Dec 2026) |
 
-### A real shell, compared with its QML original
+Setup: TBD (measured on 10 Dec 2026).
 
-[Nacre](https://github.com/nacre-desktop/nacre) has its shell written in QML and a port of it to Bead with the same features. Its [benchmark report](https://github.com/nacre-desktop/nacre/blob/81211b077/docs/research/bead-vs-qml-shell-benchmark-20261110.md) (10 Nov 2026) measured both: Nacre rev `2f33e1ff`, a nested `nacre-niri` compositor at 1280x720, scale 1, 60 Hz, with matched default settings and a private daemon. Values are the median over 3 runs per shell, with [min, max] in brackets. The report rests on three runs per shell and makes no significance claim.
-
-| Metric | QML shell | Bead shell |
-| --- | ---: | ---: |
-| Shell memory (PSS) after 10 min idle | 511.4 [509.3, 516.8] MiB | 52.4 [52.1, 52.6] MiB |
-| Shell idle CPU (% of one core) | 2.02 [1.98, 2.03] | 0.10 [0.08, 0.10] |
-| Idle AMD PPT power above the no-shell baseline | +1.47 [1.17, 1.66] W | +0.65 [0.53, 0.69] W |
-| Shell CPU during scripted interaction | 56.68 [56.52, 58.08] | 10.73 [10.72, 10.73] |
-| Daemon CPU during the same interaction | 0.62 [0.60, 0.62] | 36.62 [36.62, 36.65] |
-| **Shell + daemon CPU during interaction** | **57.30 [57.12, 58.70]** | **47.35 [47.35, 47.37]** |
-
-Read the last three rows together: during interaction Bead's daemon does much of the work (36.62% of one core, against 0.62% for the QML daemon), so the stack-level comparison is 47.35% against 57.30%, not 10.73% against 56.68%. The idle rows are shell-only; the report also gives shell + daemon idle CPU, 0.53% against 2.17%, and shell + daemon memory after 10 min, 105.8 against 552.2 MiB. The interaction is 60 s of launcher, dashboard, workspace-focus and notification activity; **volume OSD steps were skipped in both arms** (the shared preview route was unsupported by Bead), so the result does not cover the OSD. It is a controlled nested fixture on one desktop machine: it does not establish battery life, visual smoothness or a universal ranking, and frame pacing was not measured there. Method, hardware and every caveat are in the report.
-
-### Opening panels on a real desktop
-
-Time from the open request to the first content frame, from the always-on `PANEL_OPEN_LATENCY` lines (Bead's own, with `cold=`, since B0346; these figures came from Nacre's emitter) during real use on 16 Nov 2026 from 08:54 (Bead `4deea4a0` in Nacre `f65c4559e`, `nacre-niri`, a laptop at 2880x1800 scale 1.5 with a 120 Hz external monitor at 3440x1440 scale 1). One frame at 120 Hz is 8.33 ms.
-
-| Surface | Median | Range | n |
-| --- | ---: | ---: | ---: |
-| control center | 22.3 ms | 15.3-63.7 ms | 10 |
-| notifications panel | 7.3 ms | 3.2-12.7 ms | 5 |
-| OSD | 4.8 ms | 3.1-14.1 ms | 4 |
-
-## Built with Bead
-
-[Nacre](https://github.com/nacre-desktop/nacre) is a desktop product shell built on Bead: its bar, launcher, dashboard and notifications are Luau views running on this framework. Bead has no dependency on it.
-
-## Learn more
+## Documentation
 
 - [Documentation index](docs/README.md): tutorials, references, decisions and specifications.
-- [Example gallery](examples/README.md), including the [showcase](examples/showcase/README.md) above and the standalone Rust host in [`examples/minimal-shell`](examples/minimal-shell/README.md).
+- [Example gallery](examples/README.md): the tour, the tutorial bars, a graph canvas, the kit gallery and a standalone Rust host.
 - [Framework crates](crates/README.md).
-- [Contributing](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
-## License
+**Status:** actively developed. The crates are not published to crates.io; applications pin a reviewed Git revision, and APIs may change between revisions.
 
-Bead is licensed under the MIT License; see [`LICENSE`](LICENSE). Third-party components keep their own notices and licenses under `vendor/` and `crates/bead-test/fonts/`.
+## Contributing and licence
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [security policy](SECURITY.md). Bead is MIT licensed ([`LICENSE`](LICENSE)); third-party components keep their own notices under `vendor/` and `crates/bead-test/fonts/`, and the tour's photos are CC0, credited in [`tools/tour`](tools/tour/README.md).
+
+[Nacre](https://github.com/nacre-desktop/nacre), a desktop built on Bead.

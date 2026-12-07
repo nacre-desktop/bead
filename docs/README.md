@@ -4,7 +4,7 @@ Bead is a framework for building Wayland shells. Folder apps use a manifest and 
 
 ## Start here
 
-1. [Build the `bead` CLI](../README.md#get-started) and run `examples/hello-bar`.
+1. [Build the `bead` CLI](../README.md#quick-start) and run `examples/hello-bar`.
 2. [A bar in 50 lines](tutorial/bar.md): your first bar, with a live clock, battery and a mute button, in about 15 minutes.
 3. [Build your first shell widget](tutorial/widget.md): a plugin widget mounted in that bar.
 4. [Add a popup](tutorial/popup.md): a calendar panel opened from the bar's clock.
