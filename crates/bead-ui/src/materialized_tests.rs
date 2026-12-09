@@ -2868,3 +2868,248 @@ mod picked {
         assert!(moving.sample(750_000_000) < 1.);
     }
 }
+
+/// B0496: a bound size on an absolute leaf box patches in place, rendering as a full layout does.
+fn render_at(scene: &Scene, scale: f32) -> Vec<u8> {
+    use bead_render::Renderer as _;
+    let width = (scene.bounds.w * scale).ceil() as u32;
+    let height = (scene.bounds.h * scale).ceil() as u32;
+    let mut pixels = vec![0; (width * height * 4) as usize];
+    let mut renderer = bead_render::CpuRenderer::default();
+    renderer.prepare(scene, scale).unwrap();
+    renderer
+        .render(
+            scene,
+            bead_render::ShmTarget {
+                bytes: &mut pixels,
+                width,
+                height,
+                scale,
+                format: bead_render::PixelFormat::Rgba,
+            },
+            bead_render::Damage::full(width, height),
+        )
+        .unwrap();
+    pixels
+}
+fn bars_behavior(names: &[String]) -> String {
+    let stores: Vec<_> = names.iter().map(|n| format!("{n}=10")).collect();
+    format!(
+        "return {{stores={{{}}},actions={{noop=function(s) end}},computed={{}}}}",
+        stores.join(",")
+    )
+}
+/// Patch `changes` into `session` and rebuild them from scratch in `reference`: the patch must be
+/// taken (or not) as `patched` says and the two scenes must render the same at every scale.
+fn same_as_full_layout(
+    (session, reference): (&mut Session, &mut Session),
+    changes: BTreeMap<String, Value>,
+    patched: bool,
+    label: &str,
+) {
+    let hits = patch_hits();
+    let scene = session.update(changes.clone());
+    let expected = reference
+        .stores
+        .commit(changes)
+        .ok()
+        .and_then(|_| reference.reload().ok());
+    assert_eq!(
+        patch_hits(),
+        hits + usize::from(patched),
+        "{label}: patch taken"
+    );
+    match (scene, expected) {
+        (Ok(Some(scene)), Some(expected)) => {
+            session.commit(scene.clone());
+            reference.commit(expected.clone());
+            for scale in [1., 1.5, 2.] {
+                assert!(
+                    render_at(&scene, scale) == render_at(&expected, scale),
+                    "{label}: pixels differ at scale {scale}"
+                );
+            }
+        }
+        (Err(_), None) => {}
+        (a, b) => panic!("{label}: patch {:?} vs layout {:?}", a.is_ok(), b.is_some()),
+    }
+}
+fn pair(view: &str, names: &[String]) -> (Fixture, Session, Fixture, Session) {
+    let behavior = bars_behavior(names);
+    let (a, session) = interaction_fixture(view, &behavior);
+    let (b, reference) = interaction_fixture(view, &behavior);
+    (a, session, b, reference)
+}
+
+#[test]
+fn a_bound_bar_size_patches_and_renders_like_a_full_layout() {
+    let view = r#"local ui=require('bead.ui')
+local root={id='root',width=400,height=120,fill='surface',
+ ui.Text{id='label',text='bars',width=60},ui.Box{id='fixed',width=20,height=10,fill='primary'}}
+for i=0,31 do
+ root[#root+1]=ui.Box{id='bar'..i,position='absolute',left=40+i*11,bottom=0,width=8,height=ui.bind('v'..i),fill='primary',radius=2}
+end
+root[#root+1]=ui.Box{id='top',position='absolute',left=10,top=5,width=8,height=ui.bind('t'),fill='primary',radius=2}
+root[#root+1]=ui.Box{id='left',position='absolute',left=395-100,top=40,height=6,width=ui.bind('l'),fill='primary'}
+root[#root+1]=ui.Box{id='right',position='absolute',right=5,top=60,height=6,width=ui.bind('r'),fill='primary'}
+return ui.Column(root)"#;
+    let mut names: Vec<String> = (0..32).map(|i| format!("v{i}")).collect();
+    names.extend(["t", "l", "r"].map(String::from));
+    let (_a, mut session, _b, mut reference) = pair(view, &names);
+    let set = |pairs: &[(&str, f64)]| {
+        pairs
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), Value::Number(*v)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = render_at(&session.current, 1.);
+    let cases: &[(&str, &[(&str, f64)])] = &[
+        ("grow", &[("v3", 40.)]),
+        ("shrink", &[("v3", 5.)]),
+        ("zero", &[("v3", 0.)]),
+        ("from zero", &[("v3", 17.)]),
+        ("tie", &[("v4", 2.5), ("v5", 3.5), ("v6", 0.5)]),
+        ("fraction", &[("v7", 23.7), ("v8", 12.25), ("v9", 99.99)]),
+        ("top", &[("t", 33.4), ("l", 12.5), ("r", 61.9)]),
+        ("top tie", &[("t", 7.5), ("l", 0.), ("r", 2.5)]),
+        ("tall", &[("v0", 150.), ("t", 300.)]),
+    ];
+    for (label, pairs) in cases {
+        same_as_full_layout((&mut session, &mut reference), set(pairs), true, label);
+    }
+    // One 32-bar frame, as the visualizer sends it.
+    let frame: BTreeMap<_, _> = (0..32)
+        .map(|i| {
+            (
+                format!("v{i}"),
+                Value::Number(f64::from((i * 37) % 53) / 1.7),
+            )
+        })
+        .collect();
+    same_as_full_layout((&mut session, &mut reference), frame, true, "32 bars");
+    assert!(
+        render_at(&session.current, 1.) != before,
+        "the bars changed"
+    );
+}
+
+#[test]
+fn a_bound_size_that_cannot_patch_relayouts_with_the_same_pixels() {
+    let view = r#"local ui=require('bead.ui')
+return ui.Column{id='root',width=300,height=100,fill='surface',
+ ui.Box{id='plain',position='absolute',left=0,bottom=0,width=8,height=ui.bind('a'),fill='primary'},
+ ui.Box{id='rel',width=8,height=ui.bind('b'),fill='primary'},
+ ui.Box{id='kids',position='absolute',left=20,bottom=0,width=8,height=ui.bind('c'),fill='primary',ui.Box{width=2,height=2,fill='onSurface'}},
+ ui.Box{id='shadow',position='absolute',left=40,bottom=0,width=8,height=ui.bind('d'),fill='primary',shadow=true},
+ ui.Box{id='dim',position='absolute',left=60,bottom=0,width=8,height=ui.bind('e'),fill='primary',opacity=0.5},
+ ui.Box{id='both',position='absolute',left=80,top=5,bottom=5,width=8,height=ui.bind('f'),fill='primary'},
+ ui.Box{id='free',position='absolute',left=100,width=8,height=ui.bind('g'),fill='primary'},
+ ui.Box{id='min',position='absolute',left=120,bottom=0,width=8,min_height=6,height=ui.bind('h'),fill='primary'},
+ ui.Box{id='edged',position='absolute',left=140,bottom=0,width=8,height=ui.bind('i'),fill='primary',border_width=1}}"#;
+    let names: Vec<String> = "abcdefghi".chars().map(String::from).collect();
+    let (_a, mut session, _b, mut reference) = pair(view, &names);
+    let change = |n: &str, v: f64| BTreeMap::from([(n.to_owned(), Value::Number(v))]);
+    same_as_full_layout(
+        (&mut session, &mut reference),
+        change("a", 30.),
+        true,
+        "eligible",
+    );
+    for n in &names[1..] {
+        same_as_full_layout((&mut session, &mut reference), change(n, 30.), false, n);
+    }
+    // A bad value is the literal's error from a full layout, never a patch.
+    for (value, label) in [
+        (Value::Number(-4.), "negative"),
+        (Value::Number(f64::NAN), "nan"),
+        (Value::Number(30000.), "huge"),
+        (Value::Text("x".into()), "text"),
+    ] {
+        same_as_full_layout(
+            (&mut session, &mut reference),
+            BTreeMap::from([("a".to_owned(), value)]),
+            false,
+            label,
+        );
+    }
+}
+
+#[test]
+fn a_patched_bar_hits_and_misses_at_its_new_extent() {
+    let view = r#"local ui=require('bead.ui')
+return ui.Column{id='root',width=200,height=100,fill='surface',
+ ui.Box{id='bar',position='absolute',left=50,bottom=0,width=10,height=ui.bind('v'),fill='primary',on_activate=ui.action('noop')}}"#;
+    let (_a, mut session, _b, mut reference) = pair(view, &["v".to_owned()]);
+    for v in [60_f32, 15.5, 0.] {
+        let changes = BTreeMap::from([("v".to_owned(), Value::Number(f64::from(v)))]);
+        same_as_full_layout((&mut session, &mut reference), changes, true, "grow");
+        for (x, y) in [
+            (55., 99.),
+            (55., 100. - v + 1.),
+            (55., 100. - v - 3.),
+            (70., 99.),
+        ] {
+            assert_eq!(
+                session.action_at(x, y).map(|a| a.1),
+                reference.action_at(x, y).map(|a| a.1),
+                "v={v} at {x},{y}"
+            );
+        }
+        if v > 0. {
+            let (bar, expected) = (node(&session, "bar"), node(&reference, "bar"));
+            assert_eq!(rect(&bar.draw), rect(&expected.draw));
+            assert!(session.action_at(55., 100. - v + 1.).is_some());
+            assert!(session.action_at(55., 100. - v - 3.).is_none());
+        }
+    }
+}
+
+/// B0496 rough timing, not asserted: a ~300-node view with 32 bound bars, one update per
+/// iteration: the patch against a full relayout (`padding=0` keeps the bars structural).
+#[test]
+#[ignore = "timing probe: cargo test --release -p bead-ui --lib bind_patch_cost -- --ignored --nocapture"]
+fn bind_patch_cost() {
+    let view = |extra: &str| {
+        format!(
+            r#"local ui=require('bead.ui')
+local root={{id='root',width=800,height=600,fill='surface'}}
+for r=1,9 do
+ local row={{id='row'..r,height=30,direction='row',fill='surfaceContainer'}}
+ for c=1,30 do row[c]=ui.Box{{width=20,height=20,fill='primary'}} end
+ root[r]=ui.Row(row)
+end
+for i=0,31 do
+ root[#root+1]=ui.Box{{id='bar'..i,position='absolute',left=i*12,bottom=0,width=8,height=ui.bind('v'..i),fill='primary',radius=2{extra}}}
+end
+return ui.Column(root)"#
+        )
+    };
+    let names: Vec<String> = (0..32).map(|i| format!("v{i}")).collect();
+    let cost = |extra: &str| {
+        let (_f, mut session) = interaction_fixture(&view(extra), &bars_behavior(&names));
+        let (hits, mut total) = (patch_hits(), 0u128);
+        for n in 0..200u32 {
+            let changes = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    (
+                        name.clone(),
+                        Value::Number(f64::from((n * 7 + i as u32 * 13) % 90)),
+                    )
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            let scene = session.update(changes).unwrap().unwrap();
+            total += start.elapsed().as_nanos();
+            session.commit(scene);
+        }
+        (total / 200, patch_hits() - hits)
+    };
+    let (patch_ns, patched) = cost("");
+    let (layout_ns, relaid) = cost(",padding=0");
+    println!(
+        "BIND_PATCH_COST patch_ns={patch_ns} layout_ns={layout_ns} patched={patched} relaid={relaid}"
+    );
+    assert!(patched > 0 && relaid == 0);
+}

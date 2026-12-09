@@ -18,6 +18,7 @@ The design review's parked framework asks (0274 "Not built"): hover-only childre
 B0488 (Settings kit pass): `Switch` colours (on: `secondaryContainer` track, `primary` knob; off: outlined), `TextInput{outlined}`, `TextRow`/`ListEditor` editing in place with Escape, `SecretRow` outlined, autofocused and with a `hint`, `DeviceRow` `busy`/`error`, `ListEditor` Add as a `PillButton`; framework: `ui.TextInput` `on_cancel` (Escape, `Session::cancel_action`/`cancel_focused`), `autofocus` and `focus_border_width` (drawn by `decorate_inputs`), and a press on a text input only focuses it (it ran its Enter action).
 
 B0490 (settings overhaul K2): `kit.TableEditor`, rows of (index, short field, long field) edited in place; a click sends `on_edit` the argument "<row>:<column>", `editing` is `{row, column}`, the edited cell is an autofocused outlined `TextInput` (Enter saves, Escape cancels).
+B0496 (visualizer bars): a bound `width`/`height` on an absolutely positioned leaf box with one literal anchor edge patches in place with no relayout (`materialized.rs` `Size`, as `Angle`); any other bound size still relayouts.
 
 ## Shell changes (next pin bump)
 

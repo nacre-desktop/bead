@@ -28,6 +28,17 @@ struct Angle {
     index: usize,
     sweep: bool,
 }
+/// A bound `width`/`height` the patch applies to a box's one rounded rect, keeping its anchored edge.
+struct Size {
+    binding: String,
+    vertical: bool,
+    /// Anchored at `bottom`/`right`: the far edge stays and the near edge moves.
+    far: bool,
+    base: f32,
+    index: usize,
+    layer: usize,
+    node: Option<usize>,
+}
 struct Scroll {
     layer: usize,
     binding: String,
@@ -148,6 +159,7 @@ pub(super) struct Cached {
     structural: BTreeSet<String>,
     text: Vec<Text>,
     angles: Vec<Angle>,
+    sizes: Vec<Size>,
     hover: Vec<Hover>,
     scroll: Vec<Scroll>,
     panel_open: Option<String>,
@@ -286,6 +298,77 @@ impl Topology {
                 * std::mem::size_of::<usize>()
     }
 }
+/// The length layout gives a box `size` long whose anchored edge lies on a whole pixel (Taffy rounds
+/// the edges, not the length). shortcut: a fractional edge can differ by 1 px at .5 ties; `Cached::new`
+/// only trusts a cached rect that agrees.
+fn extent(size: f64, far: bool) -> f32 {
+    let size = size as f32;
+    (if far {
+        (size - 0.5).ceil()
+    } else {
+        size.round()
+    }) + 0.
+}
+/// A bound `width`/`height` that can patch: an absolute leaf `Box`/`Row`/`Column` painting exactly
+/// one plain rounded rect (no marker, clip, padding or min/max), with one literal inset on that axis.
+fn bound_size(
+    raw: &RawNode,
+    view: &ViewSpec,
+    property: &str,
+    scene: &Scene,
+    layer: Option<usize>,
+    node: Option<usize>,
+) -> Option<Size> {
+    let vertical = match property {
+        "height" => true,
+        "width" => false,
+        _ => return None,
+    };
+    let p = &raw.props;
+    let (near, far) = if vertical {
+        ("top", "bottom")
+    } else {
+        ("left", "right")
+    };
+    let anchor = match (p.get(near), p.get(far)) {
+        (Some(v), None) | (None, Some(v)) => v.is_number(),
+        _ => false,
+    };
+    let layer = layer?;
+    let own = scene.layers[layer].own.clone();
+    let plain = matches!(view.kind, Widget::Box | Widget::Row | Widget::Column)
+        && p.get("position").and_then(|v| v.as_str()) == Some("absolute")
+        && view.children.is_empty()
+        && view.join_edge.is_none()
+        && !view.clip_children
+        && view.clip_polygon.is_none()
+        && view.opacity == 1.
+        && view.scale == 1.
+        && view.translate_x == 0.
+        && view.translate_y == 0.
+        && p.iter().all(|(k, v)| {
+            !(k.starts_with("padding") || k.starts_with("min_") || k.starts_with("max_"))
+                && layout::marker(v).is_none()
+        });
+    let index = own.start;
+    match scene.primitives.get(index) {
+        Some(Primitive::Rounded {
+            rect,
+            border: None,
+            radial: None,
+            ..
+        }) if anchor && plain && own.len() == 1 => Some(Size {
+            binding: String::new(),
+            vertical,
+            far: p.contains_key(far),
+            base: if vertical { rect.h } else { rect.w },
+            index,
+            layer,
+            node,
+        }),
+        _ => None,
+    }
+}
 fn bindings(value: &serde_json::Value, out: &mut BTreeSet<String>) {
     if let Some(name) = value.get("__bind").and_then(|v| v.as_str()) {
         out.insert(name.into());
@@ -384,6 +467,7 @@ impl Cached {
             structural: BTreeSet::new(),
             text: vec![],
             angles: vec![],
+            sizes: vec![],
             hover: vec![],
             scroll: vec![],
             panel_open: None,
@@ -612,6 +696,20 @@ impl Cached {
                         index,
                         sweep: property == "sweep_angle",
                     });
+                } else if value.get("__bind").is_some()
+                    && let Some(size) = bound_size(
+                        raw,
+                        view,
+                        property,
+                        &cached.scene,
+                        lookup.layers.get(view.id.as_str()).copied(),
+                        lookup.nodes.get(view.id.as_str()).copied(),
+                    )
+                {
+                    cached.sizes.push(Size {
+                        binding: names.first().cloned().unwrap_or_default(),
+                        ..size
+                    });
                 } else if property == "scroll" && view.kind == Widget::Scroll {
                     // Scroll is the only numeric binding that changes geometry
                     // without changing the layout tree; resolve it after traversal.
@@ -683,6 +781,15 @@ impl Cached {
             }
         }
         scrolls(view, scene, nodes, &mut cached.scroll);
+        // Layout's whole-pixel rounding is only reproduced for a size the cached rect agrees with.
+        for size in std::mem::take(&mut cached.sizes) {
+            match resolve(&size.binding)? {
+                Value::Number(now) if extent(now, size.far) == size.base => cached.sizes.push(size),
+                _ => {
+                    cached.structural.insert(size.binding);
+                }
+            }
+        }
         for scroll in &cached.scroll {
             cached
                 .values
@@ -722,6 +829,7 @@ impl Cached {
             .map(String::as_str)
             .chain(cached.text.iter().map(|t| t.binding.as_str()))
             .chain(cached.angles.iter().map(|a| a.binding.as_str()))
+            .chain(cached.sizes.iter().map(|s| s.binding.as_str()))
             .chain(cached.panel_open.as_deref())
             .chain(INTERACTION)
         {
@@ -866,12 +974,16 @@ impl Cached {
             if value != *old {
                 let scroll_binding = self.scroll.iter().any(|scroll| &scroll.binding == name);
                 let panel_open_binding = self.panel_open.as_ref().is_some_and(|open| open == name);
+                let size = self.sizes.iter().any(|s| &s.binding == name);
                 let typed = match name.as_str() {
                     "bead.focus_visible" => matches!(value, Value::Bool(_)),
                     _ => {
-                        matches!(value, Value::Text(_))
+                        (!size && matches!(value, Value::Text(_)))
                             || ((scroll_binding || self.angles.iter().any(|a| &a.binding == name))
                                 && matches!(value, Value::Number(_)))
+                            // Layout rejects a size outside 0..20000, so a relayout reports it.
+                            || (size
+                                && matches!(value, Value::Number(n) if (0. ..=20000.).contains(&n)))
                             || (panel_open_binding && matches!(value, Value::Bool(_)))
                             || self.animated.iter().any(|a| {
                                 a.marker
@@ -1001,6 +1113,26 @@ impl Cached {
                 } else {
                     start_angle
                 }) = *value as f32;
+            }
+        }
+        for size in &self.sizes {
+            if let Some(Value::Number(value)) = changed.get(&size.binding)
+                && let Primitive::Rounded { rect, .. } = &mut scene.primitives[size.index]
+            {
+                let len = extent(*value, size.far);
+                let (at, to) = if size.vertical {
+                    (&mut rect.y, &mut rect.h)
+                } else {
+                    (&mut rect.x, &mut rect.w)
+                };
+                *at += if size.far { *to - len } else { 0. };
+                *to = len;
+                scene.layers[size.layer].bounds = *rect;
+                if let Some(node) = size.node
+                    && let Primitive::Rounded { rect: boxed, .. } = &mut nodes[node].draw
+                {
+                    *boxed = *rect;
+                }
             }
         }
         if let Some(Value::Text(next)) = changed.get("bead.hovered") {
