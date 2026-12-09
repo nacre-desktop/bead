@@ -442,6 +442,10 @@ impl Animations {
         let progress = motion.curve.ease(t);
         Some((motion.from + (motion.to - motion.from) * progress, t < 1.))
     }
+    /// A frame of `id`'s motion has been committed (it is no longer held at its first pose).
+    pub fn drawn(&self, id: &str) -> bool {
+        self.states.get(id).is_some_and(|motion| !motion.held)
+    }
     pub fn active(&self, now: f64) -> bool {
         self.states.values().any(|m| {
             m.duration > INSTANT && (m.held || now < m.started + m.duration) && m.from != m.to
@@ -515,6 +519,21 @@ mod tests {
         assert!((slide.duration_ms - 400.).abs() < 10.);
         assert!((slide.max_gap_ms - 25.).abs() < 1e-6);
         assert_eq!(a.committed("panel", 2., 2.), None);
+    }
+    /// B0498: content arriving mid-open re-targets the same end: progress never resets, the open completes.
+    #[test]
+    fn a_drawn_motion_retargeted_to_its_end_keeps_its_progress() {
+        let mut a = Animations::default();
+        a.open_to("panel", true, 1., 0.4, Curve::EaseOut);
+        assert!(!a.drawn("panel"), "held at its first pose");
+        a.committed("panel", 1., 1.);
+        assert!(a.drawn("panel") && !a.drawn("other"));
+        let before = a.value("panel", 1.2).unwrap().0;
+        assert!(before > 0.);
+        a.open_to("panel", true, 1.2, 0.4, Curve::EaseOut);
+        assert_eq!(a.value("panel", 1.2).unwrap().0, before);
+        assert!(a.value("panel", 1.3).unwrap().0 > before);
+        assert_eq!(a.value("panel", 1.5), Some((1., false)));
     }
     #[test]
     fn a_zero_duration_motion_is_final_and_idle_from_the_moment_it_is_targeted() {

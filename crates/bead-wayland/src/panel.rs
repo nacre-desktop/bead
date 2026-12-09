@@ -1251,11 +1251,10 @@ impl App {
             self.draw(i, &qh);
         }
     }
-    /// The first real scene of a panel has arrived: its reveal restarts from closed, never from a blank fallback's pose.
+    /// The first real scene of a panel has arrived: its reveal restarts from closed, never from a blank fallback's pose (unless a same-id fallback motion is already drawing).
     pub(super) fn panel_content_ready(&mut self) {
         bead_core::profile::trace("panel_content_ready", String::new);
         self.panel_ready = true;
-        self.panel_animations = Default::default();
         let reveal = self
             .options
             .panel_spec
@@ -1263,6 +1262,15 @@ impl App {
             .and_then(|spec| spec.fallback.motion.as_ref())
             .filter(|m| m.reveal)
             .map(|m| (m.id.clone(), m.transition(self.panel_target)));
+        // B0498: a fallback motion with the content's id that has drawn a frame keeps its clock and
+        // progress (`open_to` to the same end keeps it): the content continues the slide, no replay.
+        let kept = reveal.as_ref().is_some_and(|(id, _)| {
+            self.panel_animations.drawn(id)
+                && self.scene.motion.as_ref().is_some_and(|m| m.id == *id)
+        });
+        if !kept {
+            self.panel_animations = Default::default();
+        }
         if let Some((id, (duration, curve))) = reveal {
             let now = self.started.elapsed().as_secs_f64();
             self.panel_animations

@@ -4302,6 +4302,10 @@ impl App {
                 && opened.unwrap_or(!motion_active)
             {
                 self.panel_slide_finished(true);
+                // B0498: the frame joins at the full open, and no later frame is drawn to join it.
+                if let Err(error) = self.sync_all_decorations() {
+                    self.fail(error);
+                }
             }
             if self.surfaces[index].companion && self.panel_frame_until.is_none() && motion_active {
                 self.panel_frame_until = Some(committed_at + duration);

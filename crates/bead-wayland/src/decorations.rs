@@ -98,12 +98,13 @@ impl RasterCache {
 /// `posed`: the progress the scene was last drawn at (1 in a scene not posed yet); `clock`: the
 /// reveal's, held at its first pose until a frame showing that pose is committed.
 fn reveal_drawn(posed: f32, clock: Option<(f32, bool)>) -> bool {
-    posed > 0. && clock.is_some_and(|(progress, _)| progress > 0.)
+    posed >= 1. && clock.is_some_and(|(progress, _)| progress >= 1.)
 }
-/// B0421/B0421b: the frame joins a panel once its reveal has drawn, and a revealing panel keeps the
-/// join through its close until the drawn progress reaches 0 (its art leaves the strips plain then).
-fn frame_joins(target: bool, reveal: bool, posed: f32, clock: Option<(f32, bool)>) -> bool {
-    (target || reveal) && reveal_drawn(posed, clock)
+/// B0498: the static joined tiles would lead the moving body, so the frame joins a panel only once
+/// its open has fully drawn, and drops the join on the first frame of a close (the posed art
+/// draws the rim meanwhile).
+fn frame_joins(target: bool, posed: f32, clock: Option<(f32, bool)>) -> bool {
+    target && reveal_drawn(posed, clock)
 }
 /// B0477: a draw's sync keeps the shown tiles when it misses only on the variant while a
 /// background raster is under way (B0387): the palette's tiles arrive from it, not inline.
@@ -383,7 +384,7 @@ impl App {
     /// B0421: whether the frame joins the companion. A reveal's first pose shows nothing, so a join
     /// made then shows the rim opening and the panel edge in the strips before the slide. A
     /// compositor-drawn reveal (opt-in) never poses the scene: it joins at once while targeted.
-    /// B0421b: a closing reveal keeps the join while it has drawn; no companion left, no join.
+    /// B0498: no join until the open has fully drawn, none from a close's first frame; no companion left, no join.
     fn panel_joins(&self) -> bool {
         let Some((scene, _, _)) = &self.companion else {
             return self.panel_target;
@@ -396,7 +397,7 @@ impl App {
             // The companion's draw swaps the panel's clock into `animations`.
             let clock = self.animations.value(&m.id, now);
             let clock = clock.or_else(|| self.panel_animations.value(&m.id, now));
-            frame_joins(self.panel_target, m.reveal, m.progress, clock)
+            frame_joins(self.panel_target, m.progress, clock)
         })
     }
     /// Start the pending request on one thread; its answer comes back through the calloop channel.
@@ -540,7 +541,7 @@ mod tests {
     /// B0421: the presenter's open sequence, from the request to rest, then a reopen mid-close.
     /// `joins` is the frame's join decision (`panel_reveal_drawn` while the panel is targeted).
     #[test]
-    fn the_frame_joins_a_revealing_panel_once_its_reveal_has_drawn() {
+    fn the_frame_joins_a_revealing_panel_only_once_its_open_has_drawn() {
         use bead_core::animation::{Animations, Curve};
         let body = Rect {
             x: 32.,
@@ -579,7 +580,7 @@ mod tests {
         let mut clock = Animations::default();
         let joins = |target: bool, scene: &Scene, clock: &Animations, now| {
             let m = scene.motion.as_ref().unwrap();
-            frame_joins(target, m.reveal, m.progress, clock.value("panel", now))
+            frame_joins(target, m.progress, clock.value("panel", now))
         };
         let pose = |scene: &mut Scene, clock: &Animations, now, open| {
             let (progress, _) = clock.value("panel", now).unwrap();
@@ -597,34 +598,25 @@ mod tests {
             !joins(true, &scene, &clock, 0.02),
             "before the first revealed frame"
         );
-        // The first revealed frame draws part of the body: the frame joins it from then on.
+        // B0498: mid-open the static tiles would lead the moving body: no join until progress 1.
         assert!(pose(&mut scene, &clock, 0.03, true) > 0.);
-        assert!(
-            joins(true, &scene, &clock, 0.04),
-            "after the first revealed frame"
-        );
+        assert!(!joins(true, &scene, &clock, 0.04), "mid-open");
         assert_eq!(pose(&mut scene, &clock, 1., true), 1.);
         assert!(joins(true, &scene, &clock, 1.), "at rest");
-        // B0421b: the close keeps the join while the body is drawn, and drops it at progress 0.
+        // The close drops the join on its first frame, drawn or not.
         clock.open_to("panel", false, 2., 0.2, Curve::EmphasizedAccelerate);
-        assert!(
-            joins(false, &scene, &clock, 2.),
-            "close request, body drawn"
-        );
+        assert!(!joins(false, &scene, &clock, 2.), "close request");
         pose(&mut scene, &clock, 2., false);
         clock.committed("panel", 2., 2.);
         assert!(pose(&mut scene, &clock, 2.1, false) > 0.);
-        assert!(joins(false, &scene, &clock, 2.1), "mid-close");
-        let mut plain = scene.clone();
-        plain.motion.as_mut().unwrap().reveal = false;
-        assert!(
-            !joins(false, &plain, &clock, 2.1),
-            "a non-reveal panel drops at the request"
-        );
-        // Reopened mid-close: the body is on screen, so the join comes back at once.
+        assert!(!joins(false, &scene, &clock, 2.1), "mid-close");
+        // Reopened mid-close: the join waits for the full open again.
         clock.open_to("panel", true, 2.1, 0.2, Curve::EaseOut);
-        assert!(joins(true, &scene, &clock, 2.1), "reopened mid-close");
-        // A close that reaches 0 drops the join.
+        assert!(!joins(true, &scene, &clock, 2.1), "reopened mid-close");
+        clock.committed("panel", 2.1, 2.1);
+        assert_eq!(pose(&mut scene, &clock, 3., true), 1.);
+        assert!(joins(true, &scene, &clock, 3.), "reopened, at rest");
+        // A close that reaches 0 stays dropped.
         clock.open_to("panel", false, 3., 0.2, Curve::EmphasizedAccelerate);
         clock.committed("panel", 3., 3.);
         assert_eq!(pose(&mut scene, &clock, 4., false), 0.);
