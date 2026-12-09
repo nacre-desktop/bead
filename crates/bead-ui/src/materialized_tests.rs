@@ -3113,3 +3113,49 @@ return ui.Column(root)"#
     );
     assert!(patched > 0 && relaid == 0);
 }
+
+#[test]
+fn a_bar_bound_to_a_computed_value_patches_like_a_full_layout() {
+    let view = r#"local ui=require('bead.ui')
+local root={id='root',width=100,height=100,fill='surface'}
+for i=0,2 do
+ root[#root+1]=ui.Box{id='bar'..i,position='absolute',left=10+i*12,bottom=0,width=8,height=ui.bind('bar.'..i),fill='primary',radius=2}
+end
+return ui.Column(root)"#;
+    let behavior = "return {stores={['v.0']=0.25,['v.1']=0.5,['v.2']=1},actions={},computed={\
+        ['bar.0']=function(s) return s['v.0']*40 end,\
+        ['bar.1']=function(s) return s['v.1']*40 end,\
+        ['bar.2']=function(s) return s['v.2']*40 end}}";
+    let (_a, mut session) = interaction_fixture(view, behavior);
+    let (_b, mut reference) = interaction_fixture(view, behavior);
+    for (label, values) in [
+        ("grow", [0.9, 0.2, 0.]),
+        ("tie", [0.0625, 0.3, 1.]),
+        ("zero", [0., 0., 0.]),
+    ] {
+        let changes = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("v.{i}"), Value::Number(*v)))
+            .collect();
+        same_as_full_layout((&mut session, &mut reference), changes, true, label);
+    }
+}
+
+#[test]
+fn two_leaves_on_one_store_grow_both_ways_from_a_centre_line() {
+    let view = r#"local ui=require('bead.ui')
+return ui.Column{id='root',width=100,height=100,fill='surface',
+ ui.Box{id='up',position='absolute',left=10,bottom=50,width=8,height=ui.bind('h'),fill='primary',radius=2},
+ ui.Box{id='down',position='absolute',left=10,top=50,width=8,height=ui.bind('h'),fill='primary',radius=2}}"#;
+    let (_a, mut session, _b, mut reference) = pair(view, &["h".to_owned()]);
+    for (label, v) in [
+        ("grow", 30.),
+        ("tie", 2.5),
+        ("fraction", 13.7),
+        ("zero", 0.),
+    ] {
+        let changes = BTreeMap::from([("h".to_owned(), Value::Number(v))]);
+        same_as_full_layout((&mut session, &mut reference), changes, true, label);
+    }
+}
