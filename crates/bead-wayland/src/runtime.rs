@@ -1670,6 +1670,11 @@ impl App {
         if notify_panel && self.panel_runtime.is_some() {
             self.panel_ui(UiEvent::WallpaperPalette(palette.clone()));
         }
+        // Canvases got the palette only at creation, so desktop widgets kept their first tint (B0500).
+        let canvases: Vec<_> = self.canvases.keys().cloned().collect();
+        for key in canvases {
+            self.canvas_ui(&key, UiEvent::WallpaperPalette(palette.clone()));
+        }
         if self.overlay.is_some() {
             self.overlay_ui(UiEvent::WallpaperPalette(palette));
         }
