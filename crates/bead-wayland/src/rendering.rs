@@ -2438,6 +2438,7 @@ impl App {
         // B0388: rasters this frame's main-thread prepare built, for PANEL_SLIDE `main_builds`.
         let mut main_builds = 0;
         let mut slide_start = None;
+        let mut buffer_px = (0, 0); // B0497: this frame's buffer, for PANEL_GEOM
         let result = (|| -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "native-gl")]
             if self.surfaces[index].companion
@@ -2488,6 +2489,7 @@ impl App {
                     });
                 let source_epoch = if s.companion { self.panel_epoch } else { 0 };
                 let (w, h, _, _) = buffer_dimensions(s.width, s.height, s.scale120)?;
+                buffer_px = (w, h);
                 wl_surface.damage_buffer(0, 0, w, h);
                 wl_surface.frame(
                     qh,
@@ -2794,6 +2796,7 @@ impl App {
                 render_size,
             );
             let (w, h, stride, size) = buffer_dimensions(render_size.0, render_size.1, s.scale120)?;
+            buffer_px = (w, h);
             let format = if cfg!(target_endian = "little")
                 && !self.options.force_argb
                 && self.shm.formats().contains(&wl_shm::Format::Abgr8888)
@@ -4320,6 +4323,30 @@ impl App {
             if let Err(error) = retry {
                 self.fail(error);
             }
+        }
+        let s = &self.surfaces[index];
+        let traced = s.companion || self.options.panel;
+        if s.frames > previous_frames && traced && bead_core::profile::panel_frames() {
+            let (l, size) = (s.layer.state(), (s.width, s.height));
+            let o = self.output.info(&s.output).and_then(|i| i.logical_size);
+            let (x, y) = edges::surface_origin(l.anchor, l.margin, size, o.unwrap_or_default());
+            let rect = Rect::new(x as f32, y as f32, size.0 as f32, size.1 as f32);
+            let scene = match &self.companion {
+                Some((scene, _, _)) if s.companion => scene,
+                _ => &self.scene,
+            };
+            let id = scene.motion.as_ref().map_or("-", |m| m.id.as_str());
+            let tab = self.edge.tab.as_ref().filter(|_| s.companion);
+            let kind = if s.companion { "companion" } else { "panel" };
+            super::overlay::panel_geom(
+                true,
+                (&format!("{}/{id}", s.output_name), kind),
+                (rect, buffer_px),
+                Some(scene),
+                layer_motion_sampled_progress.zip(layer_motion_opening),
+                tab.map(|t| t.posed),
+                (s.ui_serial, s.layer_motion_active),
+            );
         }
         if self.surfaces[index].frames > previous_frames
             && self.started.elapsed().as_secs_f64() > 2.

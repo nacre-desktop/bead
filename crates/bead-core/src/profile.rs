@@ -20,6 +20,11 @@ pub fn frame_trace() -> bool {
             .is_some_and(|v| v.as_os_str() != std::ffi::OsStr::new("0"))
     })
 }
+/// One `PANEL_GEOM` line per presented panel, lip or tab frame (B0497), via `BEAD_PANEL_FRAMES=1`.
+pub fn panel_frames() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("BEAD_PANEL_FRAMES").is_some_and(|v| v != "0"))
+}
 /// `println!` that only writes when [`verbose`] logging is enabled.
 #[macro_export]
 macro_rules! vprintln {

@@ -280,6 +280,8 @@ pub(super) struct LipTab {
     output: wl_output::WlOutput,
     /// The lip's rest rectangle on the output: the tab keeps its size and its place along the edge.
     rest: Rect,
+    /// B0497: the tab on the output as the last panel frame posed it.
+    pub(super) posed: Rect,
     surface: wl_surface::WlSurface,
     role: WlSubsurface,
     viewport: WpViewport,
@@ -416,6 +418,7 @@ fn present_art(
     svg: Option<&[u8]>,
     size: (u32, u32),
     scale120: u32,
+    trace: impl FnOnce() -> (String, &'static str, Rect, Option<(f32, bool)>),
 ) -> Option<Buffer> {
     let scale = scale120 as f32 / 120.;
     // A clear keeps the surface's buffer size: a 1x1 shrink after an art commit the compositor has
@@ -454,6 +457,10 @@ fn present_art(
     buffer.attach_to(surface).ok()?;
     surface.damage_buffer(0, 0, w as i32, h as i32);
     surface.commit();
+    if bead_core::profile::panel_frames() {
+        let ((n, k, r, p), px) = (trace(), (w as i32, h as i32)); // B0497: built only while tracing
+        super::overlay::panel_geom(true, (&n, k), (r, px), None, p, None, (0, false));
+    }
     Some(buffer)
 }
 /// The free lip rests (no pill) while its panel is open, while its own tab is attached (until the
@@ -593,6 +600,7 @@ impl EdgeState {
         let rect = tab_rect(tab.lip.edge, body, tab.rest, origin, slide, progress);
         tab.role
             .set_position(rect.x.round() as i32, rect.y.round() as i32);
+        tab.posed = rect.translated(origin.0 as f32, origin.1 as f32);
         tab.attach = progress.clamp(0., 1.);
         tab.active = active;
         tab.scale120 = scale120;
@@ -620,6 +628,7 @@ impl EdgeState {
         if tab.drawn == Some(stamp) {
             return;
         }
+        let pose = Some((tab.attach, tab.active));
         tab.buffer = present_art(
             &tab.surface,
             &tab.viewport,
@@ -627,6 +636,7 @@ impl EdgeState {
             svg.as_deref(),
             size,
             tab.scale120,
+            || (tab.key.clone(), "tab", tab.posed, pose),
         );
         tab.drawn = Some(stamp);
     }
@@ -1308,6 +1318,7 @@ impl App {
         self.edge.tab = Some(LipTab {
             key,
             rest: lip.rect((size.0 as f32, size.1 as f32)),
+            posed: lip.rect((size.0 as f32, size.1 as f32)),
             lip,
             output,
             surface,
@@ -1561,6 +1572,14 @@ impl App {
             svg.as_deref(),
             size,
             scale120,
+            || {
+                let (g, output) = (&s.geometry, self.output.info(&s.output));
+                let output = output.and_then(|i| i.logical_size).unwrap_or_default();
+                let (x, y) = surface_origin(g.anchor, g.margin, size, output);
+                let id: &str = if let Kind::Lip(id) = &s.kind { id } else { "-" };
+                let rect = Rect::new(x as f32, y as f32, size.0 as f32, size.1 as f32);
+                (key(&s.output_name, id), "lip", rect, None)
+            },
         ) else {
             return;
         };
@@ -1685,6 +1704,7 @@ impl App {
             state,
         );
         let stamp = (art_stamp(svg.as_ref()), a.scale120);
+        let pose = Some((state.progress, state.active));
         let a = &mut self.edge.bar_arts[index];
         if a.drawn == Some(stamp) {
             return;
@@ -1696,6 +1716,11 @@ impl App {
             svg.as_deref(),
             size,
             a.scale120,
+            || {
+                let o = self.output.info(&a.output).and_then(|i| i.logical_size);
+                let o = o.map_or((0., 0.), |(w, h)| (w as f32, h as f32));
+                (a.key.clone(), "bar-lip", a.lip.rect(o), pose)
+            },
         );
         a.drawn = Some(stamp);
     }

@@ -102,6 +102,44 @@ pub(super) fn log_slide(id: &str, slide: Option<bead_core::animation::Slide>) {
         bead_core::profile::eline(format_args!("PANEL_SLIDE name={id} {slide}"));
     }
 }
+/// B0497 `BEAD_PANEL_FRAMES`: prints and returns a presented frame's geometry (`None` when off). Logical `x,y,w,h`:
+/// `rect` (the surface) and `tab` on the output, `clip` (the body as drawn) in the surface; `offset` moves the scene,
+/// `content` slides a reveal's content; `progress` is eased; `-` = none. New fields go at the end.
+pub(super) fn panel_geom(
+    on: bool,
+    (surface, kind): (&str, &str),
+    (rect, (bw, bh)): (Rect, (i32, i32)),
+    scene: Option<&Scene>,
+    pose: Option<(f32, bool)>,
+    tab: Option<Rect>,
+    (serial, layer_motion): (u64, bool),
+) -> Option<String> {
+    let r = |r: Rect| format!("{:.1},{:.1},{:.1},{:.1}", r.x, r.y, r.w, r.h);
+    let m = scene.and_then(|scene| scene.motion.as_ref());
+    let radius = m.iter().flat_map(|m| &m.parts).find_map(|(_, p)| match p {
+        bead_render::Primitive::Rounded { radius, .. } => Some(format!("{radius:.1}")),
+        _ => None,
+    });
+    let slide = |m: &bead_render::Motion| m.slide_distance.filter(|_| m.reveal);
+    let content = m.map(|m| slide(m).map_or((0., 0.), |d| m.edge.closed_offset(d, d, m.progress)));
+    let pair = |p: Option<(f32, f32)>| {
+        p.map_or("-".into(), |(x, y)| format!("{:.1},{:.1}", x + 0., y + 0.))
+    };
+    on.then(|| format!(
+        "PANEL_GEOM monotonic_ns={} surface={surface} kind={kind} rect={} buffer={bw}x{bh} clip={} radius={} offset={} content={} progress={} dir={} tab={} serial={serial} opacity={} layer_motion={layer_motion}",
+        monotonic_ns(),
+        r(rect),
+        scene.and_then(Scene::posed_body).map_or("-".into(), r),
+        radius.as_deref().unwrap_or("-"),
+        pair(scene.map(|s| s.offset)),
+        pair(content),
+        pose.map_or("-".into(), |(p, _)| format!("{p:.4}")),
+        pose.map_or("-", |(_, open)| if open { "open" } else { "close" }),
+        tab.map_or("-".into(), r),
+        scene.map_or("-".into(), |s| format!("{:.3}", s.opacity)),
+    ))
+    .inspect(|line| println!("{line}"))
+}
 /// Logical surface size for a content-sized scene (same rule as a panel's).
 fn content_size(scene: &Scene) -> (u32, u32) {
     let height = scene.bounds.y + scene.bounds.h + scene.offset.1;
@@ -1066,6 +1104,81 @@ mod tests {
             }
             now += VBLANK;
         }
+    }
+
+    /// B0497: a revealing panel frame's `PANEL_GEOM` fields, in order; nothing when the trace is off.
+    #[test]
+    fn panel_geom_traces_a_revealing_frame_and_is_silent_when_off() {
+        assert!(
+            std::env::var_os("BEAD_PANEL_FRAMES").is_some() || !bead_core::profile::panel_frames()
+        );
+        let body = bead_render::Rect::new(32., 32., 300., 200.);
+        let mut scene = bead_render::Scene::empty(364., 264.);
+        scene.primitives = vec![bead_render::Primitive::rounded(body, 18., [1, 2, 3, 255])];
+        scene.motion = Some(bead_render::Motion {
+            id: "control".into(),
+            open: true,
+            duration: 0.3,
+            return_duration: None,
+            return_curve: None,
+            auto_open: false,
+            spring: false,
+            curve: None,
+            edge: bead_core::Edge::Top,
+            slide_distance: Some(40.),
+            scale_from: None,
+            fade: false,
+            reveal: true,
+            progress: 0.,
+            parts: Vec::new(),
+            art: None,
+            body: Some(body),
+        });
+        scene.offset = (10., 0.);
+        scene.opacity = scene.motion.as_ref().unwrap().opacity(0.25);
+        scene.panel_offset(0.25, true);
+        let rect = bead_render::Rect::new(100., 0., 364., 264.);
+        let tab = bead_render::Rect::new(220., 82., 56., 6.);
+        let geom = |on| {
+            let pose = Some((0.25, true));
+            super::panel_geom(
+                on,
+                ("DP-1/control", "companion"),
+                (rect, (728, 528)),
+                Some(&scene),
+                pose,
+                Some(tab),
+                (7, false),
+            )
+        };
+        assert_eq!(geom(false), None, "silent when off");
+        let line = geom(true).expect("a line when on");
+        let (head, fields) = line.split_once(" surface=").unwrap();
+        assert!(
+            head.strip_prefix("PANEL_GEOM monotonic_ns=")
+                .unwrap()
+                .parse::<u64>()
+                .is_ok(),
+            "{head}"
+        );
+        assert_eq!(
+            fields,
+            "DP-1/control kind=companion rect=100.0,0.0,364.0,264.0 buffer=728x528 clip=42.0,32.0,300.0,50.0 \
+             radius=18.0 offset=10.0,0.0 content=0.0,-30.0 progress=0.2500 dir=open tab=220.0,82.0,56.0,6.0 serial=7 \
+             opacity=1.000 layer_motion=false"
+        );
+        let lip = super::panel_geom(
+            true,
+            ("DP-1/top", "lip"),
+            (tab, (112, 12)),
+            None,
+            None,
+            None,
+            (0, false),
+        );
+        assert!(lip.unwrap().ends_with(
+            "clip=- radius=- offset=- content=- progress=- dir=- tab=- serial=0 opacity=- layer_motion=false"
+        ));
     }
 
     #[test]
