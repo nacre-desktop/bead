@@ -68,9 +68,9 @@ join in its crop; at rest both agree, and an open panel stays joined. B0421b: a 
 dashboard's art leaves a 1 px line under the bar title otherwise) and drops it at 0, with the
 companion, or at once for a non-reveal or compositor-drawn panel; a reopen mid-close joins
 at once. B0456: the resident panel's `SceneSource::slide_finished(open)` fires once per completed slide (open at full progress, close at unmap; an interrupted slide never fires). B0457 (report an open only on a commit by the panel's own renderer, so a cold GL panel's CPU frames do not count) was tried and reverted on 2026-11-30: the host's cold entrance still began about 2 frames in and first-visible came about 70 ms later. The opt-in compositor reveal (`BEAD_LAYER_REVEAL=1`) never poses the client scene and
-keeps joining at once. Test: `the_frame_joins_a_revealing_panel_only_once_its_open_has_drawn`.
+keeps joining at once. Test: `the_frame_joins_a_revealing_panel_once_its_reveal_has_drawn`.
 
-B0498: the join (B0421/B0421b) now waits for a full open (drawn progress and clock both 1; the finished open resyncs the frame once) and drops on the first frame of a close, so the static tiles never lead the moving body. The fallback's motion with the panel's id survives `panel_content_ready` with its clock and progress when it has drawn a frame; the real scene continues from there.
+B0498: the fallback's motion with the panel's id survives `panel_content_ready` with its clock and progress when it has drawn a frame; the real scene continues from there. B0498b reverted B0498's other half (holding the join until a full open): with no join during the motion the tiles drew their straight rim across the moving panel's joined edge, which the panel art no longer covers in the strip rows. The B0421/B0421b join above stands; a posed join that follows the body is B0499's.
 
 B0430: where the frame's strip tiles and a joined panel's art overlap, each pixel gets one coat. The
 two are on separate surfaces, so a translucent rim drawn by both composes twice (about 1.86x at the
