@@ -2673,7 +2673,9 @@ impl App {
                     (-scene.bounds.x, -scene.bounds.y),
                 );
                 // The lip rides as the panel's tab: posed with this frame's body, applied by this commit.
+                // Not in a pass ahead (B0502): the desync tab would commit that future pose at once.
                 if panel
+                    && !drawing_ahead
                     && self.edge.tab.is_some()
                     && let Some(body) = scene.posed_body()
                 {
