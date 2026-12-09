@@ -148,6 +148,7 @@ pub const PROPERTIES: &[&str] = &[
     "input",
     "join_edge",
     "join",
+    "fillet",
     "font_size",
     "font_weight",
     "font_features",
@@ -297,6 +298,8 @@ pub struct ViewSpec {
     /// The edge this box is attached to: its two corners there are square at `join` = 1.
     pub join_edge: Option<bead_core::Edge>,
     pub join: f32,
+    /// Joined box only: the radius of the two concave fillets drawn outside its corners at the joined edge.
+    pub fillet: f32,
     pub blur: f32,
     /// 0..1 multiplier of the alpha of everything this view and its subtree draw (Qt Quick
     /// `Item.opacity`, B0349: no offscreen group, so overlaps show through; nested values multiply).
@@ -1495,6 +1498,10 @@ impl ViewSpec {
             if !(0. ..=1.).contains(&join) {
                 return Err(source.error("join needs 0..1"));
             }
+            let fillet = number(p, "fillet", 0., source)?;
+            if !(0. ..=256.).contains(&fillet) || (fillet > 0. && !p.contains_key("join_edge")) {
+                return Err(source.error("fillet needs 0..256 and a join_edge"));
+            }
             let child_scope = if p.contains_key("id") && raw.kind != Widget::Group {
                 format!("{id}.")
             } else {
@@ -1630,6 +1637,7 @@ impl ViewSpec {
                     })
                     .transpose()?,
                 join,
+                fillet,
                 font_size,
                 font_weight,
                 font_features,
@@ -2166,6 +2174,11 @@ pub fn layout(
                 Some(0.),
             );
         }
+        if let (Some((edge, _)), true) = (joined, view.fillet > 0.) {
+            for fillet in fillets(r, edge, view.fillet, fill) {
+                emit(fillet, None);
+            }
+        }
         if view.kind == Widget::Text
             || (!view.text.is_empty() && matches!(view.kind, Widget::Button | Widget::TextInput))
             || view.kind == Widget::TextInput
@@ -2514,6 +2527,41 @@ fn joined_rect(mut primitive: Primitive, edge: bead_core::Edge, extent: f32) -> 
         }
     }
     primitive
+}
+/// The two concave fillets of a joined box (B0499a): outside its corners at `edge`, each a square of side `f` less a
+/// quarter circle, so the box's side runs into the joined edge as one shape. No shadow.
+fn fillets(r: Rect, edge: bead_core::Edge, f: f32, fill: [u8; 4]) -> [Primitive; 2] {
+    let b = edge.inward(); // into the box
+    let l = (b.1.abs(), b.0.abs()); // along the edge
+    let start = (
+        r.x + if b.0 < 0. { r.w } else { 0. },
+        r.y + if b.1 < 0. { r.h } else { 0. },
+    );
+    [0., 1.].map(|k| {
+        let a = (l.0 * (2. * k - 1.), l.1 * (2. * k - 1.)); // away from the box, along the edge
+        let c = (start.0 + k * l.0 * r.w, start.1 + k * l.1 * r.h); // the box's corner
+        let m = (a.0.min(b.0).min(0.), a.1.min(b.1).min(0.));
+        // (u, v) in the square: u along `a`, v along `b`, from the corner; points are normalized to its rect.
+        let at = |u: f32, v: f32| {
+            [
+                (u * a.0 + v * b.0 - m.0).clamp(0., 1.),
+                (u * a.1 + v * b.1 - m.1).clamp(0., 1.),
+            ]
+        };
+        let arc = (0..=8).map(|i| {
+            let t = i as f32 * std::f32::consts::FRAC_PI_2 / 8.;
+            at(1. - t.sin(), 1. - t.cos())
+        });
+        Primitive::Polyline {
+            rect: Rect::new(c.0 + f * m.0, c.1 + f * m.1, f, f),
+            points: std::iter::once(at(0., 0.)).chain(arc).collect(),
+            closed: true,
+            stroke_width: 0.,
+            color: [0; 4],
+            round_caps: false,
+            fill: Some(fill),
+        }
+    })
 }
 /// `r` plus `margin` on every side but the joined edge, which stays flush.
 fn joined_clip(r: Rect, edge: bead_core::Edge, margin: f32) -> Rect {

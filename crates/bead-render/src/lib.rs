@@ -895,11 +895,22 @@ impl Scene {
                 && (a.h - b.h).abs() < 0.01
         };
         let mut shadowed = false;
+        // B0499a: what the body's own layer draws, a joined box's edge extension and its fillets included.
+        let owned = |i: usize| {
+            self.layers
+                .iter()
+                .any(|l| near(l.bounds, body) && l.own.contains(&i))
+        };
         self.primitives
             .iter()
             .enumerate()
-            .filter(|(_, p)| match p {
-                Primitive::Rounded { rect, .. } => near(*rect, body),
+            .filter(|(i, p)| match p {
+                Primitive::Rounded { rect, .. } => near(*rect, body) || owned(*i),
+                Primitive::Polyline {
+                    closed: true,
+                    fill: Some(_),
+                    ..
+                } => owned(*i),
                 // Only the panel's own (first) shadow follows the body.
                 Primitive::Shadow {
                     rect,
@@ -1027,6 +1038,22 @@ impl Scene {
                     dy: *dy,
                     alpha: *alpha,
                 },
+                // B0499a: a fillet stays on the body's side at the edge, at most as long as the body is open.
+                Primitive::Polyline { rect, .. } => {
+                    let (ex, ey) = edge.inward();
+                    let (w, h) = (rect.w.min(now.w), rect.h.min(now.h));
+                    let mut shaped = original.clone();
+                    if let Primitive::Polyline { rect: r, .. } = &mut shaped {
+                        *r = if ex == 0. {
+                            let y = if ey > 0. { now.y } else { now.y + now.h - h };
+                            Rect::new(rect.x, y, rect.w, h)
+                        } else {
+                            let x = if ex > 0. { now.x } else { now.x + now.w - w };
+                            Rect::new(x, rect.y, w, rect.h)
+                        };
+                    }
+                    shaped
+                }
                 other => other.clone(),
             };
             if let Some(slot) = self.primitives.get_mut(*index) {
@@ -3861,6 +3888,143 @@ mod tests {
         };
         assert_eq!(*rect, body);
         assert!(scene.clip_at(2).is_none());
+    }
+    /// A joined box (50,40,100,60) with 12 px fillets at `edge`, as layout emits it, revealing from that edge.
+    fn filleted_scene(edge: bead_core::Edge) -> Scene {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        let body = Rect::new(50., 40., 100., 60.);
+        let (joined, fillets) = match edge {
+            Top => (Rect::new(50., 28., 100., 72.), [(38., 40.), (150., 40.)]),
+            Bottom => (Rect::new(50., 40., 100., 72.), [(38., 88.), (150., 88.)]),
+            Left => (Rect::new(38., 40., 112., 60.), [(50., 28.), (50., 100.)]),
+            Right => (Rect::new(50., 40., 112., 60.), [(138., 28.), (138., 100.)]),
+        };
+        let mut scene = font_pool_scene();
+        scene.bounds = Rect::new(0., 0., 200., 140.);
+        scene.primitives = vec![Primitive::Rounded {
+            rect: joined,
+            radius: 12.,
+            fill: [10, 20, 30, 255],
+            border: None,
+            radial: None,
+        }];
+        scene
+            .primitives
+            .extend(fillets.map(|(x, y)| Primitive::Polyline {
+                rect: Rect::new(x, y, 12., 12.),
+                points: vec![[1., 0.], [0., 0.], [1., 1.]],
+                closed: true,
+                stroke_width: 0.,
+                color: [0; 4],
+                round_caps: false,
+                fill: Some([10, 20, 30, 255]),
+            }));
+        scene.layers = vec![SceneLayer {
+            id: "body".into(),
+            parent: None,
+            own: 0..3,
+            subtree_end: 3,
+            bounds: body,
+            scroll: None,
+        }];
+        scene.motion = Some(Motion {
+            id: "fillet-reveal".into(),
+            open: true,
+            duration: 0.3,
+            return_duration: None,
+            return_curve: None,
+            auto_open: false,
+            spring: false,
+            curve: None,
+            edge,
+            slide_distance: None,
+            scale_from: None,
+            fade: false,
+            reveal: true,
+            progress: 1.,
+            parts: Vec::new(),
+            art: None,
+            body: Some(body),
+        });
+        scene
+    }
+    fn fillet_rects(scene: &Scene) -> Vec<(f32, f32, f32, f32)> {
+        scene.primitives[1..]
+            .iter()
+            .map(|p| match p {
+                Primitive::Polyline { rect, .. } => (rect.x, rect.y, rect.w, rect.h),
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+    #[test]
+    fn fillets_stay_on_the_bodys_sides_capped_by_its_open_height_and_a_close_retraces_them() {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        for edge in [Top, Bottom, Left, Right] {
+            let rest = filleted_scene(edge);
+            let at = |scene: &Scene, i: usize| fillet_rects(scene)[i];
+            for progress in [0., 0.05, 0.5, 1.] {
+                let mut scene = rest.clone();
+                scene.reveal(progress);
+                assert_eq!(
+                    scene.motion.as_ref().unwrap().parts.len(),
+                    3,
+                    "{edge:?}: body and both fillets"
+                );
+                for i in 0..2 {
+                    let (x, y, w, h) = at(&rest, i);
+                    // Along the growth axis: at most the fillet's size, flat against the body's edge side.
+                    let expected = match edge {
+                        Top => (x, 40., w, 12f32.min(60. * progress)),
+                        Bottom => (
+                            x,
+                            100. - 12f32.min(60. * progress),
+                            w,
+                            12f32.min(60. * progress),
+                        ),
+                        Left => (50., y, 12f32.min(100. * progress), h),
+                        Right => (
+                            150. - 12f32.min(100. * progress),
+                            y,
+                            12f32.min(100. * progress),
+                            h,
+                        ),
+                    };
+                    assert_eq!(at(&scene, i), expected, "{edge:?} at {progress}");
+                }
+                // The body's own fill (joined extension included) still follows the reveal.
+                let Primitive::Rounded { rect, .. } = &scene.primitives[0] else {
+                    unreachable!()
+                };
+                let body = Scene::revealed(Rect::new(50., 40., 100., 60.), edge, progress);
+                let (ext_y, ext_x) = (matches!(edge, Top | Bottom), matches!(edge, Left | Right));
+                assert_eq!(
+                    (rect.w, rect.h),
+                    (
+                        body.w + if ext_x { 12. } else { 0. },
+                        body.h + if ext_y { 12. } else { 0. }
+                    ),
+                    "{edge:?} at {progress}"
+                );
+            }
+            // A close retraces the open: the same pose from either direction, and the open-state shapes at 1.
+            let (mut closing, mut fresh) = (rest.clone(), rest.clone());
+            for progress in [1., 0.6, 0.3] {
+                closing.reveal(progress);
+            }
+            fresh.reveal(0.3);
+            assert_eq!(
+                serde_json::to_vec(&closing.primitives).unwrap(),
+                serde_json::to_vec(&fresh.primitives).unwrap(),
+                "{edge:?}"
+            );
+            closing.reveal(1.);
+            assert_eq!(
+                serde_json::to_vec(&closing.primitives).unwrap(),
+                serde_json::to_vec(&rest.primitives).unwrap(),
+                "{edge:?}"
+            );
+        }
     }
     #[test]
     fn sliding_reveal_keeps_content_rasters_and_clips_at_the_join() -> Result<()> {

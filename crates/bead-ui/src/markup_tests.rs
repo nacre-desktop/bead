@@ -5697,3 +5697,155 @@ return ui.Column{{id="root",width=400,height=200,
         assert!(!s.current_nodes.iter().any(|n| n.id.ends_with(id)), "{id}");
     }
 }
+
+fn fillet_scene(props: &str) -> Result<bead_render::Scene, Diagnostic> {
+    let f = fixture();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        format!(
+            "local ui=require('bead.ui')\nreturn ui.Box{{id='root',width=200,height=140,ui.Box{{id='bar',position='absolute',left=0,top=0,width=200,height=40,fill='surface'}},ui.Box{{id='j',position='absolute',left=50,top=40,width=100,height=60,radius=8,fill='surface',{props}}}}}"
+        ),
+    )
+    .unwrap();
+    let mut session = f.session();
+    session.entry = "ui/main.luau".into();
+    session.reload()
+}
+
+#[test]
+fn a_joined_box_emits_two_concave_fillets_outside_its_corners_on_every_edge() {
+    // The box is (50,40,100,60); each fillet is a 12 px square against the joined edge, starting at the box's corner.
+    for (edge, expected) in [
+        ("top", [(38., 40.), (150., 40.)]),
+        ("bottom", [(38., 88.), (150., 88.)]),
+        ("left", [(50., 28.), (50., 100.)]),
+        ("right", [(138., 28.), (138., 100.)]),
+    ] {
+        let scene = fillet_scene(&format!("join_edge='{edge}',fillet=12")).unwrap();
+        let fill = scene
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Rounded { rect, fill, .. } if (100. ..=112.).contains(&rect.w) => {
+                    Some(*fill)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let fillets: Vec<_> = scene
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                Primitive::Polyline {
+                    rect,
+                    points,
+                    closed: true,
+                    fill: Some(f),
+                    ..
+                } => Some((*rect, points, *f)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fillets.len(), 2, "{edge}");
+        for ((rect, points, f), (x, y)) in fillets.iter().zip(expected) {
+            assert_eq!((rect.x, rect.y, rect.w, rect.h), (x, y, 12., 12.), "{edge}");
+            assert_eq!(*f, fill, "{edge}: the box's own fill");
+            // The shape starts at the box's corner; its arc runs between the square's two free corners.
+            let corner = [(50., 40.), (150., 40.), (50., 100.), (150., 100.)];
+            let at = |p: &[f32; 2]| (rect.x + p[0] * 12., rect.y + p[1] * 12.);
+            assert!(
+                corner.contains(&at(&points[0])),
+                "{edge}: {:?}",
+                at(&points[0])
+            );
+            let (first, last) = (at(&points[1]), at(points.last().unwrap()));
+            assert!(
+                (first.0 - last.0).abs() + (first.1 - last.1).abs() > 11.9,
+                "{edge}: the arc spans the square"
+            );
+        }
+        // The fillets cast no shadow.
+        assert!(
+            !scene
+                .primitives
+                .iter()
+                .any(|p| matches!(p, Primitive::Shadow { .. })),
+            "{edge}"
+        );
+    }
+}
+
+#[test]
+fn fillet_needs_a_join_edge_and_a_sane_radius() {
+    for (props, message) in [
+        ("fillet=12", "fillet needs 0..256 and a join_edge"),
+        (
+            "join_edge='top',fillet=-1",
+            "fillet needs 0..256 and a join_edge",
+        ),
+        (
+            "join_edge='top',fillet=300",
+            "fillet needs 0..256 and a join_edge",
+        ),
+    ] {
+        let error = fillet_scene(props).err().unwrap();
+        assert!(
+            error.message.contains(message),
+            "{props}: {}",
+            error.message
+        );
+        assert_eq!(error.line, 2, "{props}");
+    }
+    assert!(fillet_scene("join_edge='top',fillet=0").is_ok());
+}
+
+#[test]
+fn a_bar_and_a_joined_filleted_box_paint_one_continuous_shape() {
+    use bead_render::Renderer;
+    let mut scene = fillet_scene("join_edge='top',fillet=12").unwrap();
+    scene.offset = (0., 0.); // not the presenter's shadow margin
+    let fill = scene
+        .primitives
+        .iter()
+        .find_map(|p| match p {
+            Primitive::Rounded { fill, .. } => Some(*fill),
+            _ => None,
+        })
+        .unwrap();
+    for scale in [1., 1.5] {
+        let (width, height) = ((200. * scale) as u32, (140. * scale) as u32);
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        let mut renderer = bead_render::CpuRenderer::default();
+        renderer.prepare(&scene, scale).unwrap();
+        renderer
+            .render(
+                &scene,
+                bead_render::ShmTarget {
+                    bytes: &mut pixels,
+                    width,
+                    height,
+                    scale,
+                    format: bead_render::PixelFormat::Rgba,
+                },
+                bead_render::Damage::full(width, height),
+            )
+            .unwrap();
+        let px = |x: f32, y: f32| {
+            let i = (((y * scale) as u32 * width + (x * scale) as u32) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        // Across the bar's bottom edge and over both fillets and the box (clear of the arcs), and down the seams
+        // between a fillet and the box: every pixel inside the shape is the one fill, none translucent or dark.
+        for y in [38.5, 39.5, 40.5] {
+            for x in (45..155).map(|x| x as f32 + 0.5) {
+                assert_eq!(px(x, y), fill, "scale {scale}: ({x}, {y})");
+            }
+        }
+        for y in [41.5, 43.5, 45.5] {
+            assert_eq!(px(49.5, y), fill, "scale {scale}: left seam at y {y}");
+            assert_eq!(px(150.5, y), fill, "scale {scale}: right seam at y {y}");
+        }
+        // The concave corner is open: just outside the arc, below the bar, nothing is drawn.
+        assert_eq!(px(38.5, 51.5)[3], 0, "scale {scale}");
+    }
+}
