@@ -31,6 +31,13 @@ impl Lip {
             Edge::Right => Rect::new(w - thickness, (h - length) / 2., thickness, length),
         }
     }
+    /// B0505: the zero-depth line where the lip meets the screen (its inner side, the frame's inner edge), what a
+    /// panel the lip opens grows out of, the same kind of origin as a press's footprint.
+    pub fn inner_edge(&self, output: (f32, f32)) -> Rect {
+        let (r, (ex, ey)) = (self.rect(output), self.edge.inward());
+        let (x, y) = (r.x + r.w * ex.max(0.), r.y + r.h * ey.max(0.));
+        Rect::new(x, y, r.w * (1. - ex.abs()), r.h * (1. - ey.abs()))
+    }
     pub fn contains(&self, output: (f32, f32), x: f32, y: f32) -> bool {
         let r = self.rect(output);
         r.w > 0. && r.h > 0. && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
@@ -191,6 +198,22 @@ mod tests {
             lip(Edge::Bottom, 208., 10.).rect(out),
             Rect::new(856., 1190., 208., 10.)
         );
+    }
+    #[test]
+    fn a_lips_inner_edge_is_a_zero_depth_line_on_the_frames_inner_side() {
+        let out = (1920., 1200.);
+        for (edge, thickness, expected) in [
+            (Edge::Top, 50., Rect::new(856., 50., 208., 0.)),
+            (Edge::Bottom, 10., Rect::new(856., 1190., 208., 0.)),
+            (Edge::Left, 10., Rect::new(10., 496., 0., 208.)),
+            (Edge::Right, 10., Rect::new(1910., 496., 0., 208.)),
+        ] {
+            assert_eq!(
+                lip(edge, 208., thickness).inner_edge(out),
+                expected,
+                "{edge:?}"
+            );
+        }
     }
     #[test]
     fn lip_containment_is_half_open_and_empty_lips_hit_nothing() {

@@ -1512,8 +1512,8 @@ impl App {
     }
 
     /// B0499b: on the panel's output, what a `reveal_from = "trigger"` panel grows out of: a pointer open's bar
-    /// `region` (its footprint on the bar's inner edge, so the pill stays drawn), else the panel's lip, else that
-    /// region; with a pill's radius.
+    /// `region` (its footprint on the bar's inner edge, so the pill stays drawn), else the panel's lip (B0505: its
+    /// footprint on the frame's inner edge), else that region; zero-depth, so square.
     pub(super) fn trigger(&self, region: Option<Rect>, pressed: bool) -> Option<(Rect, f32)> {
         let info = self.output.info(self.panel_output.as_ref()?)?;
         let (w, h) = info.logical_size?;
@@ -1528,7 +1528,7 @@ impl App {
         let name = self.panel_name.as_deref()?;
         let (mine, docking) = (&self.edge.chrome.lips, &self.edge.chrome.tab_lips);
         let lip = mine.iter().chain(docking).find(|lip| lip.opens == name);
-        let lip = lip.map(|lip| lip.rect((w, h)));
+        let lip = lip.map(|lip| lip.inner_edge((w, h)));
         let r = footprint.filter(|_| pressed).or(lip).or(footprint)?;
         Some((r, r.w.min(r.h) / 2.))
     }
