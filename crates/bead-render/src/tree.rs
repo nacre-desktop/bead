@@ -13094,7 +13094,7 @@ mod tests {
             panic!()
         };
         assert_eq!((rect.x, rect.w, rect.h), (0., 424., 24. + 150.));
-        assert_eq!(scene.reveal_window_at(0.5).unwrap().h, 4096. + 150.);
+        assert_eq!(scene.reveal_window_at(0.5).unwrap().h, 150.); // B0507: flush at the joined edge
     }
     #[test]
     fn body_frames_damage_only_the_union_of_the_old_and_new_body() {

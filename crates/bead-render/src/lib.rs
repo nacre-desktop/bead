@@ -1145,8 +1145,9 @@ impl Scene {
             Rect::new(body.x + body.w * (1. - p), body.y, body.w * p, body.h)
         }
     }
-    /// While a revealing panel is partly open: the visible window over its body (generous on
-    /// the other sides so the shadow margin stays).
+    /// While a revealing panel is partly open: the visible window over its body, flush with it on the joined
+    /// side (B0507: content still to slide out stays behind the edge, off the bar or frame) and generous on the
+    /// other sides so the shadow margin stays.
     pub fn reveal_window(&self) -> Option<Rect> {
         let m = self
             .motion
@@ -1165,20 +1166,15 @@ impl Scene {
         const M: f32 = 4096.;
         let (ix, iy) = m.edge.inward();
         Some(if iy > 0. {
-            Rect::new(body.x - M, body.y - M, body.w + 2. * M, M + body.h * p)
+            Rect::new(body.x - M, body.y, body.w + 2. * M, body.h * p)
         } else if iy < 0. {
             let top = body.y + body.h * (1. - p);
-            Rect::new(body.x - M, top, body.w + 2. * M, body.y + body.h + M - top)
+            Rect::new(body.x - M, top, body.w + 2. * M, body.y + body.h - top)
         } else if ix > 0. {
-            Rect::new(body.x - M, body.y - M, M + body.w * p, body.h + 2. * M)
+            Rect::new(body.x, body.y - M, body.w * p, body.h + 2. * M)
         } else {
             let left = body.x + body.w * (1. - p);
-            Rect::new(
-                left,
-                body.y - M,
-                body.x + body.w + M - left,
-                body.h + 2. * M,
-            )
+            Rect::new(left, body.y - M, body.x + body.w - left, body.h + 2. * M)
         })
     }
     /// Gives an unauthored open duration the panel profile's value for the distance the panel travels:
@@ -4310,6 +4306,58 @@ mod tests {
                 "{progress}: {rect:?} vs {expected:?}"
             );
             assert_eq!(scene.content_offset(3), (0., 0.), "a part, not content");
+        }
+    }
+    /// B0507: content sliding out of a top edge (slide = the body's depth) is never drawn behind the joined edge,
+    /// over the bar; on every edge the window is flush with the body on its joined side only.
+    #[test]
+    fn content_still_to_slide_out_stays_behind_the_joined_edge() {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        let body = Rect::new(50., 40., 100., 60.);
+        let mut rest = font_pool_scene();
+        rest.bounds = Rect::new(0., 0., 200., 140.);
+        rest.primitives = vec![
+            Primitive::rounded(body, 12., [10, 20, 30, 255]),
+            Primitive::rounded(Rect::new(55., 45., 90., 50.), 0., [200, 0, 0, 255]),
+        ];
+        rest.motion = filleted_scene(Top).motion;
+        rest.motion.as_mut().unwrap().slide_distance = Some(60.);
+        for progress in [0., 0.25, 0.5, 0.75] {
+            let mut scene = rest.clone();
+            scene.reveal(progress);
+            let mut pixels = vec![0; 200 * 140 * 4];
+            let mut renderer = tree::TreeCpuRenderer::default();
+            renderer.prepare(&scene, 1.).unwrap();
+            let target = ShmTarget {
+                bytes: &mut pixels,
+                width: 200,
+                height: 140,
+                scale: 1.,
+                format: PixelFormat::Rgba,
+            };
+            renderer
+                .render(&scene, target, Damage::full(200, 140))
+                .unwrap();
+            let red = |rows: &[u8]| rows.chunks(4).filter(|p| p[0] > 100).count();
+            let (above, below) = pixels.split_at(40 * 200 * 4);
+            assert_eq!(red(above), 0, "{progress}: content over the bar");
+            assert!(
+                progress < 0.25 || red(below) > 0,
+                "{progress}: content shows"
+            );
+        }
+        for edge in [Top, Bottom, Left, Right] {
+            let mut scene = rest.clone();
+            scene.motion.as_mut().unwrap().edge = edge;
+            let w = scene.reveal_window_at(0.5).unwrap();
+            let joined = match edge {
+                Top => w.y - body.y,
+                Bottom => (w.y + w.h) - (body.y + body.h),
+                Left => w.x - body.x,
+                Right => (w.x + w.w) - (body.x + body.w),
+            };
+            assert_eq!(joined, 0., "{edge:?}: flush at the joined edge");
+            assert!(w.w.max(w.h) > 4000., "{edge:?}: slack on the other sides");
         }
     }
     /// B0506: a card's nine-slice border images move with its body as it slides out of its top edge: the joined
