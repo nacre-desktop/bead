@@ -1056,6 +1056,33 @@ impl Scene {
         // B0499b: a morph's corners go from the origin's radius to their own.
         let (p, origin) = (progress.clamp(0., 1.), m.origin);
         let round = |r: f32| origin.map_or(r, |(_, r0)| r0 * (1. - p) + r * p);
+        // B0508: below the depth its corners need, a body's corner geometry scales down uniformly to fit: a card's
+        // border images by depth / 2R (the arc of the fill's clamped corner), a filleted joined body's fillets and
+        // own radius by depth / (fillet + R), so the fillet and the leading corner meet as one smooth curve.
+        let (ex, ey) = edge.inward();
+        let depth = if ex != 0. { now.w } else { now.h };
+        let body_radius = m.parts.iter().find_map(|(_, p)| match p {
+            Primitive::Rounded { radius, .. } => Some(*radius),
+            _ => None,
+        });
+        let body_radius = body_radius.unwrap_or(0.);
+        let fillet = m.parts.iter().fold(0f32, |f, (_, p)| match p {
+            Primitive::Polyline { rect, .. } => f.max(if ex != 0. { rect.w } else { rect.h }),
+            _ => f,
+        });
+        let share = |extent: f32| {
+            if extent > 0. {
+                (depth / extent).min(1.)
+            } else {
+                1.
+            }
+        };
+        let ki = share(2. * body_radius);
+        let kf = if origin.is_some() || fillet == 0. {
+            1.
+        } else {
+            share(fillet + body_radius)
+        };
         for (index, original) in &m.parts {
             // Each part keeps its offsets from the body (a shadow margin, a joined-edge
             // extension), so the revealed part is the body's shape at the smaller size.
@@ -1069,7 +1096,7 @@ impl Scene {
                     radial,
                 } => Primitive::Rounded {
                     rect: follow(rect),
-                    radius: round(*radius),
+                    radius: round(*radius) * kf,
                     fill: *fill,
                     border: *border,
                     radial: radial.clone(),
@@ -1094,19 +1121,25 @@ impl Scene {
                 // across the body's middle stretches with it. Across the growing edge it is no deeper than the open body.
                 Primitive::Polyline { rect, .. } | Primitive::Image { rect, .. } => {
                     let image = matches!(original, Primitive::Image { .. });
-                    let (ex, ey) = edge.inward();
                     let axis =
                         |p0: f32, s: f32, b0: f32, bl: f32, n0: f32, nl: f32, depth: bool| {
                             let (p1, c) = (p0 + s, b0 + bl / 2.);
                             if image && p0 < c && p1 > c {
-                                return (p0 + (n0 - b0), (s + (nl - bl)).max(0.));
+                                // Its end offsets (the corners' extent) scale with the corners.
+                                let (o0, o1) = (p0 - b0, (b0 + bl) - p1);
+                                let x = p0 + (n0 - b0) - o0 * (1. - ki);
+                                return (x, (s + (nl - bl) + (o0 + o1) * (1. - ki)).max(0.));
                             }
                             let (d, side) = if p0 + s / 2. < c {
                                 (n0 - b0, b0)
                             } else {
                                 ((n0 + nl) - (b0 + bl), b0 + bl)
                             };
-                            let fit = if depth { s.min(nl) } else { s };
+                            let fit = match (image, depth) {
+                                (true, _) => s * ki,
+                                (false, true) => (s * kf).min(nl),
+                                (false, false) => s,
+                            };
                             // A shortened part keeps the end nearest its side (a fillet stays at its edge).
                             if (p0 - side).abs() <= (p1 - side).abs() {
                                 (p0 + d, fit)
@@ -1121,6 +1154,12 @@ impl Scene {
                         &mut shaped
                     {
                         *r = Rect::new(x, y, w, h);
+                    }
+                    // A piece with no size draws nothing (no 1 px line at the very start).
+                    if let Primitive::Image { opacity, .. } = &mut shaped
+                        && (w < 0.01 || h < 0.01)
+                    {
+                        *opacity = 0.;
                     }
                     shaped
                 }
@@ -4206,6 +4245,8 @@ mod tests {
         for edge in [Top, Bottom, Left, Right] {
             let rest = filleted_scene(edge);
             let at = |scene: &Scene, i: usize| fillet_rects(scene)[i];
+            // B0508: below 24 px (fillet + radius) the fillet and the body's radius share the open depth.
+            let k = |open: f32| (open / 24.).min(1.);
             for progress in [0., 0.05, 0.5, 1.] {
                 let mut scene = rest.clone();
                 scene.reveal(progress);
@@ -4218,29 +4259,39 @@ mod tests {
                     let (x, y, w, h) = at(&rest, i);
                     // Along the growth axis: at most the fillet's size, flat against the body's edge side.
                     let expected = match edge {
-                        Top => (x, 40., w, 12f32.min(60. * progress)),
+                        Top => (x, 40., w, 12. * k(60. * progress)),
                         Bottom => (
                             x,
-                            100. - 12f32.min(60. * progress),
+                            100. - 12. * k(60. * progress),
                             w,
-                            12f32.min(60. * progress),
+                            12. * k(60. * progress),
                         ),
-                        Left => (50., y, 12f32.min(100. * progress), h),
+                        Left => (50., y, 12. * k(100. * progress), h),
                         Right => (
-                            150. - 12f32.min(100. * progress),
+                            150. - 12. * k(100. * progress),
                             y,
-                            12f32.min(100. * progress),
+                            12. * k(100. * progress),
                             h,
                         ),
                     };
                     assert_eq!(at(&scene, i), expected, "{edge:?} at {progress}");
                 }
                 // The body's own fill (joined extension included) still follows the reveal.
-                let Primitive::Rounded { rect, .. } = &scene.primitives[0] else {
+                let Primitive::Rounded { rect, radius, .. } = &scene.primitives[0] else {
                     unreachable!()
                 };
                 let body = Scene::revealed(Rect::new(50., 40., 100., 60.), edge, progress);
                 let (ext_y, ext_x) = (matches!(edge, Top | Bottom), matches!(edge, Left | Right));
+                let depth = if ext_y { body.h } else { body.w };
+                assert_eq!(
+                    *radius,
+                    12. * k(depth),
+                    "{edge:?} at {progress}: the leading radius"
+                );
+                assert!(
+                    24. * k(depth) <= depth + 1e-3,
+                    "{edge:?} at {progress}: both fit"
+                );
                 assert_eq!(
                     (rect.w, rect.h),
                     (
@@ -4299,7 +4350,7 @@ mod tests {
             else {
                 unreachable!()
             };
-            let w = 12f32.min(open);
+            let w = 12. * (open / 24.).min(1.); // B0508: it shares the open depth with the corner radius
             let expected = Rect::new(150. - open - w, 40., w, 12.);
             assert!(
                 near_rect(*rect, expected),
@@ -4389,24 +4440,25 @@ mod tests {
             let mut scene = rest.clone();
             scene.reveal(progress);
             let open = 60. * progress;
-            let (end, fit, strip, side) = (
-                40. + open,
-                12f32.min(open),
-                2f32.min(open),
-                (open - 22.).max(0.),
+            // B0508: below 2R = 24 px everything scales by k, so a corner's arc is the fill's clamped corner.
+            let k = (open / 24.).min(1.);
+            let (end, c, t, o) = (40. + open, 12. * k, 2. * k, 11. * k);
+            assert!(
+                (c - 12f32.min(open / 2.)).abs() < 1e-3,
+                "the fill's clamped radius"
             );
             let expected = [
-                (50., 40., 12., fit),
-                (138., 40., 12., fit),
-                (50., end - fit, 12., fit),
-                (138., end - fit, 12., fit),
-                (61., 40., 78., strip),
-                (61., end - strip, 78., strip),
-                (50., 51., 2., side),
-                (148., 51., 2., side),
+                (50., 40., c, c),
+                (150. - c, 40., c, c),
+                (50., end - c, c, c),
+                (150. - c, end - c, c, c),
+                (50. + o, 40., 100. - 2. * o, t),
+                (50. + o, end - t, 100. - 2. * o, t),
+                (50., 40. + o, t, (open - 2. * o).max(0.)),
+                (150. - t, 40. + o, t, (open - 2. * o).max(0.)),
             ];
             for (i, (x, y, w, h)) in expected.into_iter().enumerate() {
-                let Primitive::Image { rect, .. } = &scene.primitives[i + 1] else {
+                let Primitive::Image { rect, opacity, .. } = &scene.primitives[i + 1] else {
                     unreachable!()
                 };
                 let e = Rect::new(x, y, w, h);
@@ -4415,6 +4467,8 @@ mod tests {
                     "piece {i} at {progress}: {rect:?} vs {e:?}"
                 );
                 assert_eq!(scene.content_offset(i + 1), (0., 0.), "piece {i} is a part");
+                // At the very start a piece has no size and draws nothing.
+                assert_eq!(*opacity, if progress == 0. { 0. } else { 1. }, "piece {i}");
             }
             let parts = &scene.motion.as_ref().unwrap().parts;
             assert!(
