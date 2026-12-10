@@ -1121,6 +1121,14 @@ impl Scene {
                 // across the body's middle stretches with it. Across the growing edge it is no deeper than the open body.
                 Primitive::Polyline { rect, .. } | Primitive::Image { rect, .. } => {
                     let image = matches!(original, Primitive::Image { .. });
+                    // B0509: an edge strip (across the body's middle on one axis) keeps its border thickness;
+                    // only corner pieces scale whole, so the strips never step from thin to full.
+                    let across = |p0: f32, s: f32, b0: f32, bl: f32| {
+                        p0 < b0 + bl / 2. && p0 + s > b0 + bl / 2.
+                    };
+                    let strip = image
+                        && (across(rect.x, rect.w, body.x, body.w)
+                            || across(rect.y, rect.h, body.y, body.h));
                     let axis =
                         |p0: f32, s: f32, b0: f32, bl: f32, n0: f32, nl: f32, depth: bool| {
                             let (p1, c) = (p0 + s, b0 + bl / 2.);
@@ -1136,9 +1144,10 @@ impl Scene {
                                 ((n0 + nl) - (b0 + bl), b0 + bl)
                             };
                             let fit = match (image, depth) {
-                                (true, _) => s * ki,
+                                (true, _) if !strip => s * ki,
+                                (true, true) => s.min(nl),
                                 (false, true) => (s * kf).min(nl),
-                                (false, false) => s,
+                                (_, false) => s,
                             };
                             // A shortened part keeps the end nearest its side (a fillet stays at its edge).
                             if (p0 - side).abs() <= (p1 - side).abs() {
@@ -4442,7 +4451,7 @@ mod tests {
             let open = 60. * progress;
             // B0508: below 2R = 24 px everything scales by k, so a corner's arc is the fill's clamped corner.
             let k = (open / 24.).min(1.);
-            let (end, c, t, o) = (40. + open, 12. * k, 2. * k, 11. * k);
+            let (end, c, t, o) = (40. + open, 12. * k, 2f32.min(open), 11. * k);
             assert!(
                 (c - 12f32.min(open / 2.)).abs() < 1e-3,
                 "the fill's clamped radius"
@@ -4452,10 +4461,11 @@ mod tests {
                 (150. - c, 40., c, c),
                 (50., end - c, c, c),
                 (150. - c, end - c, c, c),
+                // B0509: the strips keep their 2 px border, capped by the open depth across the growing edge.
                 (50. + o, 40., 100. - 2. * o, t),
                 (50. + o, end - t, 100. - 2. * o, t),
-                (50., 40. + o, t, (open - 2. * o).max(0.)),
-                (150. - t, 40. + o, t, (open - 2. * o).max(0.)),
+                (50., 40. + o, 2., (open - 2. * o).max(0.)),
+                (148., 40. + o, 2., (open - 2. * o).max(0.)),
             ];
             for (i, (x, y, w, h)) in expected.into_iter().enumerate() {
                 let Primitive::Image { rect, opacity, .. } = &scene.primitives[i + 1] else {
