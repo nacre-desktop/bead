@@ -933,6 +933,25 @@ impl Scene {
                 .iter()
                 .any(|l| near(l.bounds, body) && l.own.contains(&i))
         };
+        // B0506: a border piece is an image inside the body on its boundary, no thicker across it than the body's
+        // corner radius (a nine-slice corner or edge strip); padded content never touches the boundary.
+        let radius = self.primitives.iter().find_map(|p| match p {
+            Primitive::Rounded { rect, radius, .. } if near(*rect, body) => Some(*radius),
+            _ => None,
+        });
+        let piece = |r: &Rect| {
+            let (on, thin) = (
+                |a: f32, b: f32| (a - b).abs() < 0.01,
+                |t: f32| radius.is_some_and(|k| t <= k + 0.01),
+            );
+            let (bx, by) = (body.x + body.w, body.y + body.h);
+            r.x >= body.x - 0.01
+                && r.y >= body.y - 0.01
+                && r.x + r.w <= bx + 0.01
+                && r.y + r.h <= by + 0.01
+                && (((on(r.x, body.x) || on(r.x + r.w, bx)) && thin(r.w))
+                    || ((on(r.y, body.y) || on(r.y + r.h, by)) && thin(r.h)))
+        };
         self.primitives
             .iter()
             .enumerate()
@@ -943,6 +962,7 @@ impl Scene {
                     fill: Some(_),
                     ..
                 } => owned(*i),
+                Primitive::Image { rect, .. } => piece(rect),
                 // Only the panel's own (first) shadow follows the body.
                 Primitive::Shadow {
                     rect,
@@ -1069,32 +1089,38 @@ impl Scene {
                     dy: *dy,
                     alpha: *alpha,
                 },
-                // B0499a: a fillet stays on the body's side at the edge, at most as long as the body is open.
-                Primitive::Polyline { rect, .. } => {
+                // B0506: a part on or outside the body's boundary (a fillet, a border piece) keeps, on each axis, its
+                // offset from the body side it sits at, so a leading corner's fillet rides the leading edge; a border image
+                // across the body's middle stretches with it. Across the growing edge it is no deeper than the open body.
+                Primitive::Polyline { rect, .. } | Primitive::Image { rect, .. } => {
+                    let image = matches!(original, Primitive::Image { .. });
                     let (ex, ey) = edge.inward();
-                    let (w, h) = (rect.w.min(now.w), rect.h.min(now.h));
-                    // Across the edge it stays beside the body's (B0499b: morphing) side; 0 for a reveal.
-                    let side = |at: f32, b: f32, bl: f32, n: f32, nl: f32| {
-                        at + if at < b { n - b } else { (n + nl) - (b + bl) }
-                    };
-                    // At the edge it keeps its declared offset from the body's edge (B0504: 1 px into a frame's rim).
-                    let mut shaped = original.clone();
-                    if let Primitive::Polyline { rect: r, .. } = &mut shaped {
-                        *r = if ex == 0. {
-                            let y = if ey > 0. {
-                                rect.y + now.y - body.y
+                    let axis =
+                        |p0: f32, s: f32, b0: f32, bl: f32, n0: f32, nl: f32, depth: bool| {
+                            let (p1, c) = (p0 + s, b0 + bl / 2.);
+                            if image && p0 < c && p1 > c {
+                                return (p0 + (n0 - b0), (s + (nl - bl)).max(0.));
+                            }
+                            let (d, side) = if p0 + s / 2. < c {
+                                (n0 - b0, b0)
                             } else {
-                                rect.y + rect.h - h + (now.y + now.h) - (body.y + body.h)
+                                ((n0 + nl) - (b0 + bl), b0 + bl)
                             };
-                            Rect::new(side(rect.x, body.x, body.w, now.x, now.w), y, rect.w, h)
-                        } else {
-                            let x = if ex > 0. {
-                                rect.x + now.x - body.x
+                            let fit = if depth { s.min(nl) } else { s };
+                            // A shortened part keeps the end nearest its side (a fillet stays at its edge).
+                            if (p0 - side).abs() <= (p1 - side).abs() {
+                                (p0 + d, fit)
                             } else {
-                                rect.x + rect.w - w + (now.x + now.w) - (body.x + body.w)
-                            };
-                            Rect::new(x, side(rect.y, body.y, body.h, now.y, now.h), w, rect.h)
+                                (p1 - fit + d, fit)
+                            }
                         };
+                    let (x, w) = axis(rect.x, rect.w, body.x, body.w, now.x, now.w, ex != 0.);
+                    let (y, h) = axis(rect.y, rect.h, body.y, body.h, now.y, now.h, ey != 0.);
+                    let mut shaped = original.clone();
+                    if let Primitive::Polyline { rect: r, .. } | Primitive::Image { rect: r, .. } =
+                        &mut shaped
+                    {
+                        *r = Rect::new(x, y, w, h);
                     }
                     shaped
                 }
@@ -4244,6 +4270,108 @@ mod tests {
                 serde_json::to_vec(&closing.primitives).unwrap(),
                 serde_json::to_vec(&rest.primitives).unwrap(),
                 "{edge:?}"
+            );
+        }
+    }
+    fn near_rect(a: Rect, b: Rect) -> bool {
+        [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h]
+            .iter()
+            .all(|d| d.abs() < 1e-3)
+    }
+    /// B0506, a control centre: a right-joined full-span body sliding out with its content, and a concave fillet
+    /// at its LEADING top corner (left of it, under a top strip), which rides the leading edge and is no wider
+    /// than the body is open.
+    #[test]
+    fn a_leading_corner_fillet_rides_the_leading_edge_of_a_full_span_reveal() {
+        let mut rest = filleted_scene(bead_core::Edge::Right);
+        rest.primitives.push(Primitive::Polyline {
+            rect: Rect::new(38., 40., 12., 12.),
+            points: vec![[0., 0.], [1., 0.], [1., 1.]],
+            closed: true,
+            stroke_width: 0.,
+            color: [0; 4],
+            round_caps: false,
+            fill: Some([10, 20, 30, 255]),
+        });
+        rest.layers[0].own = 0..4;
+        rest.layers[0].subtree_end = 4;
+        rest.motion.as_mut().unwrap().slide_distance = Some(100.);
+        for progress in [0., 0.05, 0.1, 0.5, 1.] {
+            let mut scene = rest.clone();
+            scene.reveal(progress);
+            let (open, Primitive::Polyline { rect, .. }) = (100. * progress, &scene.primitives[3])
+            else {
+                unreachable!()
+            };
+            let w = 12f32.min(open);
+            let expected = Rect::new(150. - open - w, 40., w, 12.);
+            assert!(
+                near_rect(*rect, expected),
+                "{progress}: {rect:?} vs {expected:?}"
+            );
+            assert_eq!(scene.content_offset(3), (0., 0.), "a part, not content");
+        }
+    }
+    /// B0506: a card's nine-slice border images move with its body as it slides out of its top edge: the joined
+    /// corners and edge stay, the far ones ride the leading edge, the side strips stretch; content stays content.
+    #[test]
+    fn a_cards_border_pieces_follow_its_revealing_body() {
+        let body = Rect::new(50., 40., 100., 60.);
+        let mut rest = font_pool_scene();
+        rest.bounds = Rect::new(0., 0., 200., 140.);
+        rest.primitives = vec![Primitive::rounded(body, 12., [10, 20, 30, 255])];
+        let pieces = [
+            (50., 40., 12., 12.),
+            (138., 40., 12., 12.),
+            (50., 88., 12., 12.),
+            (138., 88., 12., 12.),
+            (61., 40., 78., 2.),
+            (61., 98., 78., 2.),
+            (50., 51., 2., 38.),
+            (148., 51., 2., 38.),
+        ];
+        let image = |(x, y, w, h)| Primitive::image(Rect::new(x, y, w, h), "piece.svg");
+        rest.primitives.extend(pieces.map(image));
+        // Content: a padded image, and a full-width header thicker than the corner radius.
+        rest.primitives.push(image((60., 50., 40., 30.)));
+        rest.primitives.push(image((50., 40., 100., 20.)));
+        rest.motion = filleted_scene(bead_core::Edge::Top).motion;
+        rest.motion.as_mut().unwrap().slide_distance = Some(60.);
+        for progress in [0., 0.1, 0.5, 1.] {
+            let mut scene = rest.clone();
+            scene.reveal(progress);
+            let open = 60. * progress;
+            let (end, fit, strip, side) = (
+                40. + open,
+                12f32.min(open),
+                2f32.min(open),
+                (open - 22.).max(0.),
+            );
+            let expected = [
+                (50., 40., 12., fit),
+                (138., 40., 12., fit),
+                (50., end - fit, 12., fit),
+                (138., end - fit, 12., fit),
+                (61., 40., 78., strip),
+                (61., end - strip, 78., strip),
+                (50., 51., 2., side),
+                (148., 51., 2., side),
+            ];
+            for (i, (x, y, w, h)) in expected.into_iter().enumerate() {
+                let Primitive::Image { rect, .. } = &scene.primitives[i + 1] else {
+                    unreachable!()
+                };
+                let e = Rect::new(x, y, w, h);
+                assert!(
+                    near_rect(*rect, e),
+                    "piece {i} at {progress}: {rect:?} vs {e:?}"
+                );
+                assert_eq!(scene.content_offset(i + 1), (0., 0.), "piece {i} is a part");
+            }
+            let parts = &scene.motion.as_ref().unwrap().parts;
+            assert!(
+                parts.iter().all(|(i, _)| *i < 9),
+                "content images stay content"
             );
         }
     }
