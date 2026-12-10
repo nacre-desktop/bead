@@ -1077,13 +1077,22 @@ impl Scene {
                     let side = |at: f32, b: f32, bl: f32, n: f32, nl: f32| {
                         at + if at < b { n - b } else { (n + nl) - (b + bl) }
                     };
+                    // At the edge it keeps its declared offset from the body's edge (B0504: 1 px into a frame's rim).
                     let mut shaped = original.clone();
                     if let Primitive::Polyline { rect: r, .. } = &mut shaped {
                         *r = if ex == 0. {
-                            let y = if ey > 0. { now.y } else { now.y + now.h - h };
+                            let y = if ey > 0. {
+                                rect.y + now.y - body.y
+                            } else {
+                                rect.y + rect.h - h + (now.y + now.h) - (body.y + body.h)
+                            };
                             Rect::new(side(rect.x, body.x, body.w, now.x, now.w), y, rect.w, h)
                         } else {
-                            let x = if ex > 0. { now.x } else { now.x + now.w - w };
+                            let x = if ex > 0. {
+                                rect.x + now.x - body.x
+                            } else {
+                                rect.x + rect.w - w + (now.x + now.w) - (body.x + body.w)
+                            };
                             Rect::new(x, side(rect.y, body.y, body.h, now.y, now.h), w, rect.h)
                         };
                     }
@@ -1177,6 +1186,16 @@ impl Scene {
             None => body,
         };
         Some(body.translated(self.offset.0, self.offset.1))
+    }
+    /// B0504: what a `reveal_from = "trigger"` body without a trigger (no lip, press or caller origin) grows out of:
+    /// the centre of its joined edge, zero-size and square.
+    pub fn edge_origin(&self) -> Option<(Rect, f32)> {
+        let (body, (ex, ey)) = (self.reveal_body()?, self.motion.as_ref()?.edge.inward());
+        let (x, y) = (
+            body.x + body.w / 2. * (1. - ex),
+            body.y + body.h / 2. * (1. - ey),
+        );
+        Some((Rect::new(x, y, 0., 0.), 0.))
     }
 }
 /// `r` kept at its offsets from `body` (a shadow margin, a joined-edge extension) as the body takes the shape `now`.
@@ -4226,6 +4245,70 @@ mod tests {
                 serde_json::to_vec(&rest.primitives).unwrap(),
                 "{edge:?}"
             );
+        }
+    }
+    /// B0504: fillets laid out 1 px behind the joined edge (into a frame's rim) stay 1 px behind the posed edge.
+    #[test]
+    fn fillets_keep_their_offset_behind_the_joined_edge_through_a_reveal_and_a_morph() {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        let scenes = [Top, Bottom, Left, Right].map(filleted_scene);
+        for rest in scenes.into_iter().chain([morph_scene()]) {
+            let edge = rest.motion.as_ref().unwrap().edge;
+            let (dx, dy) = edge.inward();
+            let mut behind = rest.clone();
+            for p in &mut behind.primitives[1..3] {
+                if let Primitive::Polyline { rect, .. } = p {
+                    *rect = rect.translated(-dx, -dy);
+                }
+            }
+            for progress in [0., 0.05, 0.5, 1.] {
+                let (mut flush, mut moved) = (rest.clone(), behind.clone());
+                flush.reveal(progress);
+                moved.reveal(progress);
+                let fillets = |s: &Scene| -> Vec<Rect> {
+                    s.primitives[1..3]
+                        .iter()
+                        .map(|p| match p {
+                            Primitive::Polyline { rect, .. } => *rect,
+                            _ => unreachable!(),
+                        })
+                        .collect()
+                };
+                for (m, f) in fillets(&moved).into_iter().zip(fillets(&flush)) {
+                    let e = f.translated(-dx, -dy);
+                    let near = [m.x - e.x, m.y - e.y, m.w - e.w, m.h - e.h];
+                    assert!(
+                        near.iter().all(|d| d.abs() < 1e-3),
+                        "{edge:?} at {progress}: {m:?} vs {e:?}"
+                    );
+                }
+            }
+        }
+    }
+    /// B0504: without a trigger, a trigger body grows out of the centre of its joined edge, a zero-size point.
+    #[test]
+    fn a_trigger_body_without_a_trigger_grows_out_of_its_joined_edge_centre() {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        let body = Rect::new(50., 40., 100., 60.);
+        for (edge, (x, y)) in [
+            (Top, (100., 40.)),
+            (Bottom, (100., 100.)),
+            (Left, (50., 70.)),
+            (Right, (150., 70.)),
+        ] {
+            let mut scene = filleted_scene(edge);
+            let origin = scene.edge_origin();
+            assert_eq!(origin, Some((Rect::new(x, y, 0., 0.), 0.)), "{edge:?}");
+            scene.motion.as_mut().unwrap().origin = origin;
+            let (mut first, mut last) = (scene.clone(), scene);
+            first.reveal(0.);
+            last.reveal(1.);
+            assert_eq!(
+                first.posed_body(),
+                Some(Rect::new(x, y, 0., 0.)),
+                "{edge:?}"
+            );
+            assert_eq!(last.posed_body(), Some(body), "{edge:?}");
         }
     }
     #[test]

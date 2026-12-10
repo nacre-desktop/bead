@@ -2676,16 +2676,20 @@ impl App {
                     )
                 };
                 // B0499b: the trigger this body grows out of, from the output into this frame's scene.
-                if panel && let Some(m) = scene.motion.as_mut().filter(|m| m.origin.is_some()) {
+                if panel && scene.motion.as_ref().is_some_and(|m| m.origin.is_some()) {
                     // shortcut: a reveal's offset before the default positioner centres it, exact for
                     // positioned panels; take the centred x when a centred panel needs an origin.
                     let bounds = (-scene.bounds.x, -scene.bounds.y);
                     let (x, y) = motion_scene_offset(prior_x, edge, open, (0., 0.), bounds);
                     let origin = surface_at();
                     let (x, y) = (origin.0 as f32 + x, origin.1 as f32 + y);
-                    m.origin = self
+                    let origin = self
                         .panel_origin
-                        .map(|(r, radius)| (r.translated(-x, -y), radius));
+                        .map(|(r, radius)| (r.translated(-x, -y), radius))
+                        .or_else(|| scene.edge_origin()); // B0504: no trigger, the joined edge's centre
+                    if let Some(m) = scene.motion.as_mut() {
+                        m.origin = origin;
+                    }
                 }
                 // shortcut: `motion.scale_from` is ignored on this client-frame path (fade and slide only), upgrade
                 // when a panel needs scale without the layer-motion protocol.
