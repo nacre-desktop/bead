@@ -645,6 +645,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         };
         // An out-quint open stays on the client path on a v2 compositor and goes to a v3 one.
         assert!(!super::curves_supported(&motion, 2));
@@ -983,6 +984,7 @@ mod tests {
                 parts: Vec::new(),
                 art: None,
                 body: None,
+                origin: None,
             }),
             resource_revision: 0,
             asset_data: Default::default(),

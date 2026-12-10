@@ -488,8 +488,7 @@ impl App {
         }
         // IPC and keybindings use the same live trigger as pointer activation.
         // View names remain application-defined; no shell geometry lives here.
-        let center = center.or_else(|| {
-            let name = name?;
+        let region = name.filter(|_| open || center.is_none()).and_then(|name| {
             let source = output
                 .and_then(|id| {
                     self.output_sessions
@@ -500,9 +499,10 @@ impl App {
             source
                 .input_regions()
                 .into_iter()
-                .find(|region| region.prepare_view.as_deref() == Some(name))?
-                .prepare_center
+                .find(|region| region.prepare_view.as_deref() == Some(name))
         });
+        let pressed = center.is_some();
+        let center = center.or_else(|| region.as_ref()?.prepare_center);
         let changed = self.requested_panel_differs(name)?;
         // Preparation never replaces a visible view or restarts an already warm one.
         if !open
@@ -528,7 +528,11 @@ impl App {
         {
             spec.engages_decorations = anchor.is_none() && original.engages_decorations;
         }
-        self.start_panel_with_source(output, open, warm, requested)
+        let started = self.start_panel_with_source(output, open, warm, requested);
+        if open {
+            self.panel_origin = self.trigger(region.map(|r| r.rect), pressed);
+        }
+        started
     }
     pub(super) fn open_panel(&mut self, output: Option<&str>) -> Result<(), String> {
         self.request_panel(None, output, true)

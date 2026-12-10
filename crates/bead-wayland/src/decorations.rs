@@ -575,6 +575,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: Some(body),
+            origin: None,
         });
         let mut clock = Animations::default();
         let joins = |target: bool, scene: &Scene, clock: &Animations, now| {

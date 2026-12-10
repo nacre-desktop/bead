@@ -31,6 +31,8 @@ pub(super) struct App {
     pub(super) panel_epoch: u64,
     pub(super) panel_name: Option<String>,
     pub(super) panel_center: Option<f32>,
+    /// B0499b: the trigger (output rect, radius) of the panel's last open, for `reveal_from = "trigger"`.
+    pub(super) panel_origin: Option<(Rect, f32)>,
     pub(super) panel_anchor: Option<PanelAnchor>,
     pub(super) panel_canvas_owner: Option<u64>,
     pub(super) panel_close_epoch: u64,
@@ -429,6 +431,7 @@ pub fn run_runtime(
         panel_epoch: 0,
         panel_name,
         panel_center: None,
+        panel_origin: None,
         panel_anchor: None,
         panel_canvas_owner: None,
         panel_close_epoch: 0,

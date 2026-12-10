@@ -1511,6 +1511,27 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// B0499b: on the panel's output, what a `reveal_from = "trigger"` panel grows out of: a pointer open's bar
+    /// `region` (its footprint on the bar's inner edge, so the pill stays drawn), else the panel's lip, else that
+    /// region; with a pill's radius.
+    pub(super) fn trigger(&self, region: Option<Rect>, pressed: bool) -> Option<(Rect, f32)> {
+        let info = self.output.info(self.panel_output.as_ref()?)?;
+        let (w, h) = info.logical_size?;
+        let (w, h, t) = (w as f32, h as f32, self.bar_thickness() as f32);
+        // Along its edge the bar surface starts at the output's origin (`bar_origin`).
+        let footprint = region.map(|r| match self.options.edge {
+            Edge::Top => Rect::new(r.x, t, r.w, 0.),
+            Edge::Bottom => Rect::new(r.x, h - t, r.w, 0.),
+            Edge::Left => Rect::new(t, r.y, 0., r.h),
+            Edge::Right => Rect::new(w - t, r.y, 0., r.h),
+        });
+        let name = self.panel_name.as_deref()?;
+        let (mine, docking) = (&self.edge.chrome.lips, &self.edge.chrome.tab_lips);
+        let lip = mine.iter().chain(docking).find(|lip| lip.opens == name);
+        let lip = lip.map(|lip| lip.rect((w, h)));
+        let r = footprint.filter(|_| pressed).or(lip).or(footprint)?;
+        Some((r, r.w.min(r.h) / 2.))
+    }
     fn open_lip(&mut self, output: &str, lip: &Lip) {
         self.tip_hide("open", false);
         if self

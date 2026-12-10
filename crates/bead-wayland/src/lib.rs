@@ -353,6 +353,9 @@ pub enum UiEvent {
         output: Option<String>,
         toggle: bool,
         center: Option<f32>,
+        /// B0499b: the trigger (output-logical rect, corner radius) a `reveal_from = "trigger"` panel grows out
+        /// of, for opens without a pressed bar region or lip; `None` derives it.
+        origin: Option<(Rect, f32)>,
     },
     CompanionSelectAt {
         view: String,

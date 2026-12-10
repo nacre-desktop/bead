@@ -1008,6 +1008,7 @@ mod tests {
                 parts: Vec::new(),
                 art: None,
                 body: None,
+                origin: None,
             }),
             resource_revision: 0,
             asset_data: Default::default(),

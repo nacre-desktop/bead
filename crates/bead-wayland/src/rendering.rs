@@ -109,6 +109,7 @@ mod layer_motion_renderer_tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         let reveal = bead_render::tree::TreeCpuRenderer::snapshot(&scene, 1.).unwrap();
         assert!(!accepted_frozen_snapshot(&reveal, &scene, 1.).unwrap());
@@ -2466,6 +2467,7 @@ impl App {
                         && scene.slide.is_none()
                         && scene.motion.as_ref().is_some_and(|motion| {
                             !bead_render::layer_motion::still_motion(motion)
+                                && motion.origin.is_none() // B0499b: a morph is drawn per frame
                                 && (!self.panel_target
                                     || !motion.reveal
                                     || reveal_contour_capable(
@@ -2658,6 +2660,33 @@ impl App {
                 ));
                 scene.opacity = motion.opacity(progress);
                 let (reveal, edge) = (motion.reveal, motion.edge);
+                // The panel surface's output position: its tab and a morph's origin are posed against it.
+                let surface_at = || {
+                    let state = s.layer.state();
+                    let output = self
+                        .output
+                        .info(&s.output)
+                        .and_then(|info| info.logical_size)
+                        .unwrap_or((0, 0));
+                    crate::edges::surface_origin(
+                        state.anchor,
+                        state.margin,
+                        (s.width, s.height),
+                        output,
+                    )
+                };
+                // B0499b: the trigger this body grows out of, from the output into this frame's scene.
+                if panel && let Some(m) = scene.motion.as_mut().filter(|m| m.origin.is_some()) {
+                    // shortcut: a reveal's offset before the default positioner centres it, exact for
+                    // positioned panels; take the centred x when a centred panel needs an origin.
+                    let bounds = (-scene.bounds.x, -scene.bounds.y);
+                    let (x, y) = motion_scene_offset(prior_x, edge, open, (0., 0.), bounds);
+                    let origin = surface_at();
+                    let (x, y) = (origin.0 as f32 + x, origin.1 as f32 + y);
+                    m.origin = self
+                        .panel_origin
+                        .map(|(r, radius)| (r.translated(-x, -y), radius));
+                }
                 // shortcut: `motion.scale_from` is ignored on this client-frame path (fade and slide only), upgrade
                 // when a panel needs scale without the layer-motion protocol.
                 let (dx, dy) = scene.panel_offset(progress, open);
@@ -2679,18 +2708,7 @@ impl App {
                     && self.edge.tab.is_some()
                     && let Some(body) = scene.posed_body()
                 {
-                    let state = s.layer.state();
-                    let output = self
-                        .output
-                        .info(&s.output)
-                        .and_then(|info| info.logical_size)
-                        .unwrap_or((0, 0));
-                    let origin = crate::edges::surface_origin(
-                        state.anchor,
-                        state.margin,
-                        (s.width, s.height),
-                        output,
-                    );
+                    let origin = surface_at();
                     self.edge.pose_tab(
                         body,
                         progress,
@@ -3031,18 +3049,7 @@ impl App {
                     }
                 }
             }
-            let input_content_offset = scene
-                .motion
-                .as_ref()
-                .filter(|motion| motion.reveal)
-                .and_then(|motion| {
-                    motion.slide_distance.map(|distance| {
-                        motion
-                            .edge
-                            .closed_offset(distance, distance, motion.progress)
-                    })
-                })
-                .unwrap_or((0., 0.));
+            let input_content_offset = scene.content_shift();
             if !layer_motion_cpu_replacement {
                 s.offset = scene.offset;
                 s.input_content_offset = input_content_offset;
@@ -5057,6 +5064,7 @@ mod input_tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         scene.offset = (32., -18.);
         assert_eq!(content_input_rect(&scene), Some([32, 32, 200, 50]));

@@ -1277,7 +1277,8 @@ impl TreeCache {
     /// B0117: the geometry of a growing piece (the joined-frame artwork or the panel's shadow) for the edge
     /// template, or None when it is not worth or not possible to slide a template (small reveals).
     fn edge_spec<'a>(scene: &'a Scene, item: &Item, kind: EdgeKind<'a>) -> Option<EdgeSpec<'a>> {
-        let motion = scene.motion.as_ref()?;
+        // One growth axis only: a morph from an origin (B0499b) takes the general path.
+        let motion = scene.motion.as_ref().filter(|m| m.origin.is_none())?;
         let base = item.raster.as_ref()?;
         let (ix, iy) = motion.edge.inward();
         let (vertical, far) = (iy != 0., ix > 0. || iy > 0.);
@@ -1737,6 +1738,9 @@ impl TreeCache {
         let mut edge_pieces = Vec::new();
         for (index, item) in items.iter_mut().enumerate() {
             if motion.parts.iter().any(|(i, _)| *i == index) {
+                if motion.origin.is_some() {
+                    item.clip = scene.clip_at(index); // B0499b: the joined edge's clip morphs too
+                }
                 let kind = match (&item.primitive, motion.art.as_ref()) {
                     (_, Some(art)) if art.index == index => Some(EdgeKind::Art(art)),
                     (
@@ -1791,7 +1795,9 @@ impl TreeCache {
                     };
                     let raster_profile = bead_core::profile::Span::new("reveal_art_raster");
                     let sliced = match (&shaped, motion.art.as_ref()) {
-                        (Primitive::Image { rect, .. }, Some(art)) if art.index == index => {
+                        (Primitive::Image { rect, .. }, Some(art))
+                            if art.index == index && motion.origin.is_none() =>
+                        {
                             let open = Scene::revealed(art.body, motion.edge, motion.progress);
                             if open.w.min(open.h) < 1. {
                                 // The closing tail: under a pixel of panel shows nothing (a blank pixel).
@@ -2547,6 +2553,11 @@ impl TreeCache {
             );
             // B0428: a CPU shadow is its template (`crate::shadow_raster`'s axis rule) that paint
             // stretches like a bake_size image; a pinned (B0156) or revealing (B0117) one is 1:1.
+            // B0499b: a moving morph has no growing-edge band, so its shadow stretches (1:1 at rest).
+            let morph = scene
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.origin.is_some() && m.progress < 1.);
             let template = match primitive {
                 Primitive::Shadow {
                     rect: r,
@@ -2555,8 +2566,7 @@ impl TreeCache {
                     alpha,
                     ..
                 } if self.image_policy == ImagePolicy::Dense
-                    && !reshaped_reveal
-                    && !own_reveal_shadow =>
+                    && (morph || (!reshaped_reveal && !own_reveal_shadow)) =>
                 {
                     let (w, h) = crate::dimensions(*r, scale);
                     let cut = ((radius + 6. * blur) * scale).ceil() as u32;
@@ -6751,6 +6761,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         let mut worker = TreeCache::default();
         worker.prepare(&scene, 1.).unwrap();
@@ -6844,6 +6855,7 @@ mod tests {
             parts: vec![(1, scene.primitives[1].clone())],
             art: None,
             body: None,
+            origin: None,
         });
         scene.reveal(0.2);
         let mut expected = TreeCache::default();
@@ -6912,6 +6924,7 @@ mod tests {
             parts: vec![],
             art: None,
             body: None,
+            origin: None,
         });
         scene
     }
@@ -7090,6 +7103,7 @@ mod tests {
                 draw,
             }),
             body: Some(body),
+            origin: None,
         });
         scene.reveal(1.);
         scene
@@ -7328,6 +7342,7 @@ mod tests {
                 draw,
             }),
             body: Some(body),
+            origin: None,
         });
         scene.reveal(1.);
         let mut worker = TreeCache::default();
@@ -7428,6 +7443,7 @@ mod tests {
             parts: vec![],
             art: None,
             body: None,
+            origin: None,
         });
         scene.reveal(1.);
         let mut worker = TreeCache::default();
@@ -7482,6 +7498,7 @@ mod tests {
             parts: vec![(1, scene.primitives[1].clone())],
             art: None,
             body: None,
+            origin: None,
         });
         scene.reveal(0.2);
 
@@ -7610,6 +7627,7 @@ mod tests {
             parts: vec![],
             art: None,
             body: None,
+            origin: None,
         });
         scene.reveal(1.);
         let mut worker = TreeCache::default();
@@ -8030,6 +8048,7 @@ mod tests {
                 draw,
             }),
             body: Some(body),
+            origin: None,
         });
         scene.reveal(1.);
         let mut worker = TreeCache::default();
@@ -8370,6 +8389,7 @@ mod tests {
                 draw,
             }),
             body: Some(body),
+            origin: None,
         });
         scene.reveal(1.);
         let mut worker = TreeCache::default();
@@ -8588,6 +8608,7 @@ mod tests {
             parts: vec![(0, scene.primitives[0].clone())],
             art: None,
             body: None,
+            origin: None,
         });
         let mut worker = TreeCache::default().with_image_policy(ImagePolicy::UploadOnly);
         worker.prepare(&scene, 1.).unwrap();
@@ -11597,6 +11618,7 @@ mod tests {
                 parts: Vec::new(),
                 art: None,
                 body: None,
+                origin: None,
             });
             let mut cache = TreeCache::default();
             cache.prepare(&scene, scale).unwrap();
@@ -12015,6 +12037,7 @@ mod tests {
             parts: vec![(1, first), (1, last.clone())],
             art: None,
             body: None,
+            origin: None,
         });
         let fingerprint = SnapshotFingerprint::new(&pose, 1.).unwrap();
 
@@ -12049,6 +12072,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         let snapshot = TreeCpuRenderer::snapshot(&scene, 1.).unwrap();
         assert!(snapshot.snapshot_fingerprint.is_none());
@@ -13027,6 +13051,7 @@ mod tests {
             ],
             art: None,
             body: Some(body),
+            origin: None,
         });
         scene
     }

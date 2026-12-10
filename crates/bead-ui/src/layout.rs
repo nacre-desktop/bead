@@ -171,6 +171,7 @@ pub const PROPERTIES: &[&str] = &[
     "scale_from",
     "fade",
     "reveal",
+    "reveal_from",
     "edge",
     "direction",
     "drag",
@@ -1722,6 +1723,18 @@ impl ViewSpec {
                                 .unwrap_or_else(|| Json::String("top".into())),
                         )
                         .map_err(|_| source.error("edge needs top/bottom/left/right"))?,
+                        // B0499b: an empty origin the presenter replaces with the trigger's rect.
+                        origin: match text(p, "reveal_from", "edge", source)? {
+                            "edge" => None,
+                            "trigger" if boolean(p, "reveal", false, source)? => {
+                                Some((Rect::new(0., 0., 0., 0.), 0.))
+                            }
+                            _ => {
+                                return Err(
+                                    source.error("reveal_from needs edge, or trigger with reveal")
+                                );
+                            }
+                        },
                     })
                 } else {
                     None

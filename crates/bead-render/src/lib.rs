@@ -543,8 +543,25 @@ pub struct Motion {
     pub art: Option<RevealArt>,
     /// The body named by the view (`Panel.body`): the reveal grows this rectangle, not the scene bounds.
     pub body: Option<Rect>,
+    /// B0499b, `reveal` only: the trigger (a scene rect and its corner radius) the body morphs out of in 2D and
+    /// back into. Luau `reveal_from = "trigger"` marks it with an empty rect; the presenter sets it every frame.
+    pub origin: Option<(Rect, f32)>,
 }
 impl Motion {
+    /// The body at `progress`: grown out of `edge`, or morphed from `origin` (exact at both ends).
+    pub fn posed(&self, body: Rect, progress: f32) -> Rect {
+        let Some((o, _)) = self.origin else {
+            return Scene::revealed(body, self.edge, progress);
+        };
+        let p = progress.clamp(0., 1.);
+        let at = |a: f32, b: f32| a * (1. - p) + b * p;
+        Rect::new(
+            at(o.x, body.x),
+            at(o.y, body.y),
+            at(o.w, body.w),
+            at(o.h, body.h),
+        )
+    }
     /// Direction-specific animation settings. Exits are deliberately shorter
     /// and accelerate so the final edge does not crawl along the screen.
     pub fn transition(&self, opening: bool) -> (f64, bead_core::animation::Curve) {
@@ -799,14 +816,25 @@ impl Scene {
 
     /// Content can slide behind a stationary reveal contour without moving the edge join.
     fn content_offset(&self, index: usize) -> (f32, f32) {
-        self.motion
-            .as_ref()
-            .filter(|m| m.reshapes_body() && !m.parts.iter().any(|(i, _)| *i == index))
-            .and_then(|m| {
-                m.slide_distance
-                    .map(|distance| m.edge.closed_offset(distance, distance, m.progress))
-            })
-            .unwrap_or((0., 0.))
+        match &self.motion {
+            Some(m) if !m.parts.iter().any(|(i, _)| *i == index) => self.content_shift(),
+            _ => (0., 0.),
+        }
+    }
+    /// A reveal's content offset: slid by `slide_distance`, or riding a morphing body's centre (B0499b).
+    pub fn content_shift(&self) -> (f32, f32) {
+        let Some(m) = self.motion.as_ref().filter(|m| m.reshapes_body()) else {
+            return (0., 0.);
+        };
+        if let (Some(_), Some(body)) = (m.origin, self.reveal_body()) {
+            let now = m.posed(body, m.progress);
+            return (
+                now.x - body.x + (now.w - body.w) / 2.,
+                now.y - body.y + (now.h - body.h) / 2.,
+            );
+        }
+        m.slide_distance
+            .map_or((0., 0.), |d| m.edge.closed_offset(d, d, m.progress))
     }
     /// The clip for a primitive: its own (scroll viewport) intersected with the reveal window. The body parts
     /// (shadow and fill) are not clipped: `reveal` reshapes them instead.
@@ -814,7 +842,11 @@ impl Scene {
         let (dx, dy) = self.content_offset(index);
         let own = self.clips.get(&index).map(|clip| clip.translated(dx, dy));
         let window = match &self.motion {
-            Some(m) if m.parts.iter().any(|(i, _)| *i == index) => None,
+            // B0499b: a morphing body's own clip (its joined edge) moves with it.
+            Some(m) if m.parts.iter().any(|(i, _)| *i == index) => {
+                let body = self.reveal_body().filter(|_| m.origin.is_some());
+                return own.map(|c| body.map_or(c, |b| follow(c, b, m.posed(b, m.progress))));
+            }
             _ => self.reveal_window(),
         };
         match (own, window) {
@@ -955,7 +987,10 @@ impl Scene {
         let Some(body) = self.reveal_body() else {
             return;
         };
-        let now = Self::revealed(body, edge, progress);
+        let now = self
+            .motion
+            .as_ref()
+            .map_or(body, |m| m.posed(body, progress));
         if let Some(art) = self.motion.as_ref().and_then(|m| m.art.clone()) {
             if progress >= 1. {
                 let motion = self.motion.as_mut().unwrap();
@@ -998,17 +1033,13 @@ impl Scene {
         }
         let Some(m) = &mut self.motion else { return };
         m.progress = progress;
+        // B0499b: a morph's corners go from the origin's radius to their own.
+        let (p, origin) = (progress.clamp(0., 1.), m.origin);
+        let round = |r: f32| origin.map_or(r, |(_, r0)| r0 * (1. - p) + r * p);
         for (index, original) in &m.parts {
             // Each part keeps its offsets from the body (a shadow margin, a joined-edge
             // extension), so the revealed part is the body's shape at the smaller size.
-            let follow = |rect: &Rect| {
-                Rect::new(
-                    now.x + rect.x - body.x,
-                    now.y + rect.y - body.y,
-                    now.w + rect.w - body.w,
-                    now.h + rect.h - body.h,
-                )
-            };
+            let follow = |rect: &Rect| follow(*rect, body, now);
             let shaped = match original {
                 Primitive::Rounded {
                     rect,
@@ -1018,7 +1049,7 @@ impl Scene {
                     radial,
                 } => Primitive::Rounded {
                     rect: follow(rect),
-                    radius: *radius,
+                    radius: round(*radius),
                     fill: *fill,
                     border: *border,
                     radial: radial.clone(),
@@ -1032,7 +1063,7 @@ impl Scene {
                     alpha,
                 } => Primitive::Shadow {
                     rect: follow(rect),
-                    radius: *radius,
+                    radius: round(*radius),
                     blur: *blur,
                     spread: *spread,
                     dy: *dy,
@@ -1042,14 +1073,18 @@ impl Scene {
                 Primitive::Polyline { rect, .. } => {
                     let (ex, ey) = edge.inward();
                     let (w, h) = (rect.w.min(now.w), rect.h.min(now.h));
+                    // Across the edge it stays beside the body's (B0499b: morphing) side; 0 for a reveal.
+                    let side = |at: f32, b: f32, bl: f32, n: f32, nl: f32| {
+                        at + if at < b { n - b } else { (n + nl) - (b + bl) }
+                    };
                     let mut shaped = original.clone();
                     if let Primitive::Polyline { rect: r, .. } = &mut shaped {
                         *r = if ex == 0. {
                             let y = if ey > 0. { now.y } else { now.y + now.h - h };
-                            Rect::new(rect.x, y, rect.w, h)
+                            Rect::new(side(rect.x, body.x, body.w, now.x, now.w), y, rect.w, h)
                         } else {
                             let x = if ex > 0. { now.x } else { now.x + now.w - w };
-                            Rect::new(x, rect.y, w, rect.h)
+                            Rect::new(x, side(rect.y, body.y, body.h, now.y, now.h), w, rect.h)
                         };
                     }
                     shaped
@@ -1088,6 +1123,9 @@ impl Scene {
     pub fn reveal_window_at(&self, progress: f32) -> Option<Rect> {
         let m = self.motion.as_ref().filter(|m| m.reveal)?;
         let body = self.reveal_body()?;
+        if m.origin.is_some() {
+            return Some(m.posed(body, progress));
+        }
         let p = progress.clamp(0., 1.);
         const M: f32 = 4096.;
         let (ix, iy) = m.edge.inward();
@@ -1135,11 +1173,20 @@ impl Scene {
     pub fn posed_body(&self) -> Option<Rect> {
         let body = self.reveal_body()?;
         let body = match self.motion.as_ref().filter(|m| m.reshapes_body()) {
-            Some(m) => Self::revealed(body, m.edge, m.progress),
+            Some(m) => m.posed(body, m.progress),
             None => body,
         };
         Some(body.translated(self.offset.0, self.offset.1))
     }
+}
+/// `r` kept at its offsets from `body` (a shadow margin, a joined-edge extension) as the body takes the shape `now`.
+fn follow(r: Rect, body: Rect, now: Rect) -> Rect {
+    Rect::new(
+        now.x + r.x - body.x,
+        now.y + r.y - body.y,
+        now.w + r.w - body.w,
+        now.h + r.h - body.h,
+    )
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -3512,6 +3559,7 @@ mod tests {
             ],
             art: None,
             body: None,
+            origin: None,
         });
         let mut prepared_cache = tree::TreeCache::default();
         prepared_cache.prepare(&scene, 1.).unwrap();
@@ -3582,6 +3630,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         let mut cache = tree::TreeCache::default();
         cache.prepare(&scene, 1.5).unwrap();
@@ -3862,6 +3911,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         scene.reveal(0.5);
         let Primitive::Rounded { rect, radius, .. } = &scene.primitives[1] else {
@@ -3945,6 +3995,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: Some(body),
+            origin: None,
         });
         scene
     }
@@ -3956,6 +4007,157 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect()
+    }
+    /// B0499b: the right-joined, filleted body (50,40,100,60) of a side lip's panel (a control centre), morphing
+    /// from its lip (146,90,4,40) at the body's right edge, which reaches below the body; plus one content box.
+    fn morph_scene() -> Scene {
+        let mut scene = filleted_scene(bead_core::Edge::Right);
+        scene.clips.insert(0, Rect::new(50., 40., 100., 60.)); // layout's joined clip, flush with the body
+        scene.primitives.push(Primitive::rounded(
+            Rect::new(60., 50., 80., 40.),
+            4.,
+            [200, 100, 50, 255],
+        ));
+        scene.motion.as_mut().unwrap().origin = Some((Rect::new(146., 90., 4., 40.), 2.));
+        scene
+    }
+    #[test]
+    fn a_morph_grows_out_of_its_origin_into_the_body_and_a_close_retraces_it() {
+        let (lip, body) = (
+            Rect::new(146., 90., 4., 40.),
+            Rect::new(50., 40., 100., 60.),
+        );
+        let rest = morph_scene();
+        let radius = |scene: &Scene| match scene.primitives[0] {
+            Primitive::Rounded { radius, .. } => radius,
+            _ => unreachable!(),
+        };
+        let mut last: Option<Rect> = None;
+        for progress in [0., 0.05, 0.25, 0.5, 0.75, 0.95, 1.] {
+            let mut scene = rest.clone();
+            scene.reveal(progress);
+            let posed = scene.posed_body().unwrap();
+            if progress == 0. {
+                assert_eq!(
+                    (posed, radius(&scene)),
+                    (lip, 2.),
+                    "the first pose is the origin"
+                );
+            }
+            if progress == 1. {
+                assert_eq!(
+                    (posed, radius(&scene)),
+                    (body, 12.),
+                    "the last pose is the body"
+                );
+                assert_eq!(
+                    serde_json::to_vec(&scene.primitives).unwrap(),
+                    serde_json::to_vec(&rest.primitives).unwrap()
+                );
+            }
+            // Each edge moves one way, from the origin's to the body's.
+            if let Some(last) = last {
+                assert!(posed.x <= last.x && posed.y <= last.y, "{progress}");
+                assert!(
+                    posed.w >= last.w && posed.y + posed.h <= last.y + last.h,
+                    "{progress}"
+                );
+                assert!(
+                    (posed.x + posed.w - 150.).abs() < 1e-3,
+                    "{progress}: flush at its edge"
+                );
+            }
+            last = Some(posed);
+            // The joined fill's clip morphs with it, so its joined edge stays square on the posed body.
+            let clip = scene.clip_at(0).unwrap();
+            let off = [
+                clip.x - posed.x,
+                clip.y - posed.y,
+                clip.w - posed.w,
+                clip.h - posed.h,
+            ];
+            assert!(off.iter().all(|d| d.abs() < 1e-3), "{progress}: {off:?}");
+            // Fillets stay attached above and below the posed body's joined corners, capped by its width.
+            let w = 12f32.min(posed.w);
+            let fillets = fillet_rects(&Scene {
+                primitives: scene.primitives[..3].to_vec(),
+                ..scene.clone()
+            });
+            let expected = [
+                (150. - w, posed.y - 12., w, 12.),
+                (150. - w, posed.y + posed.h, w, 12.),
+            ];
+            for ((x, y, fw, fh), (ex, ey, ew, eh)) in fillets.into_iter().zip(expected) {
+                let off = [x - ex, y - ey, fw - ew, fh - eh].map(f32::abs);
+                assert!(off.iter().all(|d| *d < 1e-3), "{progress}: {off:?}");
+            }
+            // Content rides the posed body's centre and is clipped to it.
+            let (dx, dy) = scene.content_offset(3);
+            let centre = |r: Rect| (r.x + r.w / 2., r.y + r.h / 2.);
+            let (cx, cy) = centre(Rect::new(60. + dx, 50. + dy, 80., 40.));
+            let (px, py) = centre(posed);
+            assert!(
+                (cx - px).abs() < 1e-3 && (cy - py).abs() < 1e-3,
+                "{progress}"
+            );
+            if progress < 1. {
+                assert_eq!(scene.clip_at(3), Some(posed), "{progress}");
+            }
+        }
+        // A close retraces the open: the same primitives, clips and content from either direction.
+        let (mut closing, mut fresh) = (rest.clone(), rest.clone());
+        for progress in [1., 0.6, 0.3] {
+            closing.reveal(progress);
+        }
+        fresh.reveal(0.3);
+        assert_eq!(
+            serde_json::to_vec(&closing.primitives).unwrap(),
+            serde_json::to_vec(&fresh.primitives).unwrap()
+        );
+        assert_eq!(closing.clip_at(0), fresh.clip_at(0));
+        assert_eq!(closing.content_offset(3), fresh.content_offset(3));
+    }
+    #[test]
+    fn a_morph_midway_paints_like_a_static_layout_at_its_interpolated_rect() {
+        // Half-way, the pose is (98,65,52,50) with radius 7; content moves by (24,20).
+        let mut scene = morph_scene();
+        scene.reveal(0.5);
+        let posed = Rect::new(98., 65., 52., 50.);
+        assert_eq!(scene.posed_body(), Some(posed));
+        let mut reference = morph_scene();
+        reference.motion = None;
+        reference.primitives[0] =
+            Primitive::rounded(Rect::new(98., 65., 64., 50.), 7., [10, 20, 30, 255]);
+        for (i, y) in [(1, 53.), (2, 115.)] {
+            if let Primitive::Polyline { rect, .. } = &mut reference.primitives[i] {
+                *rect = Rect::new(138., y, 12., 12.);
+            }
+        }
+        reference.primitives[3] = reference.primitives[3].translated(24., 20.);
+        reference.clips = [(0, posed), (3, posed)].into();
+        let paint = |scene: &Scene| {
+            let mut pixels = vec![0; 200 * 140 * 4];
+            let mut renderer = tree::TreeCpuRenderer::default();
+            renderer.prepare(scene, 1.).unwrap();
+            let target = ShmTarget {
+                bytes: &mut pixels,
+                width: 200,
+                height: 140,
+                scale: 1.,
+                format: PixelFormat::Rgba,
+            };
+            renderer
+                .render(scene, target, Damage::full(200, 140))
+                .unwrap();
+            pixels
+        };
+        let (morph, still) = (paint(&scene), paint(&reference));
+        assert!(
+            still.chunks(4).filter(|p| p[3] > 0).count() > 2000,
+            "the reference draws"
+        );
+        let worst = morph.iter().zip(&still).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(2), "worst channel difference {worst:?}");
     }
     #[test]
     fn fillets_stay_on_the_bodys_sides_capped_by_its_open_height_and_a_close_retraces_them() {
@@ -4078,6 +4280,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         let original = serde_json::to_vec(&scene.primitives)?;
         let mut cache = tree::TreeCache::default();
@@ -4173,6 +4376,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: Some(body),
+            origin: None,
         };
         for (edge, slide) in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right]
             .into_iter()
@@ -4266,6 +4470,7 @@ mod tests {
                 parts: Vec::new(),
                 art: None,
                 body: None,
+                origin: None,
             });
             for progress in [0.75, 0.5, 0.25, 0.02] {
                 let tag = format!("{edge:?} {progress}");
@@ -4331,6 +4536,7 @@ mod tests {
                 parts: Vec::new(),
                 art: None,
                 body: None,
+                origin: None,
             });
             for progress in [1., 0.75, 0.5, 0.25, 0.01, 0.] {
                 let (mut open, mut close) = (scene.clone(), scene.clone());
@@ -4416,6 +4622,7 @@ mod tests {
                 parts: Vec::new(),
                 art: None,
                 body: None,
+                origin: None,
             }),
             resource_revision: 0,
             asset_data: Default::default(),
@@ -5156,6 +5363,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         scene.reveal(0.5);
         let Primitive::Shadow { rect, alpha, .. } = &scene.primitives[0] else {
@@ -5640,6 +5848,7 @@ mod motion_transition_tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         }
     }
 

@@ -284,6 +284,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         }
     }
 

@@ -1066,6 +1066,7 @@ fn panel_event(
         output: None,
         toggle: name == "panel.toggle",
         center,
+        origin: None,
     })
 }
 impl FolderView {
@@ -3351,7 +3352,7 @@ mod tests {
         {
             let captured = events.lock().unwrap();
             assert!(
-                matches!(&captured[0], UiEvent::CompanionSelect { view, output: None, toggle: true, center: Some(x) } if view == "calendar" && *x == 40.),
+                matches!(&captured[0], UiEvent::CompanionSelect { view, output: None, toggle: true, center: Some(x), .. } if view == "calendar" && *x == 40.),
                 "{captured:?}"
             );
             assert!(matches!(captured[1], UiEvent::CompanionVisibility(false)));

@@ -2120,6 +2120,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         let policy = ImagePolicy::Dense;
         let mut cache = bead_render::tree::TreeCache::default().with_image_policy(policy);
@@ -4186,6 +4187,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         }
     }
     struct ClosedPanel(Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>);

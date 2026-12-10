@@ -104,7 +104,8 @@ pub(super) fn log_slide(id: &str, slide: Option<bead_core::animation::Slide>) {
 }
 /// B0497 `BEAD_PANEL_FRAMES`: prints and returns a presented frame's geometry (`None` when off). Logical `x,y,w,h`:
 /// `rect` (the surface) and `tab` on the output, `clip` (the body as drawn) in the surface; `offset` moves the scene,
-/// `content` slides a reveal's content; `progress` is eased; `-` = none. New fields go at the end.
+/// `content` slides a reveal's content; `progress` is eased; `origin` (B0499b) is a morph's trigger in the surface;
+/// `-` = none. New fields go at the end.
 pub(super) fn panel_geom(
     on: bool,
     (surface, kind): (&str, &str),
@@ -116,17 +117,25 @@ pub(super) fn panel_geom(
 ) -> Option<String> {
     let r = |r: Rect| format!("{:.1},{:.1},{:.1},{:.1}", r.x, r.y, r.w, r.h);
     let m = scene.and_then(|scene| scene.motion.as_ref());
-    let radius = m.iter().flat_map(|m| &m.parts).find_map(|(_, p)| match p {
-        bead_render::Primitive::Rounded { radius, .. } => Some(format!("{radius:.1}")),
-        _ => None,
-    });
-    let slide = |m: &bead_render::Motion| m.slide_distance.filter(|_| m.reveal);
-    let content = m.map(|m| slide(m).map_or((0., 0.), |d| m.edge.closed_offset(d, d, m.progress)));
+    // As posed (B0499b: a morph's radius moves).
+    let posed = |i: &usize| scene.and_then(|s| s.primitives.get(*i));
+    let radius = m
+        .iter()
+        .flat_map(|m| &m.parts)
+        .find_map(|(i, _)| match posed(i)? {
+            bead_render::Primitive::Rounded { radius, .. } => Some(format!("{radius:.1}")),
+            _ => None,
+        });
+    let content = m.and(scene.map(Scene::content_shift));
+    let at = scene.map_or((0., 0.), |s| s.offset);
+    let origin = m
+        .and_then(|m| m.origin)
+        .map(|(o, _)| o.translated(at.0, at.1));
     let pair = |p: Option<(f32, f32)>| {
         p.map_or("-".into(), |(x, y)| format!("{:.1},{:.1}", x + 0., y + 0.))
     };
     on.then(|| format!(
-        "PANEL_GEOM monotonic_ns={} surface={surface} kind={kind} rect={} buffer={bw}x{bh} clip={} radius={} offset={} content={} progress={} dir={} tab={} serial={serial} opacity={} layer_motion={layer_motion}",
+        "PANEL_GEOM monotonic_ns={} surface={surface} kind={kind} rect={} buffer={bw}x{bh} clip={} radius={} offset={} content={} progress={} dir={} tab={} serial={serial} opacity={} layer_motion={layer_motion} origin={}",
         monotonic_ns(),
         r(rect),
         scene.and_then(Scene::posed_body).map_or("-".into(), r),
@@ -137,6 +146,7 @@ pub(super) fn panel_geom(
         pose.map_or("-", |(_, open)| if open { "open" } else { "close" }),
         tab.map_or("-".into(), r),
         scene.map_or("-".into(), |s| format!("{:.3}", s.opacity)),
+        origin.map_or("-".into(), r),
     ))
     .inspect(|line| println!("{line}"))
 }
@@ -1133,6 +1143,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: Some(body),
+            origin: None,
         });
         scene.offset = (10., 0.);
         scene.opacity = scene.motion.as_ref().unwrap().opacity(0.25);
@@ -1165,7 +1176,7 @@ mod tests {
             fields,
             "DP-1/control kind=companion rect=100.0,0.0,364.0,264.0 buffer=728x528 clip=42.0,32.0,300.0,50.0 \
              radius=18.0 offset=10.0,0.0 content=0.0,-30.0 progress=0.2500 dir=open tab=220.0,82.0,56.0,6.0 serial=7 \
-             opacity=1.000 layer_motion=false"
+             opacity=1.000 layer_motion=false origin=-"
         );
         let lip = super::panel_geom(
             true,
@@ -1177,8 +1188,40 @@ mod tests {
             (0, false),
         );
         assert!(lip.unwrap().ends_with(
-            "clip=- radius=- offset=- content=- progress=- dir=- tab=- serial=0 opacity=- layer_motion=false"
+            "clip=- radius=- offset=- content=- progress=- dir=- tab=- serial=0 opacity=- layer_motion=false origin=-"
         ));
+        // B0499b: a morph's first frame is its origin (rect and radius), its last the body; content rides it.
+        let origin = bead_render::Rect::new(140., 32., 40., 8.);
+        scene.motion.as_mut().unwrap().origin = Some((origin, 4.));
+        for (progress, clip, radius, content) in [
+            (0., "150.0,32.0,40.0,8.0", "4.0", "-22.0,-96.0"),
+            (1., "42.0,32.0,300.0,200.0", "18.0", "0.0,0.0"),
+        ] {
+            scene.panel_offset(progress, true);
+            let pose = Some((progress, true));
+            let geom = (rect, (728, 528));
+            let line = super::panel_geom(
+                true,
+                ("o", "companion"),
+                geom,
+                Some(&scene),
+                pose,
+                None,
+                (8, false),
+            );
+            let line = line.unwrap();
+            let field = |key: &str| line.split(' ').find_map(|f| f.strip_prefix(key)).unwrap();
+            assert_eq!(
+                [
+                    field("clip="),
+                    field("radius="),
+                    field("content="),
+                    field("origin=")
+                ],
+                [clip, radius, content, "150.0,32.0,40.0,8.0"],
+                "{progress}"
+            );
+        }
     }
 
     #[test]
@@ -1202,6 +1245,7 @@ mod tests {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         };
         let (open_duration, open_curve) = motion.transition(true);
         let (close_duration, close_curve) = motion.transition(false);

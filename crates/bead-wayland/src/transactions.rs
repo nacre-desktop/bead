@@ -325,6 +325,7 @@ impl App {
             output,
             toggle,
             center,
+            origin,
         } = event
         {
             if view == "wallpaper" {
@@ -363,6 +364,8 @@ impl App {
             };
             if let Err(error) = result {
                 eprintln!("COMPANION_ERROR {error}");
+            } else if origin.is_some() {
+                self.panel_origin = origin;
             }
             return;
         }
@@ -1411,6 +1414,7 @@ mod panel_event_routing_tests {
                 output: requested.map(str::to_owned),
                 toggle: false,
                 center: None,
+                origin: None,
             };
             inherit_panel_output(&mut event, Some("second".into()));
             assert!(
@@ -1426,6 +1430,7 @@ mod panel_event_routing_tests {
             output: Some("fixture-output".into()),
             toggle: false,
             center: None,
+            origin: None,
         };
         assert!(panel_event_belongs_to_host(&event));
         assert!(panel_event_belongs_to_host(&UiEvent::CanvasPrepare {

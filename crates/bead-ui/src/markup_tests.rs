@@ -2152,6 +2152,35 @@ fn panel_scale_from_is_optional_bounded_and_not_a_reveal() {
 }
 
 #[test]
+fn panel_reveal_from_trigger_marks_an_origin_and_needs_a_reveal() {
+    let f = fixture();
+    let mut s = session(&f);
+    let mut load = |props: &str| {
+        fs::write(
+            f.0.join("ui/main.luau"),
+            format!(
+                "local ui=require(\"bead.ui\")\nreturn ui.Panel{{id=\"preview\",width=200,height=100,open=true{props}}}"
+            ),
+        )
+        .unwrap();
+        s.reload().map(|scene| scene.motion.unwrap().origin)
+    };
+    assert_eq!(load(",reveal=true").unwrap(), None);
+    assert_eq!(load(",reveal=true,reveal_from='edge'").unwrap(), None);
+    let marked = Some((bead_render::Rect::new(0., 0., 0., 0.), 0.));
+    assert_eq!(load(",reveal=true,reveal_from='trigger'").unwrap(), marked);
+    for bad in [",reveal_from='trigger'", ",reveal=true,reveal_from='pill'"] {
+        let err = load(bad).err().unwrap();
+        assert!(
+            err.message
+                .contains("reveal_from needs edge, or trigger with reveal"),
+            "{bad}"
+        );
+        assert_eq!(err.line, 2, "{bad}: the error has its location");
+    }
+}
+
+#[test]
 fn scalar_animation_wakeup_moves_painted_and_hit_node_geometry_together() {
     use std::{thread, time::Duration};
 
@@ -3105,6 +3134,7 @@ fn closed_error_overlay_replaces_retained_body_without_stale_layer_ranges() {
             parts: Vec::new(),
             art: None,
             body: None,
+            origin: None,
         });
         let mut cache = bead_render::tree::TreeCache::default();
         if prepared {
