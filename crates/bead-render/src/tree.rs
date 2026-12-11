@@ -4252,7 +4252,8 @@ struct SettledPaint {
 }
 impl SettledPaint {
     fn matches(&self, frame: &Frame, offset: (f32, f32), target: &ShmTarget<'_>) -> bool {
-        std::ptr::eq(Arc::as_ptr(&self.frame), frame)
+        // B0511: by content key, so an identical scene installed mid-slide (a new frame) still settles from it.
+        self.frame.key == frame.key
             && self.offset == (offset.0.to_bits(), offset.1.to_bits())
             && self.target
                 == (
@@ -8532,6 +8533,54 @@ mod tests {
             );
         }
         assert_eq!(renderer.settled_repairs, 2);
+    }
+    /// B0511: every pose here is a freshly prepared, identical scene (a re-install mid-slide), so the rest frame is
+    /// a different frame object with the same content; it is still served from the opening's background paint.
+    #[test]
+    fn an_identical_scene_installed_mid_slide_still_settles_from_its_background_paint() {
+        let (w, h) = (396u32, 246 + 120);
+        let draw = |renderer: &mut TreeCpuRenderer, scene: &Scene| {
+            let mut bytes = vec![7u8; (w * h * 4) as usize];
+            renderer.prepare_on_ui(scene, 1.5).unwrap();
+            let target = ShmTarget {
+                bytes: &mut bytes,
+                width: w,
+                height: h,
+                scale: 1.5,
+                format: PixelFormat::Rgba,
+            };
+            renderer.render(scene, target, Damage::full(w, h)).unwrap();
+            bytes
+        };
+        let mut renderer = TreeCpuRenderer::default();
+        for progress in [0.25, 0.5, 0.75] {
+            draw(&mut renderer, &sliding_panel(true, progress));
+        }
+        assert_eq!(
+            renderer.settled_builds, 1,
+            "one background paint per opening"
+        );
+        while !renderer
+            .settled
+            .as_ref()
+            .and_then(|settled| settled.job.as_ref())
+            .is_some_and(|job| job.is_finished())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let settled = sliding_panel(true, 1.);
+        let painted = &renderer.settled.as_ref().unwrap().frame;
+        assert!(
+            !Arc::ptr_eq(painted, &settled.prepared[&1.5f32.to_bits()]),
+            "a new frame"
+        );
+        let served = draw(&mut renderer, &settled);
+        let direct = draw(&mut TreeCpuRenderer::default(), &settled);
+        assert!(served == direct, "settled paint differs from direct paint");
+        assert_eq!(
+            renderer.settled_repairs, 1,
+            "served from the background paint"
+        );
     }
     #[test]
     fn compact_svg_upload_reconstructs_exact_dense_pixels() {
