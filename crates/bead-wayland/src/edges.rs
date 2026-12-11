@@ -511,9 +511,6 @@ pub(super) struct EdgeState {
     /// The lip whose dwell is running.
     dwelling: Option<String>,
     dwell_epoch: u64,
-    /// Guards the hover-exit timers of `PanelState::exit`. Process-wide: monotonic, so a new
-    /// panel's state never restarts at an epoch a stale timer still holds.
-    exit_epoch: u64,
     /// The bar-hosted dwell cue's opacity (0..1) and its fade timer.
     cue_fade: f32,
     cue_epoch: u64,
@@ -717,10 +714,9 @@ fn exit_grace() -> Duration {
 }
 /// A press or key on the hover-opened panel pins it: it then closes only on Escape, a lip
 /// click or a click outside.
-fn pin(panel: &mut PanelState, edge: &mut EdgeState) {
+fn pin(panel: &mut PanelState) {
     panel.hover_opened = None;
     panel.exit = Default::default();
-    edge.exit_epoch = edge.exit_epoch.wrapping_add(1);
 }
 const FRAME: Duration = Duration::from_millis(16);
 /// The hover tooltip appears after this long on a lip and fades over `TIP_FADE_S` (B0340).
@@ -991,9 +987,9 @@ impl App {
         self.edge.chrome = chrome;
         if external_takeover {
             let hovered = cancel_for_external_source(&mut self.edge);
-            self.panel.hover_opened = None;
-            self.panel.exit = Default::default();
-            self.edge.exit_epoch = self.edge.exit_epoch.wrapping_add(1);
+            for panel in pearls::groups::docked_mut(&mut self.panel, &mut self.slots) {
+                pin(panel);
+            }
             release_external_hover(control.as_ref(), previous_hover);
             if let Some(key) = hovered {
                 self.publish_cue_values(&key);
@@ -1227,9 +1223,15 @@ impl App {
         {
             return open;
         }
-        self.panel.target
-            && self.panel.name.as_deref() == Some(lip.opens.as_str())
-            && self.panel.output.as_ref() == Some(output)
+        self.docked_panels().any(|panel| {
+            panel.target
+                && panel.name.as_deref() == Some(lip.opens.as_str())
+                && panel.output.as_ref() == Some(output)
+        })
+    }
+    /// B0518: the lip's tab is docked on its panel (the resident's or a group's).
+    fn lip_attached(&self, k: &str) -> bool {
+        self.docked_panels().any(|panel| panel.attached(k))
     }
     fn lip_progress(&self, key: &str) -> f32 {
         self.edge.progress(key)
@@ -1246,7 +1248,7 @@ impl App {
             .and_then(|(scene, _, _)| scene.motion.as_ref())
             .ok_or("no_motion")?
             .edge;
-        if self.panel.pearl.is_some() {
+        if self.panel.detached() {
             return Err("pearl");
         }
         let control = self.options.control.as_ref().ok_or("no_control")?;
@@ -1438,7 +1440,6 @@ impl App {
             self.edge.opening = None;
         }
         self.edge.hovered = Some(k.clone());
-        self.edge.exit_epoch = self.edge.exit_epoch.wrapping_add(1);
         self.settle_edge_exit();
         if transition.entered.is_some()
             && let Some(control) = &self.options.control
@@ -1544,13 +1545,16 @@ impl App {
         {
             return;
         }
-        self.panel.exit = Default::default();
-        self.panel.hover_opened = Some(key(output, &lip.id));
-        if let Err(error) = self.request_panel_at(Some(&lip.opens), Some(output), true, None) {
-            eprintln!("EDGE_OPEN_ERROR {error}");
-            self.panel.hover_opened = None;
-            self.edge.opening = None;
-        }
+        // B0518: the hover ownership goes to the panel that serves the lip's view.
+        self.in_view(Some(&lip.opens), true, |app| {
+            app.panel.exit = Default::default();
+            app.panel.hover_opened = Some(key(output, &lip.id));
+            if let Err(error) = app.request_panel_at(Some(&lip.opens), Some(output), true, None) {
+                eprintln!("EDGE_OPEN_ERROR {error}");
+                app.panel.hover_opened = None;
+                app.edge.opening = None;
+            }
+        });
     }
     fn draw_edge(&mut self, index: usize) {
         let s = &self.edge_surfaces[index];
@@ -1570,7 +1574,7 @@ impl App {
                 free_lip_art(
                     lip_docked(
                         state.active,
-                        self.panel.attached(&k),
+                        self.lip_attached(&k),
                         self.docked_elsewhere(&k),
                     ),
                     self.options.edge_art.as_ref(),
@@ -1718,7 +1722,7 @@ impl App {
         let svg = free_lip_art(
             lip_docked(
                 state.active,
-                self.panel.attached(&a.key),
+                self.lip_attached(&a.key),
                 self.docked_elsewhere(&a.key),
             ),
             self.options.edge_art.as_ref(),
@@ -1752,6 +1756,7 @@ impl App {
     fn tip_panel_open(&self, output: &wl_output::WlOutput, lip: &Lip) -> bool {
         (self.panel.target && self.panel.output.as_ref() == Some(output))
             || self.panel.pearl.is_some()
+            || self.open_groups_on(output).next().is_some()
             || self.options.control.as_ref().is_some_and(|control| {
                 control.external_panel_open(&lip.opens, &self.output_id(output)) == Some(true)
             })
@@ -1772,7 +1777,7 @@ impl App {
             .and_then(|i| i.logical_size)
             .ok_or("output")?;
         let open = self.free_lip_state(&output, k, &lip).active
-            || self.panel.attached(k)
+            || self.lip_attached(k)
             || self.tip_panel_open(&output, &lip);
         let art = self.options.edge_tip.as_ref().ok_or("chrome")?;
         let hovered = self.edge.hovered.as_deref() == Some(k);
@@ -1953,7 +1958,7 @@ impl App {
             }
         }
     }
-    fn redraw_lips(&mut self) {
+    pub(super) fn redraw_lips(&mut self) {
         self.gate_external_close();
         self.tip_refresh();
         for i in 0..self.edge.bar_arts.len() {
@@ -2009,7 +2014,6 @@ impl App {
             return;
         }
         let k = key(output, &lip.id);
-        self.edge.exit_epoch = self.edge.exit_epoch.wrapping_add(1);
         let entered = self.edge.hovered.as_deref() != Some(k.as_str());
         self.edge.hovered = Some(k.clone());
         self.settle_edge_exit();
@@ -2126,7 +2130,7 @@ impl App {
         {
             return;
         }
-        let target = cue_target(self.lip_progress(k), self.panel.attached(k));
+        let target = cue_target(self.lip_progress(k), self.lip_attached(k));
         self.publish_cue_values(k);
         if self.edge.cue_fade != target {
             self.edge.cue_epoch = self.edge.cue_epoch.wrapping_add(1);
@@ -2141,7 +2145,7 @@ impl App {
                         let now = Instant::now();
                         let step = now.duration_since(last).as_secs_f32() / CUE_FADE_S;
                         last = now;
-                        let target = cue_target(app.lip_progress(&k), app.panel.attached(&k));
+                        let target = cue_target(app.lip_progress(&k), app.lip_attached(&k));
                         let fade = app.edge.cue_fade;
                         app.edge.cue_fade = if target > fade {
                             (fade + step).min(target)
@@ -2185,9 +2189,11 @@ impl App {
         self.gate_external_close();
         self.refresh_strip_cursor();
         self.publish_cue(k);
-        if self.panel.attached(k) {
+        if let Some(panel) = pearls::groups::docked_mut(&mut self.panel, &mut self.slots)
+            .find(|panel| panel.attached(k))
+        {
             self.edge
-                .draw_tab(&mut self.panel.tab, self.options.edge_art.as_ref());
+                .draw_tab(&mut panel.tab, self.options.edge_art.as_ref());
         }
         let Some((output, id)) = k.split_once('/') else {
             return;
@@ -2237,24 +2243,38 @@ impl App {
         self.edge.dwelling = None;
         self.edge.dwell.cancel();
         self.edge.dwell_epoch = self.edge.dwell_epoch.wrapping_add(1);
-        self.panel.hover_opened = None;
         if !self.lip_allowed(lip) {
+            self.panel.hover_opened = None;
             return;
         }
         if let Some(control) = &self.options.control
             && control.external_panel_open(&lip.opens, output).is_some()
         {
+            self.panel.hover_opened = None;
             control.external_panel_request(&lip.opens, output, true);
-        } else if self.lip_active(wl_output, lip) {
-            self.close_panel();
-        } else if let Err(error) = self.request_panel_at(Some(&lip.opens), Some(output), true, None)
-        {
-            eprintln!("EDGE_OPEN_ERROR {error}");
+        } else {
+            // B0518: the click toggles the panel that serves the lip's view, its app's group.
+            self.in_view(Some(&lip.opens), true, |app| {
+                app.panel.hover_opened = None;
+                if app.lip_active(wl_output, lip) {
+                    app.close_panel();
+                } else if let Err(error) =
+                    app.request_panel_at(Some(&lip.opens), Some(output), true, None)
+                {
+                    eprintln!("EDGE_OPEN_ERROR {error}");
+                }
+            });
         }
         self.redraw_lip(&k);
     }
     /// A hover-opened panel closes shortly after the pointer leaves both it and its lip.
     pub(super) fn settle_edge_exit(&mut self) {
+        // B0518: from the top level, every hover-opened group settles its own exit too.
+        if self.panel.pearl.is_none() {
+            for id in self.groups_where(|panel| panel.hover_opened.is_some()) {
+                self.in_slot(id, |app| app.settle_edge_exit());
+            }
+        }
         let Some(opened) = self.panel.hover_opened.clone() else {
             return;
         };
@@ -2264,7 +2284,7 @@ impl App {
             .runtime
             .as_ref()
             .is_some_and(|r| r.surrounding_text().is_some() || !r.outside_dismiss());
-        let enabled = self.panel.target && self.panel.pearl.is_none();
+        let enabled = self.panel.target && !self.panel.detached();
         if self.options.trace_state {
             println!(
                 "EDGE_HOVER lip={held} body={} focused={focused} enabled={enabled}",
@@ -2286,33 +2306,35 @@ impl App {
         let Some(deadline) = self.panel.exit.deadline() else {
             return;
         };
-        self.edge.exit_epoch = self.edge.exit_epoch.wrapping_add(1);
-        let epoch = self.edge.exit_epoch;
+        // B0518: the timer finds its own panel (by epoch) and counts only while the deadline it
+        // was armed for still stands, so another panel's hover never cancels it.
+        let epoch = self.panel.epoch;
         let _ = self.loop_handle.insert_source(
             Timer::from_duration(deadline.saturating_duration_since(Instant::now())),
             move |_, _, app| {
-                let focused = app
-                    .panel
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|r| r.surrounding_text().is_some() || !r.outside_dismiss());
-                if app.edge.exit_epoch == epoch
-                    && app.panel.exit.update(
-                        app.panel.target
-                            && app.panel.hover_opened.as_deref() == Some(opened.as_str())
-                            && app.panel.pearl.is_none(),
-                        (
-                            app.edge.hovered.as_deref() == Some(opened.as_str()),
-                            app.panel.body_hovered,
-                        ),
-                        focused,
-                        Instant::now(),
-                        delay,
-                    )
-                {
-                    app.panel.hover_opened = None;
-                    app.close_panel();
-                }
+                app.with_epoch(epoch, |app| {
+                    let focused =
+                        app.panel.runtime.as_ref().is_some_and(|r| {
+                            r.surrounding_text().is_some() || !r.outside_dismiss()
+                        });
+                    if app.panel.exit.deadline() == Some(deadline)
+                        && app.panel.exit.update(
+                            app.panel.target
+                                && app.panel.hover_opened.as_deref() == Some(opened.as_str())
+                                && !app.panel.detached(),
+                            (
+                                app.edge.hovered.as_deref() == Some(opened.as_str()),
+                                app.panel.body_hovered,
+                            ),
+                            focused,
+                            Instant::now(),
+                            delay,
+                        )
+                    {
+                        app.panel.hover_opened = None;
+                        app.close_panel();
+                    }
+                });
                 TimeoutAction::Drop
             },
         );
@@ -2320,16 +2342,15 @@ impl App {
     /// A pointer press or key on the panel surface: a hover-opened panel stays until dismissed.
     pub(super) fn edge_panel_pin(&mut self) {
         if self.panel.hover_opened.is_some() {
-            pin(&mut self.panel, &mut self.edge);
+            pin(&mut self.panel);
         }
     }
     /// The pointer entered or left a companion (panel) surface.
     pub(super) fn edge_panel_hover(&mut self, inside: bool) {
-        if self.panel.pearl.is_some() {
+        if self.panel.detached() {
             return;
         }
         self.panel.body_hovered = inside;
-        self.edge.exit_epoch = self.edge.exit_epoch.wrapping_add(1);
         self.settle_edge_exit();
     }
     /// A panel opened or closed: lips redraw their active state; a panel dismissed under a
@@ -2339,8 +2360,9 @@ impl App {
             self.tip_hide("open", false);
         }
         // A pearl or guide starting in its slot sees no resident tab: redrawing lips there would
-        // show the resident's free pill beside its attached tab.
-        if self.options.control.is_none() || self.panel.pearl.is_some() {
+        // show the resident's free pill beside its attached tab. A docked group resets its own
+        // hover here and redraws the lips from the top level (`groups_changed`).
+        if self.options.control.is_none() || self.panel.detached() {
             return;
         }
         if closed {
@@ -2354,7 +2376,9 @@ impl App {
             self.edge.dwell.cancel();
             self.edge.dwell_epoch = self.edge.dwell_epoch.wrapping_add(1);
         }
-        self.redraw_lips();
+        if !self.panel.docked() {
+            self.redraw_lips();
+        }
     }
     /// Pointer events on a lip strip surface or on the panel's tab. Returns false for any other
     /// surface. The tab is the lip: hovering it holds the panel open, clicking it closes it.
@@ -3306,23 +3330,21 @@ mod tests {
 
     #[test]
     fn pinning_clears_hover_ownership_and_its_pending_exit() {
-        let mut edge = EdgeState {
-            exit_epoch: 4,
-            ..Default::default()
-        };
         let mut panel = PanelState::empty(0, None, None);
         panel.hover_opened = Some("DP-1/l".into());
         panel
             .exit
             .update(true, (false, false), false, Instant::now(), exit_grace());
         assert!(panel.exit.deadline().is_some());
-        pin(&mut panel, &mut edge);
+        pin(&mut panel);
         assert_eq!(
             panel.hover_opened, None,
             "closes only on Escape, lip or outside"
         );
-        assert!(panel.exit.deadline().is_none());
-        assert_eq!(edge.exit_epoch, 5, "a pending exit timer is stale");
+        assert!(
+            panel.exit.deadline().is_none(),
+            "a pending exit timer is stale"
+        );
     }
 
     #[test]

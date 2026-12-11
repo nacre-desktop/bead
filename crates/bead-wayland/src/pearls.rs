@@ -8,6 +8,8 @@
 //! supplied by the application through [`PearlOptions`]; nothing here names a view.
 use super::*;
 use bead_core::pearl::{self, Drag, Insets, Monitor, Outcome, Point, Source, Tuning};
+#[path = "groups.rs"]
+pub(crate) mod groups;
 
 /// Reserved edge space of an output (bar, frame) by output name and logical size.
 pub type FrameInsets = std::sync::Arc<dyn Fn(&str, (i32, i32)) -> Insets + Send + Sync>;
@@ -198,6 +200,8 @@ pub struct Film {
 pub(crate) enum Kind {
     Pearl,
     Guide,
+    /// B0518: an app's docked group (see `groups`).
+    Docked,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Info {
@@ -262,12 +266,15 @@ impl Group {
     }
     pub(crate) fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
         self.surfaces.iter().any(|s| s.owns_surface(surface))
+            // B0518: a docked group's outside-click catcher.
+            || (self.panel.dismiss.as_ref()).is_some_and(|d| d.layer.wl_surface() == surface)
     }
     pub(crate) fn key_repeat(&self) -> Option<bead_render::KeyRepeat> {
         self.panel.companion.as_ref()?.0.key_repeat
     }
     pub(crate) fn alive(&self) -> bool {
-        self.panel.runtime.is_some() && !self.surfaces.is_empty()
+        // B0518: a docked group lives as long as its source, so a prepared one waits unmapped.
+        self.panel.runtime.is_some() && (!self.surfaces.is_empty() || self.panel.docked())
     }
 }
 
@@ -348,20 +355,25 @@ impl App {
         // B0317: a wallpaper fade run (also a resident one) owns an EGL surface and textures on
         // the shared transport, so no other owner may shut it down.
         crate::wallpaper_fade::gl_surfaces_present(
-            self.retained_surfaces().any(|s| {
+            // B0518: from inside a docked group the resident is out of sight; the top level decides.
+            self.panel.docked() || self.retained_surfaces().any(|s| {
                 s.gl.is_some()
                     || s.handoff.as_ref().is_some_and(|h| h.gl.is_some())
                     || s.prepared_native.as_ref().is_some_and(|p| p.gl.is_some())
             })
                 // B0334: a closed retained panel keeps its GL renderer, without a surface.
-                || rendering::keeps_gl_closed(self.panel.companion.as_ref().map(|(_, _, kind)| *kind)),
+                || std::iter::once(&self.panel).chain(self.slots.iter().map(|g| &g.panel)).any(|p| {
+                    rendering::keeps_gl_closed(p.companion.as_ref().map(|(_, _, kind)| *kind))
+                }),
             self.wallpaper_surfaces.iter().any(|s| s.fade.is_some()),
         )
     }
     #[cfg(feature = "wgpu")]
     pub(super) fn has_gpu_surfaces(&self) -> bool {
-        self.retained_surfaces()
-            .any(|s| s.gpu.is_some() || s.handoff.as_ref().is_some_and(|h| h.gpu.is_some()))
+        self.panel.docked()
+            || self
+                .retained_surfaces()
+                .any(|s| s.gpu.is_some() || s.handoff.as_ref().is_some_and(|h| h.gpu.is_some()))
     }
     pub(super) fn next_epoch(&mut self) -> u64 {
         self.epoch_seq += 1;
@@ -442,8 +454,11 @@ impl App {
         let previous_output = g.panel.output.clone();
         let lifetime_was_deferred = self.app_lifetime_deferred;
         self.app_lifetime_deferred = true;
+        let docked = g.panel.docked();
+        let shown = docked.then(|| (g.panel.target, g.panel.name.clone()));
         self.swap_group(&mut g);
         let result = f(self);
+        let changed = shown.is_some_and(|shown| self.group_shown(shown));
         self.swap_group(&mut g);
         if g.alive() {
             self.slots.insert(at.min(self.slots.len()), g);
@@ -451,16 +466,26 @@ impl App {
             let was_pearl = g.panel.pearl.is_some_and(|i| i.kind == Kind::Pearl);
             let output = g.panel.output.clone().or(previous_output);
             drop(g);
+            if (was_pearl || docked)
+                && self.panel.runtime.is_none()
+                && !self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.is_pearl() || slot.panel.docked())
+                && let Some(output) = output
+            {
+                self.primary_idle(&output, true);
+            }
             if was_pearl {
-                if self.panel.runtime.is_none()
-                    && !self.slots.iter().any(|slot| slot.is_pearl())
-                    && let Some(output) = output
-                {
-                    self.primary_idle(&output, true);
-                }
                 self.save_pearls();
                 self.release_pearl_watch_if_idle();
             }
+            if docked {
+                self.release_unused_gpu();
+            }
+        }
+        if changed {
+            self.groups_changed();
         }
         self.app_lifetime_deferred = lifetime_was_deferred;
         if !lifetime_was_deferred {
@@ -2596,7 +2621,8 @@ impl App {
         Point,
         Option<u32>,
     )> {
-        if self.panel.pearl.is_some_and(|i| i.kind == Kind::Guide) {
+        // B0518: a docked group neither floats nor detaches yet.
+        if self.panel.pearl.is_some_and(|i| i.kind != Kind::Pearl) {
             return None;
         }
         let s = self
@@ -2945,7 +2971,11 @@ impl App {
         }
         self.slots
             .iter()
-            .find(|g| g.surfaces.iter().any(|s| s.layer == *layer))
+            .find(|g| {
+                g.surfaces.iter().any(|s| s.layer == *layer)
+                    // B0518: a docked group's outside-click catcher is configured in its group.
+                    || (g.panel.dismiss.as_ref()).is_some_and(|d| d.layer == *layer)
+            })
             .and_then(|g| g.id())
     }
 }
@@ -3098,6 +3128,7 @@ mod swap_tests {
             fallback_factory: None,
             renderer: RendererKind::Cpu,
             position: None,
+            app: None,
         };
         let at = Rect::new(n as f32, 0., 1., 1.);
         let mut p = PanelState::empty(n, Some(n.to_string()), Some(spec));
@@ -3161,7 +3192,7 @@ mod swap_tests {
     }
     /// One entry per field. Exhaustive (no `..`): a new field must be listed here, or named `_`
     /// below with its reason, before this compiles.
-    fn fingerprint(p: &PanelState) -> Vec<String> {
+    pub(super) fn fingerprint(p: &PanelState) -> Vec<String> {
         let PanelState {
             // A live source and Wayland objects: a unit test cannot build them.
             runtime: _,

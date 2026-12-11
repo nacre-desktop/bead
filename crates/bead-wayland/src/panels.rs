@@ -430,6 +430,7 @@ mod tests {
             fallback: bead_render::Scene::empty(1., 1.),
             fallback_factory: None,
             renderer: bead_render::RendererKind::Cpu,
+            app: None,
         }
     }
     #[test]

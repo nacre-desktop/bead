@@ -1183,14 +1183,17 @@ impl App {
                     if let Err(error) = self.loop_handle.insert_source(
                         Timer::from_duration(Duration::from_millis(8)),
                         move |_, _, app| {
-                            if let Some(index) = app
-                                .surfaces
-                                .iter()
-                                .position(|s| s.wl_surface() == &identity)
-                            {
-                                app.surfaces[index].resources_retry_pending = false;
-                                app.draw(index, &qh);
-                            }
+                            // B0518: the surface may be a slot's (a group's) that is swapped out.
+                            app.on_surface(&identity, |app| {
+                                if let Some(index) = app
+                                    .surfaces
+                                    .iter()
+                                    .position(|s| s.wl_surface() == &identity)
+                                {
+                                    app.surfaces[index].resources_retry_pending = false;
+                                    app.draw(index, &qh);
+                                }
+                            });
                             TimeoutAction::Drop
                         },
                     ) {
@@ -1426,8 +1429,13 @@ impl App {
         self.panel.snapshot_pending = true;
         let mut worker = PanelSnapshotWorker(Some(worker));
         let mut completed = false;
+        let slot = self
+            .panel
+            .pearl
+            .filter(|_| self.panel.docked())
+            .map(|info| info.id);
         if let Err(error) = self.loop_handle.insert_source(receiver, move |event, _, app| {
-            match event {
+            let done = |app: &mut App| match event {
                 calloop::channel::Event::Msg(result) => {
                     completed = true;
                     let joined = worker.join().is_some_and(|result| result.is_ok());
@@ -1535,6 +1543,13 @@ impl App {
                         app.fail(error);
                     }
                 }
+            };
+            // B0518: a group's snapshot lands in its group (by id: a view switch keeps the group).
+            match slot {
+                Some(id) => {
+                    app.in_slot(id, done);
+                }
+                None => done(app),
             }
         }) {
             self.panel.snapshot_pending = false;
@@ -1735,36 +1750,39 @@ impl App {
         if !snapshot_taken {
             // Guarded like close_panel's snapshot timer: a reopen bumps the close epoch.
             let (epoch, close_epoch) = (self.panel.epoch, self.panel.close_epoch);
+            let grace_end = move |app: &mut App| {
+                let kept = app.panel.gpu_suspended
+                    && keeps_gl_closed(app.panel.companion.as_ref().map(|(_, _, kind)| *kind));
+                let same_close = app.panel.close_epoch == close_epoch;
+                if !kept_gl_grace_due(app.panel.target, same_close, kept) {
+                    return;
+                }
+                let retained = app
+                    .panel
+                    .spec
+                    .as_ref()
+                    .is_some_and(|spec| spec.retain_when_closed);
+                if kept_gl_end_retires(
+                    retained,
+                    app.panel.dock_transition.is_some(),
+                    app.panel.detached(),
+                ) {
+                    // B0435: no warm park (the handoff variant skips it): this view is done.
+                    app.release_panel_for_handoff();
+                    app.stop_app_if_idle();
+                    let qh = app.qh.clone();
+                    for i in 0..app.surfaces.len() {
+                        app.draw(i, &qh);
+                    }
+                } else if let Err(error) = app.end_kept_gl() {
+                    app.fail(error);
+                }
+            };
+            // B0518: the grace ends on its own panel (by epoch), the resident's or a group's.
             self.loop_handle.insert_source(
                 Timer::from_duration(KEPT_GL_GRACE),
                 move |_, _, app| {
-                    let kept = app.panel.gpu_suspended
-                        && keeps_gl_closed(app.panel.companion.as_ref().map(|(_, _, kind)| *kind));
-                    let same_close =
-                        app.panel.epoch == epoch && app.panel.close_epoch == close_epoch;
-                    if !kept_gl_grace_due(app.panel.target, same_close, kept) {
-                        return TimeoutAction::Drop;
-                    }
-                    let retained = app
-                        .panel
-                        .spec
-                        .as_ref()
-                        .is_some_and(|spec| spec.retain_when_closed);
-                    if kept_gl_end_retires(
-                        retained,
-                        app.panel.dock_transition.is_some(),
-                        app.panel.pearl.is_some(),
-                    ) {
-                        // B0435: no warm park (the handoff variant skips it): this view is done.
-                        app.release_panel_for_handoff();
-                        app.stop_app_if_idle();
-                        let qh = app.qh.clone();
-                        for i in 0..app.surfaces.len() {
-                            app.draw(i, &qh);
-                        }
-                    } else if let Err(error) = app.end_kept_gl() {
-                        app.fail(error);
-                    }
+                    app.with_epoch(epoch, grace_end);
                     TimeoutAction::Drop
                 },
             )?;
@@ -2013,8 +2031,9 @@ impl App {
                     .as_ref()
                     .is_some_and(|spec| spec.retain_when_closed)
             {
-                let qh = qh.clone();
-                self.loop_handle.insert_source(Timer::from_duration(Duration::from_secs(2)), move |_, _, app| {
+                let (qh, epoch) = (qh.clone(), self.panel.epoch);
+                // B0518: the policy runs on its own panel (by epoch), the resident's or a group's.
+                self.loop_handle.insert_source(Timer::from_duration(Duration::from_secs(2)), move |_, _, app| app.with_epoch(epoch, |app| {
                     if !app.panel.release_timer||app.panel.companion.is_none(){return TimeoutAction::Drop;}
                     let now = app.started.elapsed().as_secs_f64();
                     if app.panel.target
@@ -2076,7 +2095,7 @@ impl App {
                     } else {
                         TimeoutAction::ToDuration(Duration::from_secs_f64(app.panel.policy.remaining(now)))
                     }
-                })?;
+                }).unwrap_or(TimeoutAction::Drop))?;
                 self.panel.release_timer = true;
             }
         } else if self.surfaces[index].frames == 0
@@ -2451,6 +2470,7 @@ impl App {
         let mut main_builds = 0;
         let mut slide_start = None;
         let mut buffer_px = (0, 0); // B0497: this frame's buffer, for PANEL_GEOM
+        let detached = self.panel.detached(); // read before the companion is borrowed
         let result = (|| -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "native-gl")]
             if self.surfaces[index].companion
@@ -2554,16 +2574,17 @@ impl App {
                         let _ = self.loop_handle.insert_source(
                             Timer::from_duration(Duration::from_millis(16)),
                             move |_, _, app| {
-                                if app.panel.epoch == epoch
-                                    && let Some(i) = app
+                                app.with_epoch(epoch, |app| {
+                                    if let Some(i) = app
                                         .surfaces
                                         .iter()
                                         .position(|s| s.wl_surface() == &identity)
-                                    && app.surfaces[i].frames == frames
-                                {
-                                    app.surfaces[i].callbacks.invalidate();
-                                    app.draw(i, &kick);
-                                }
+                                        && app.surfaces[i].frames == frames
+                                    {
+                                        app.surfaces[i].callbacks.invalidate();
+                                        app.draw(i, &kick);
+                                    }
+                                });
                                 TimeoutAction::Drop
                             },
                         );
@@ -3036,7 +3057,7 @@ impl App {
                 let interactivity = panel_keyboard_mode(
                     focus_visible,
                     s.companion
-                        && (self.panel.pearl.is_some()
+                        && (detached
                             || self
                                 .panel
                                 .runtime
@@ -4347,13 +4368,16 @@ impl App {
         }
         // A pending frame callback already supplies the retry wakeup.
         if busy && !self.surfaces[index].callbacks.pending {
-            let qh = qh.clone();
+            let (qh, identity) = (qh.clone(), self.surfaces[index].wl_surface().clone());
             let retry = self.loop_handle.insert_source(
                 Timer::from_duration(Duration::from_millis(8)),
                 move |_, _, app| {
-                    if index < app.surfaces.len() {
-                        app.draw(index, &qh);
-                    }
+                    // B0518: in the slot that owns the surface (a group's is swapped out now).
+                    app.on_surface(&identity, |app| {
+                        if index < app.surfaces.len() {
+                            app.draw(index, &qh);
+                        }
+                    });
                     TimeoutAction::Drop
                 },
             );
@@ -4443,13 +4467,15 @@ impl App {
             let (identity, armed, kick) = (s.wl_surface().clone(), s.frames, qh.clone());
             let wait = Timer::from_duration(delay);
             let _ = self.loop_handle.insert_source(wait, move |_, _, app| {
-                if let Some(s) = app.surfaces.get_mut(index)
-                    && s.wl_surface() == &identity
-                    && (s.frames, s.callbacks.pending, s.redraw) == (armed, true, true)
-                {
-                    s.callbacks.invalidate();
-                    app.draw(index, &kick);
-                }
+                app.on_surface(&identity, |app| {
+                    if let Some(s) = app.surfaces.get_mut(index)
+                        && s.wl_surface() == &identity
+                        && (s.frames, s.callbacks.pending, s.redraw) == (armed, true, true)
+                    {
+                        s.callbacks.invalidate();
+                        app.draw(index, &kick);
+                    }
+                });
                 TimeoutAction::Drop
             });
         }

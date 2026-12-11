@@ -224,12 +224,10 @@ impl App {
             return Ok(());
         }
         let joined = on_output && self.panel_joins();
-        let engaged = joined
-            && self
-                .panel
-                .spec
-                .as_ref()
-                .is_some_and(|s| s.engages_decorations);
+        let engages = |p: &PanelState| p.spec.as_ref().is_some_and(|s| s.engages_decorations);
+        // B0518: engaged while the resident or any app group engages it on this output.
+        let engaged =
+            (joined && engages(&self.panel)) || self.open_groups_on(&surface.output).any(engages);
         let panel = if joined {
             self.panel
                 .companion

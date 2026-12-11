@@ -6,6 +6,8 @@ const PANEL_KEEP_ALIVE: Duration = Duration::from_secs(120);
 /// B0392: with a warm budget, a closed panel parks this long after its close settles, so a quick
 /// reopen still takes the live path.
 const PANEL_PARK_GRACE: Duration = Duration::from_secs(2);
+/// B0518: a request that names a view outside the group in place.
+const OUTSIDE_GROUP: &str = "panel view is outside this group";
 fn panel_surface_missing_for_open(
     open: bool,
     mut mapped_companions: impl Iterator<Item = bool>,
@@ -148,6 +150,10 @@ impl App {
                 if let Some(name) = &self.panel.name {
                     value["view"] = serde_json::Value::String(name.clone());
                 }
+                let groups = self.group_listing();
+                if !groups.is_empty() {
+                    value["groups"] = serde_json::Value::Array(groups);
+                }
                 if self.options.trace_state {
                     value["cache_bytes"] =
                         serde_json::to_value(bead_core::cache::report()).unwrap_or_default();
@@ -279,24 +285,28 @@ impl App {
                     self.request_panel_at(name, output, false, center)
                         .map(|()| serde_json::Value::Null)
                 } else {
-                    self.requested_panel_differs(name)
-                        .and_then(|changed| {
+                    // B0518: a toggle reads the panel that serves the view (its app's group).
+                    let method = call.method.as_str();
+                    self.in_view(name, true, |app| {
+                        app.requested_panel_differs(name).and_then(|changed| {
                             panels::validate_center(center)?;
-                            if call.method == "toggle" && self.panel.target && !changed {
-                                self.validate_panel_output(output)?;
-                                self.close_panel();
+                            if method == "toggle" && app.panel.target && !changed {
+                                app.validate_panel_output(output)?;
+                                app.close_panel();
                                 Ok(())
                             } else {
-                                self.request_panel_at(name, output, true, center)?;
-                                self.edge.parent_anchor = call.method == "hover-open";
-                                self.panel_ui(UiEvent::PanelHover {
-                                    opened: Some(call.method == "hover-open"),
-                                    anchor: self.edge.anchor(&self.panel),
+                                app.request_panel_at(name, output, true, center)?;
+                                app.edge.parent_anchor = method == "hover-open";
+                                app.panel_ui(UiEvent::PanelHover {
+                                    opened: Some(method == "hover-open"),
+                                    anchor: app.edge.anchor(&app.panel),
                                 });
                                 Ok(())
                             }
                         })
-                        .map(|()| serde_json::Value::Null)
+                    })
+                    .unwrap_or_else(|| Err(OUTSIDE_GROUP.into()))
+                    .map(|()| serde_json::Value::Null)
                 }
             }
             "hover-enter" | "hover-leave" => {
@@ -309,7 +319,15 @@ impl App {
                 Ok(serde_json::Value::Null)
             }
             "close" => {
-                self.close_panel();
+                // B0518: `close <view>` of an app view closes only its group; anything else closes
+                // the resident, as before.
+                let view = call.args.first().and_then(serde_json::Value::as_str);
+                match view.filter(|view| self.view_app(Some(view)).is_some()) {
+                    Some(view) => {
+                        self.in_view(Some(view), false, |app| app.close_panel());
+                    }
+                    None => self.close_panel(),
+                }
                 Ok(serde_json::Value::Null)
             }
             // B0048: detach the open docked panel; list, open, dock or close pearls.
@@ -395,7 +413,9 @@ impl App {
         if self.panel.name.as_deref() == Some(name) {
             return Ok(None);
         }
-        self.notify_panel_owner(UiEvent::PanelSelected(name.to_owned()));
+        if !self.panel.docked() {
+            self.notify_panel_owner(UiEvent::PanelSelected(name.to_owned()));
+        }
         let name = name.to_owned();
         let mut spec = spec.clone();
         spec.initial_open = false;
@@ -471,6 +491,14 @@ impl App {
         center: Option<f32>,
         anchor: Option<PanelAnchor>,
     ) -> Result<(), String> {
+        // B0518: a view of an app runs in that app's group; it never replaces the resident.
+        if !self.serves_view(name) {
+            return self
+                .in_view(name, true, |app| {
+                    app.request_panel_anchored(name, output, open, center, anchor)
+                })
+                .unwrap_or_else(|| Err(OUTSIDE_GROUP.into()));
+        }
         if anchor.is_some_and(|anchor| {
             ![anchor.rect.x, anchor.rect.y, anchor.rect.w, anchor.rect.h]
                 .iter()
@@ -854,7 +882,7 @@ impl App {
         }
         if self.panel.runtime.is_some() {
             if self.panel.output.as_ref() != Some(&output)
-                || ((spec.keyboard_focus && self.panel.pearl.is_none()) != self.panel.dismiss.is_some())
+                || ((spec.keyboard_focus && !self.panel.detached()) != self.panel.dismiss.is_some())
                 // A retained panel whose layer role was unmapped at close is
                 // still present in `surfaces`, but cannot accept buffers until
                 // it receives a new configure. Recreate that role on reopen so
@@ -871,7 +899,7 @@ impl App {
                 self.lip_tab_detach();
                 self.surfaces.retain(|s| !s.companion);
                 self.panel.output = Some(output.clone());
-                if spec.keyboard_focus && self.panel.pearl.is_none() {
+                if spec.keyboard_focus && !self.panel.detached() {
                     self.create_dismiss(&output)?;
                 }
                 let qh = self.qh.clone();
@@ -974,7 +1002,7 @@ impl App {
             self.options.panel_scale120,
             &output,
         );
-        if open && spec.keyboard_focus && self.panel.pearl.is_none() {
+        if open && spec.keyboard_focus && !self.panel.detached() {
             self.create_dismiss(&output)?;
         }
         self.panel.policy = Default::default();
@@ -1095,9 +1123,11 @@ impl App {
                 .insert_source(
                     Timer::from_duration(Duration::from_secs(2)),
                     move |_, _, app| {
-                        if app.panel.epoch == epoch && !app.panel.target {
-                            app.release_panel();
-                        }
+                        app.with_epoch(epoch, |app| {
+                            if !app.panel.target {
+                                app.release_panel();
+                            }
+                        });
                         TimeoutAction::Drop
                     },
                 )
@@ -1111,7 +1141,7 @@ impl App {
             .insert_source(
                 Timer::from_duration(Duration::from_millis(16)),
                 move |_, _, app| {
-                    if app.panel.epoch == frame_epoch {
+                    app.with_epoch(frame_epoch, |app| {
                         let indices: Vec<_> = app
                             .surfaces
                             .iter()
@@ -1123,7 +1153,7 @@ impl App {
                             app.surfaces[i].callbacks.invalidate();
                             app.draw(i, &kick);
                         }
-                    }
+                    });
                     TimeoutAction::Drop
                 },
             )
@@ -1169,8 +1199,10 @@ impl App {
             );
             // Taken first, so release_panel cannot park it as a warm source.
             drop(self.panel.runtime.take());
-            if self.panel.target && self.panel.pearl.is_none() {
-                self.notify_panel_owner(UiEvent::PanelDismissed);
+            if self.panel.target && !self.panel.detached() {
+                if !self.panel.docked() {
+                    self.notify_panel_owner(UiEvent::PanelDismissed);
+                }
                 self.panel.target = false;
                 self.edges_panel_changed(true);
             }
@@ -1226,7 +1258,7 @@ impl App {
             std::mem::swap(&mut self.scene, scene);
             std::mem::swap(&mut self.renderer, renderer);
         }
-        if self.panel.pearl.is_none() {
+        if !self.panel.detached() {
             self.settle_edge_exit();
         }
         if self.panel.resuming || (!changed && !force_draw) {
@@ -1361,10 +1393,13 @@ impl App {
             let timer =
                 self.loop_handle
                     .insert_source(Timer::from_duration(wait), move |_, _, app| {
-                        let now = (app.panel.epoch, app.panel.close_epoch);
-                        if baked_fallback_current(token, now, app.panel.target, app.panel.ready) {
-                            app.show_panel_fallback();
-                        }
+                        app.with_epoch(token.0, |app| {
+                            let now = (app.panel.epoch, app.panel.close_epoch);
+                            if baked_fallback_current(token, now, app.panel.target, app.panel.ready)
+                            {
+                                app.show_panel_fallback();
+                            }
+                        });
                         TimeoutAction::Drop
                     });
             if let Err(error) = timer {
@@ -1401,7 +1436,7 @@ impl App {
             return;
         }
         // A pearl has no edge to slide back to: it simply goes.
-        if self.panel.pearl.is_some() {
+        if self.panel.detached() {
             self.release_panel();
             return;
         }
@@ -1410,7 +1445,9 @@ impl App {
         self.cancel_prepared_native();
         self.panel.reserved_pearl_id = None;
         self.panel.prewarm_attempted = false;
-        self.notify_panel_owner(UiEvent::PanelDismissed);
+        if !self.panel.docked() {
+            self.notify_panel_owner(UiEvent::PanelDismissed);
+        }
         self.panel.target = false;
         self.panel.open = None;
         self.edges_panel_changed(true);
@@ -1475,25 +1512,26 @@ impl App {
                 // post-close idle boundary; layer/view release keeps its own timer.
                 Timer::from_duration(Duration::from_millis(1500)),
                 move |_, _, app| {
-                    if app.panel.target
-                        || app.panel.epoch != epoch
-                        || app.panel.close_epoch != token
-                    {
-                        return TimeoutAction::Drop;
-                    }
-                    if !app.panel_snapshot_ready() {
-                        return TimeoutAction::ToDuration(Duration::from_millis(100));
-                    }
-                    bead_core::vprintln!(
-                        "PANEL_SNAPSHOT_TRIGGER monotonic_ns={} epoch={} close_epoch={}",
-                        monotonic_ns(),
-                        epoch,
-                        token
-                    );
-                    if let Err(error) = app.start_panel_snapshot() {
-                        app.fail(error);
-                    }
-                    TimeoutAction::Drop
+                    let snapshot = |app: &mut App| {
+                        if app.panel.target || app.panel.close_epoch != token {
+                            return TimeoutAction::Drop;
+                        }
+                        if !app.panel_snapshot_ready() {
+                            return TimeoutAction::ToDuration(Duration::from_millis(100));
+                        }
+                        bead_core::vprintln!(
+                            "PANEL_SNAPSHOT_TRIGGER monotonic_ns={} epoch={} close_epoch={}",
+                            monotonic_ns(),
+                            epoch,
+                            token
+                        );
+                        if let Err(error) = app.start_panel_snapshot() {
+                            app.fail(error);
+                        }
+                        TimeoutAction::Drop
+                    };
+                    app.with_epoch(epoch, snapshot)
+                        .unwrap_or(TimeoutAction::Drop)
                 },
             ) {
                 self.fail(error);
@@ -1508,12 +1546,14 @@ impl App {
         if let Err(e) = self.loop_handle.insert_source(
             Timer::from_duration(PANEL_KEEP_ALIVE),
             move |_, _, app| {
-                if !app.panel.target && app.panel.epoch == epoch && app.panel.close_epoch == token {
-                    app.release_panel();
-                    for i in 0..app.surfaces.len() {
-                        app.draw(i, &qh);
+                app.with_epoch(epoch, |app| {
+                    if !app.panel.target && app.panel.close_epoch == token {
+                        app.release_panel();
+                        for i in 0..app.surfaces.len() {
+                            app.draw(i, &qh);
+                        }
                     }
-                }
+                });
                 TimeoutAction::Drop
             },
         ) {
@@ -1536,7 +1576,7 @@ impl App {
         parks_early(
             self.options.warm_source_budget,
             !self.panel.target,
-            self.panel.pearl.is_some(),
+            self.panel.detached(),
             self.options.app.is_some(),
             self.panel
                 .spec
@@ -1569,31 +1609,31 @@ impl App {
         if let Err(error) = self.loop_handle.insert_source(
             Timer::from_duration(PANEL_PARK_GRACE),
             move |_, _, app| {
-                if app.panel.epoch != epoch
-                    || app.panel.close_epoch != token
-                    || !app.panel_parks_early()
-                {
-                    return TimeoutAction::Drop;
-                }
-                let budget = app.options.warm_source_budget;
-                if !app
-                    .panel
-                    .name
-                    .as_ref()
-                    .zip(app.panel.runtime.as_ref())
-                    .is_some_and(|(name, source)| {
-                        warm::charge(source.as_ref(), name.len(), budget).is_some()
-                    })
-                {
-                    // A busy worker retries until it parks or its keep-alive releases it.
-                    return TimeoutAction::ToDuration(PANEL_PARK_GRACE);
-                }
-                app.release_panel();
-                let qh = app.qh.clone();
-                for i in 0..app.surfaces.len() {
-                    app.draw(i, &qh);
-                }
-                TimeoutAction::Drop
+                let park = |app: &mut App| {
+                    if app.panel.close_epoch != token || !app.panel_parks_early() {
+                        return TimeoutAction::Drop;
+                    }
+                    let budget = app.options.warm_source_budget;
+                    if !app
+                        .panel
+                        .name
+                        .as_ref()
+                        .zip(app.panel.runtime.as_ref())
+                        .is_some_and(|(name, source)| {
+                            warm::charge(source.as_ref(), name.len(), budget).is_some()
+                        })
+                    {
+                        // A busy worker retries until it parks or its keep-alive releases it.
+                        return TimeoutAction::ToDuration(PANEL_PARK_GRACE);
+                    }
+                    app.release_panel();
+                    let qh = app.qh.clone();
+                    for i in 0..app.surfaces.len() {
+                        app.draw(i, &qh);
+                    }
+                    TimeoutAction::Drop
+                };
+                app.with_epoch(epoch, park).unwrap_or(TimeoutAction::Drop)
             },
         ) {
             self.fail(error);
@@ -1651,8 +1691,11 @@ impl App {
                 .map(|raster| std::sync::Arc::downgrade(&raster.pixels))
                 .collect::<Vec<_>>()
         });
+        // B0518: the bar idles once no group is open on the output either (a group's own release
+        // is judged in `in_slot`).
         if self.panel.pearl.is_none()
             && let Some(output) = self.panel.output.clone()
+            && self.open_groups_on(&output).next().is_none()
         {
             self.primary_idle(&output, true);
         }
@@ -1672,7 +1715,7 @@ impl App {
             // B0405: a prepared panel never shown hears its close first, so its leases drop.
             if check_app_lifetime
                 && closed
-                && self.panel.pearl.is_none()
+                && !self.panel.detached()
                 && self.options.app.is_none()
                 && let Some(name) = self.panel.name.clone()
                 && self.warm_sources.park_closed(
@@ -1734,17 +1777,7 @@ impl App {
         self.panel.policy = Default::default();
         self.panel.release_timer = false;
         self.wallpaper_panel_released(retired_panel_epoch);
-        #[cfg(feature = "native-gl")]
-        if !self.has_gl_surfaces()
-            && let Some(gl) = self.gl.take()
-            && let Err(e) = unsafe { gl.shutdown_exclusive() }
-        {
-            self.fail(e);
-        }
-        #[cfg(feature = "wgpu")]
-        if !self.has_gpu_surfaces() {
-            self.gpu = None;
-        }
+        self.release_unused_gpu();
         if self.options.primary_factory.is_none()
             && let Some(source) = &mut self.runtime
         {
@@ -1762,11 +1795,15 @@ impl App {
         // own retired rasters. Let that queue drain before the final trim.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
-            let epoch = self.panel.epoch;
+            // B0518: a released group leaves its slot, so nothing reuses its epoch.
+            let (epoch, group) = (self.panel.epoch, self.panel.docked());
             if let Err(error) = self.loop_handle.insert_source(
                 Timer::from_duration(Duration::from_millis(100)),
                 move |_, _, app| {
-                    if app.panel.epoch == epoch && app.panel.runtime.is_none() && !app.panel.target
+                    if group
+                        || (app.panel.epoch == epoch
+                            && app.panel.runtime.is_none()
+                            && !app.panel.target)
                     {
                         unsafe {
                             libc::malloc_trim(0);
@@ -1797,6 +1834,20 @@ impl App {
         println!("PANEL_IDLE_RELEASED workers=0 rasters=0 shm=0");
         if check_app_lifetime {
             self.stop_app_if_idle();
+        }
+    }
+    /// Shut the shared GL transport and the wgpu device down once no panel uses them.
+    pub(super) fn release_unused_gpu(&mut self) {
+        #[cfg(feature = "native-gl")]
+        if !self.has_gl_surfaces()
+            && let Some(gl) = self.gl.take()
+            && let Err(e) = unsafe { gl.shutdown_exclusive() }
+        {
+            self.fail(e);
+        }
+        #[cfg(feature = "wgpu")]
+        if !self.has_gpu_surfaces() {
+            self.gpu = None;
         }
     }
     pub(super) fn stop_app_if_idle(&mut self) {
@@ -1842,7 +1893,7 @@ impl App {
             .as_ref()
             .and_then(|d| d.size)
             .or_else(|| self.output.info(&output).and_then(|info| info.logical_size));
-        let enabled = enabled && self.panel.pearl.is_none() && !self.options.test_passive;
+        let enabled = enabled && !self.panel.detached() && !self.options.test_passive;
         // Panel events run with `options.bar` cleared; their panel is still hosted by the bar, whose
         // strip must stay outside the dismissal catcher so other bar controls keep receiving input.
         let bar_hosted = self.options.bar || self.processing_panel;
@@ -1898,6 +1949,8 @@ impl App {
                 .chain(
                     self.surfaces
                         .iter()
+                        // B0518: and over the other open groups' panels (BA-3 shares one catcher).
+                        .chain(self.open_group_surfaces(&output))
                         .filter(|s| s.companion && s.output == output && s.configured)
                         .filter(|s| s.input_visible == Some(true))
                         .map(|s| {

@@ -1970,7 +1970,7 @@ impl App {
             self.in_slot(id, |app| app.deliver_key(conn, qh, keyboard, serial, event));
             return;
         }
-        if self.panel.pearl.is_some() && self.modifiers.ctrl && event.keysym == Keysym::w {
+        if self.panel.detached() && self.modifiers.ctrl && event.keysym == Keysym::w {
             self.close_panel();
             return;
         }
@@ -2018,7 +2018,7 @@ impl App {
             if let Some(command) = command {
                 if panel
                     && ((command == "escape"
-                        && self.panel.pearl.is_none()
+                        && !self.panel.detached()
                         && !self
                             .panel
                             .runtime

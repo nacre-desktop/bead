@@ -432,6 +432,7 @@ impl App {
                             }
                         },
                     )),
+                    app: None,
                 };
                 (name.clone(), spec)
             })

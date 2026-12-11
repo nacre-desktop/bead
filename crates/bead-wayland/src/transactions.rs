@@ -334,7 +334,9 @@ impl App {
                     monotonic_ns()
                 );
             }
-            if let Some(epoch) = self.panel.canvas_owner.take()
+            // B0518: an app's view leaves the resident (and its canvas owner) alone.
+            if self.view_app(Some(&view)).is_none()
+                && let Some(epoch) = self.panel.canvas_owner.take()
                 && let Some(sender) = &self.event_sender
             {
                 let _ = sender.send(UiEvent::Canvas(epoch, Box::new(UiEvent::PanelDismissed)));
@@ -344,30 +346,34 @@ impl App {
                 return;
             }
             let output = output.or_else(|| self.active_output.clone());
-            let result = if self.options.panels.is_none() {
-                Err("named panels are not configured".into())
-            } else {
-                self.requested_panel_differs(Some(&view))
+            if self.options.panels.is_none() {
+                eprintln!("COMPANION_ERROR named panels are not configured");
+                return;
+            }
+            // B0518: the toggle reads the panel that serves the view (its app's group).
+            self.in_view(Some(&view), true, |app| {
+                let result = app
+                    .requested_panel_differs(Some(&view))
                     .and_then(|changed| {
                         let output_changed = output.as_deref().is_some_and(|target| {
-                            self.panel
+                            app.panel
                                 .output
                                 .as_ref()
-                                .is_none_or(|current| self.output_id(current) != target)
+                                .is_none_or(|current| app.output_id(current) != target)
                         });
-                        if toggle && self.panel.target && !changed && !output_changed {
-                            self.close_panel();
+                        if toggle && app.panel.target && !changed && !output_changed {
+                            app.close_panel();
                             Ok(())
                         } else {
-                            self.request_panel_at(Some(&view), output.as_deref(), true, center)
+                            app.request_panel_at(Some(&view), output.as_deref(), true, center)
                         }
-                    })
-            };
-            if let Err(error) = result {
-                eprintln!("COMPANION_ERROR {error}");
-            } else if origin.is_some() {
-                self.panel.origin = origin;
-            }
+                    });
+                if let Err(error) = result {
+                    eprintln!("COMPANION_ERROR {error}");
+                } else if origin.is_some() {
+                    app.panel.origin = origin;
+                }
+            });
             return;
         }
         if let UiEvent::CanvasModel {
@@ -418,19 +424,22 @@ impl App {
                 self.overlay_offer(&view, output.as_deref(), open);
                 return;
             }
-            let shown = self.panel.target && self.panel.name.as_deref() == Some(view.as_str());
-            if open {
-                if self.hidden || (self.panel.target && !self.panel.ambient && !shown) {
-                    return;
+            let output = output.or_else(|| self.active_output.clone());
+            // B0518: an offered app view is judged against its own group.
+            self.in_view(Some(&view), open, |app| {
+                let shown = app.panel.target && app.panel.name.as_deref() == Some(view.as_str());
+                if open {
+                    if app.hidden || (app.panel.target && !app.panel.ambient && !shown) {
+                        return;
+                    }
+                    match app.request_panel_at(Some(&view), output.as_deref(), true, None) {
+                        Ok(()) => app.panel.ambient = true,
+                        Err(error) => eprintln!("COMPANION_ERROR {error}"),
+                    }
+                } else if shown && app.panel.ambient {
+                    app.close_panel();
                 }
-                let output = output.or_else(|| self.active_output.clone());
-                match self.request_panel_at(Some(&view), output.as_deref(), true, None) {
-                    Ok(()) => self.panel.ambient = true,
-                    Err(error) => eprintln!("COMPANION_ERROR {error}"),
-                }
-            } else if shown && self.panel.ambient {
-                self.close_panel();
-            }
+            });
             return;
         }
         if let UiEvent::HostModel(values) = event {
@@ -449,6 +458,32 @@ impl App {
             if self.panel.runtime.is_some() {
                 self.panel_ui(UiEvent::Model(values));
             }
+            return;
+        }
+        if let UiEvent::CompanionView { view, event } = event {
+            let open = matches!(*event, UiEvent::CompanionVisibility(true));
+            if open && self.hidden {
+                return;
+            }
+            let output = self
+                .active_output
+                .clone()
+                .or_else(|| self.invocation_output(None));
+            // B0518: only the panel that serves `view` hears it; the resident only while it shows it.
+            self.in_view(Some(&view), open, |app| match *event {
+                UiEvent::CompanionVisibility(true) => {
+                    if let Err(error) = app.request_panel(Some(&view), output.as_deref(), true) {
+                        eprintln!("COMPANION_ERROR {error}");
+                    }
+                }
+                _ if !app.panel.docked() && app.panel.name.as_deref() != Some(view.as_str()) => {}
+                UiEvent::CompanionVisibility(false) => {
+                    if app.panel.target {
+                        app.close_panel();
+                    }
+                }
+                event => app.process_ui(event),
+            });
             return;
         }
 
@@ -526,6 +561,22 @@ impl App {
                 return;
             }
             if epoch != self.panel.epoch || self.panel.runtime.is_none() {
+                // B0518: a docked group's opens, offers and hides run at the top level, where
+                // every panel is in reach; its navigation and actions stay in its group.
+                if matches!(
+                    &*event,
+                    UiEvent::CompanionSelect { .. }
+                        | UiEvent::CompanionSelectAt { .. }
+                        | UiEvent::CompanionOffer { .. }
+                        | UiEvent::CompanionVisibility(true)
+                        | UiEvent::ShellHidden(_)
+                ) && let Some(output) = self.docked_epoch_output(epoch)
+                {
+                    let mut event = *event;
+                    inherit_panel_output(&mut event, output);
+                    self.ui(event);
+                    return;
+                }
                 // A detached pearl's worker keeps its own epoch.
                 self.with_epoch(epoch, |app| app.ui(UiEvent::Panel(epoch, event)));
                 return;
@@ -1071,7 +1122,7 @@ impl App {
                     if runtime.outside_dismiss()
                         && self.panel.dismiss.is_none()
                         && self.panel.target
-                        && self.panel.pearl.is_none()
+                        && !self.panel.detached()
                         && self.panel.spec.as_ref().is_some_and(|spec| {
                             spec.keyboard_focus || runtime.surrounding_text().is_some()
                         })

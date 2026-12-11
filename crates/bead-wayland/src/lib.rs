@@ -348,6 +348,22 @@ pub enum UiEvent {
     },
     PanelDismissed,
     PanelSelected(String),
+    /// B0518: an app's group opened `view` (or switched to it), or closed it. The resident's
+    /// popouts keep `PanelSelected` and `PanelDismissed`.
+    PanelOpened {
+        view: String,
+    },
+    PanelClosed {
+        view: String,
+    },
+    /// B0518: a host `CompanionModel`, `CompanionVisibility`, `CompanionAction` or
+    /// `CompanionMotionAction` for the panel that serves `view`: its app's group, or the resident
+    /// while it shows `view`. A visibility opens or closes that view; the rest of an app with no
+    /// group is dropped.
+    CompanionView {
+        view: String,
+        event: Box<UiEvent>,
+    },
     /// Update the active view name without replacing the panel surface or worker.
     PanelNavigated(String),
     CompanionSelect {
@@ -848,6 +864,9 @@ pub struct PanelSpec {
     pub fallback_factory: Option<PanelFallbackFactory>,
     pub renderer: RendererKind,
     pub position: Option<PanelPositioner>,
+    /// B0518: the app this view belongs to. Every view of one app opens in that app's docked group,
+    /// beside other apps' groups; `None` keeps the view in the one resident panel (a popout).
+    pub app: Option<String>,
 }
 /// Stacking policy for a named, input-empty or selectively interactive canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

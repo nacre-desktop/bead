@@ -54,7 +54,7 @@ pub(super) struct PanelState {
     pub(super) option_companion: Option<(Scene, RendererKind)>,
     pub(super) lazy_gl: bool,
     pub(super) release_timer: bool,
-    /// Set while a pearl (or guide) is swapped in as the resident panel.
+    /// Set while a slot (a pearl, a guide or an app's docked group) is swapped in.
     pub(super) pearl: Option<pearls::Info>,
     pub(super) reserved_pearl_id: Option<u32>,
     pub(super) prewarm_attempted: bool,
@@ -70,6 +70,16 @@ pub(super) struct PanelState {
 }
 
 impl PanelState {
+    /// B0518: a pearl or a guide, off the frame. The resident and docked groups are not.
+    pub(super) fn detached(&self) -> bool {
+        self.pearl
+            .is_some_and(|info| info.kind != pearls::Kind::Docked)
+    }
+    /// B0518: an app's docked group, swapped in as a slot.
+    pub(super) fn docked(&self) -> bool {
+        self.pearl
+            .is_some_and(|info| info.kind == pearls::Kind::Docked)
+    }
     /// No panel: the state the resident starts with, and a new slot before its panel starts.
     pub(super) fn empty(epoch: u64, name: Option<String>, spec: Option<PanelSpec>) -> Self {
         Self {

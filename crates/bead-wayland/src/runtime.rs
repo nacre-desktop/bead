@@ -2539,7 +2539,7 @@ impl App {
                 KeyboardInteractivity::None
             } else if !self.options.test_passive
                 && ((companion
-                    && self.panel.pearl.is_none()
+                    && !self.panel.detached()
                     && self
                         .panel
                         .runtime
@@ -2555,7 +2555,7 @@ impl App {
                 KeyboardInteractivity::Exclusive
             } else if (self.options.interactive && self.options.keyboard_focus && !companion)
                 || (companion
-                    && (self.panel.pearl.is_some()
+                    && (self.panel.detached()
                         || self
                             .panel
                             .runtime

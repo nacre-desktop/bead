@@ -18,6 +18,8 @@ impl App {
         self.hidden = hidden;
         if hidden {
             self.release_overlay();
+            // B0518: app groups close (and park) rather than survive a hide in their own layers.
+            self.close_groups(|_| false);
         }
         self.rebuild_surfaces();
     }
@@ -79,6 +81,7 @@ impl App {
         {
             self.close_panel();
         }
+        self.close_groups(|name| control.panel_allowed(name));
         // The bar's thickness follows the frame settings live.
         let thickness = self.bar_thickness();
         for surface in self.surfaces.iter().filter(|s| !s.companion) {
