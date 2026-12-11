@@ -23,6 +23,7 @@ Luau animations to markers; the Nacre shell's peek-grows-into-panel surface buil
 | `out-quint` | 1-(1-t)^5 | `ease_out_quint` = 5 (v3) |
 | `in-out-cubic` (`ease-in-out`) | 4t^3 for t<.5, else 1-(-2t+2)^3/2 | `ease_in_out_cubic` |
 | `out-back` | 1+c3(t-1)^3+c1(t-1)^2, c1=1.70158, c3=c1+1 | `ease_out_back` = 7 (v3) |
+| `standard` (B0516) | cubic-bezier(0.2, 0, 0, 1): y=3s^2-2s^3 where 0.6(1-s)^2 s+s^3=t | none: client frame path only |
 | `in-quart` (the exit curve) | t^4 | `emphasized_accelerate` |
 | `spring` | (1-(1+8t)e^-8t)/(1-9e^-8) | `spring` |
 

@@ -30,9 +30,11 @@ pub enum Curve {
     OutQuint,
     /// Soft overshoot (settles from about 1.1); use on scale, never on panel geometry.
     OutBack,
+    /// B0516: Material's standard easing, cubic-bezier(0.2, 0, 0, 1): a quick start that settles softly.
+    Standard,
 }
 impl Curve {
-    pub const NAMES: [(&'static str, Curve); 8] = [
+    pub const NAMES: [(&'static str, Curve); 9] = [
         ("linear", Curve::Linear),
         ("out-cubic", Curve::EaseOut),
         ("in-cubic", Curve::InCubic),
@@ -41,6 +43,7 @@ impl Curve {
         ("out-back", Curve::OutBack),
         ("in-quart", Curve::EmphasizedAccelerate),
         ("spring", Curve::Spring),
+        ("standard", Curve::Standard),
     ];
     /// The canonical names above plus the older `Panel.transition` spellings.
     pub fn parse(name: &str) -> Option<Self> {
@@ -80,6 +83,19 @@ impl Curve {
                 // c1 = 1.70158, c3 = c1 + 1 (the compositor protocol uses the same constants).
                 let s = t - 1.;
                 1. + 2.70158 * s.powi(3) + 1.70158 * s.powi(2)
+            }
+            Curve::Standard if t <= 0. || t >= 1. => t,
+            Curve::Standard => {
+                // x(s) = 0.6 (1-s)^2 s + s^3 rises monotonically on 0..1; solve x(s) = t by bisection,
+                // then y(s) = 3 s^2 - 2 s^3 (the bezier's control points 0.2,0 and 0,1).
+                let x = |s: f32| 0.6 * (1. - s).powi(2) * s + s.powi(3);
+                let (mut lo, mut hi) = (0_f32, 1_f32);
+                for _ in 0..24 {
+                    let mid = (lo + hi) / 2.;
+                    if x(mid) < t { lo = mid } else { hi = mid }
+                }
+                let s = (lo + hi) / 2.;
+                3. * s * s - 2. * s.powi(3)
             }
         }
     }
@@ -688,6 +704,13 @@ mod tests {
         assert_eq!(Curve::parse("bounce"), None);
         assert!((Curve::EaseOut.ease(0.25) - 0.578125).abs() < 1e-6);
         assert!((Curve::OutQuint.ease(0.5) - 0.96875).abs() < 1e-6);
+        // B0516: cubic-bezier(0.2, 0, 0, 1) at 0.5 (s = 0.78180, y = 3s^2 - 2s^3) and its quick start.
+        assert!(
+            (Curve::Standard.ease(0.5) - 0.8781).abs() < 1e-3,
+            "{}",
+            Curve::Standard.ease(0.5)
+        );
+        assert!(Curve::Standard.ease(0.05) > Curve::EaseInOut.ease(0.05) * 10.);
         assert!((Curve::InCubic.ease(0.5) - 0.125).abs() < 1e-6);
         // Spring settles: within 1 % of the target over the last fifth and never over 1.
         for i in 160..=200 {

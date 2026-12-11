@@ -53,7 +53,8 @@ pub(crate) fn protocol_curve(
         Curve::OutQuint if version >= 3 => bead_layer_motion_v1::Curve::EaseOutQuint,
         Curve::InCubic if version >= 3 => bead_layer_motion_v1::Curve::EaseInCubic,
         Curve::OutBack if version >= 3 => bead_layer_motion_v1::Curve::EaseOutBack,
-        Curve::InCubic | Curve::OutQuint | Curve::OutBack => return None,
+        // B0516: no protocol curve for `standard`; such a motion stays on the client frame path.
+        Curve::InCubic | Curve::OutQuint | Curve::OutBack | Curve::Standard => return None,
     })
 }
 /// Whether every curve a scene's motion can use exists at a bound protocol version.

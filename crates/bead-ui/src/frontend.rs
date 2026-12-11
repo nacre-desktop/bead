@@ -660,7 +660,7 @@ impl Animations {
             return Err("animation duration must be between 0 and 60 seconds");
         }
         let curve = Curve::parse(transition).ok_or(
-            "animation transition must be linear, out-cubic, in-cubic, out-quint, in-out-cubic, out-back, in-quart or spring",
+            "animation transition must be linear, out-cubic, in-cubic, out-quint, in-out-cubic, out-back, in-quart, spring or standard",
         )?;
         if !self.states.contains_key(&key) && self.states.len() >= 1024 {
             return Err("a view may animate at most 1024 scalar values");
