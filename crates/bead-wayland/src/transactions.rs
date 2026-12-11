@@ -103,7 +103,7 @@ impl App {
             anchor,
         } = event
         {
-            if self.reserved_pearl_id == Some(id) {
+            if self.panel.reserved_pearl_id == Some(id) {
                 self.native_pearl_prewarmed(id, epoch, generation, rect, anchor);
             } else {
                 self.in_slot(id, |app| {
@@ -334,7 +334,7 @@ impl App {
                     monotonic_ns()
                 );
             }
-            if let Some(epoch) = self.panel_canvas_owner.take()
+            if let Some(epoch) = self.panel.canvas_owner.take()
                 && let Some(sender) = &self.event_sender
             {
                 let _ = sender.send(UiEvent::Canvas(epoch, Box::new(UiEvent::PanelDismissed)));
@@ -350,11 +350,12 @@ impl App {
                 self.requested_panel_differs(Some(&view))
                     .and_then(|changed| {
                         let output_changed = output.as_deref().is_some_and(|target| {
-                            self.panel_output
+                            self.panel
+                                .output
                                 .as_ref()
                                 .is_none_or(|current| self.output_id(current) != target)
                         });
-                        if toggle && self.panel_target && !changed && !output_changed {
+                        if toggle && self.panel.target && !changed && !output_changed {
                             self.close_panel();
                             Ok(())
                         } else {
@@ -365,7 +366,7 @@ impl App {
             if let Err(error) = result {
                 eprintln!("COMPANION_ERROR {error}");
             } else if origin.is_some() {
-                self.panel_origin = origin;
+                self.panel.origin = origin;
             }
             return;
         }
@@ -417,17 +418,17 @@ impl App {
                 self.overlay_offer(&view, output.as_deref(), open);
                 return;
             }
-            let shown = self.panel_target && self.panel_name.as_deref() == Some(view.as_str());
+            let shown = self.panel.target && self.panel.name.as_deref() == Some(view.as_str());
             if open {
-                if self.hidden || (self.panel_target && !self.panel_ambient && !shown) {
+                if self.hidden || (self.panel.target && !self.panel.ambient && !shown) {
                     return;
                 }
                 let output = output.or_else(|| self.active_output.clone());
                 match self.request_panel_at(Some(&view), output.as_deref(), true, None) {
-                    Ok(()) => self.panel_ambient = true,
+                    Ok(()) => self.panel.ambient = true,
                     Err(error) => eprintln!("COMPANION_ERROR {error}"),
                 }
-            } else if shown && self.panel_ambient {
+            } else if shown && self.panel.ambient {
                 self.close_panel();
             }
             return;
@@ -445,7 +446,7 @@ impl App {
             return;
         }
         if let UiEvent::CompanionModel(values) = event {
-            if self.panel_runtime.is_some() {
+            if self.panel.runtime.is_some() {
                 self.panel_ui(UiEvent::Model(values));
             }
             return;
@@ -458,9 +459,9 @@ impl App {
             }
             if open {
                 let default_changed = self.options.panels.as_ref().is_some_and(|panels| {
-                    self.panel_name.as_deref() != Some(panels.default_name())
+                    self.panel.name.as_deref() != Some(panels.default_name())
                 });
-                if !self.panel_target || default_changed {
+                if !self.panel.target || default_changed {
                     let result = if let Some(output) = self.active_output.clone() {
                         self.request_panel(None, Some(&output), true)
                     } else {
@@ -471,10 +472,11 @@ impl App {
                         eprintln!("COMPANION_ERROR {e}");
                     }
                 }
-            } else if self.panel_target {
+            } else if self.panel.target {
                 if let (Some(owner), Some(panel_output)) = (
                     self.active_output.as_deref(),
-                    self.panel_output
+                    self.panel
+                        .output
                         .as_ref()
                         .map(|output| self.output_id(output)),
                 ) && owner != panel_output.as_str()
@@ -523,12 +525,12 @@ impl App {
             if self.warm_sources.handle_event(false, epoch, &event) {
                 return;
             }
-            if epoch != self.panel_epoch || self.panel_runtime.is_none() {
+            if epoch != self.panel.epoch || self.panel.runtime.is_none() {
                 // A detached pearl's worker keeps its own epoch.
                 self.with_epoch(epoch, |app| app.ui(UiEvent::Panel(epoch, event)));
                 return;
             }
-            if epoch == self.panel_epoch && self.panel_runtime.is_some() {
+            if epoch == self.panel.epoch && self.panel.runtime.is_some() {
                 // A service-backed view can retire itself when its item vanishes.
                 // The epoch prevents an old worker from closing its replacement.
                 if matches!(&*event, UiEvent::CompanionVisibility(false)) {
@@ -546,19 +548,19 @@ impl App {
                     let mut event = *event;
                     inherit_panel_output(
                         &mut event,
-                        self.panel_output.as_ref().map(|o| self.output_id(o)),
+                        self.panel.output.as_ref().map(|o| self.output_id(o)),
                     );
                     self.ui(event);
                     return;
                 }
                 if matches!(&*event, UiEvent::Reload) {
-                    if !self.panel_reload_pending {
-                        self.panel_reload_pending = true;
+                    if !self.panel.reload_pending {
+                        self.panel.reload_pending = true;
                         if let Err(error) = self.loop_handle.insert_source(
                             Timer::from_duration(Duration::from_millis(50)),
                             move |_, _, app| {
                                 app.with_epoch(epoch, |app| {
-                                    app.panel_reload_pending = false;
+                                    app.panel.reload_pending = false;
                                     app.panel_ui(UiEvent::Reload);
                                 });
                                 TimeoutAction::Drop
@@ -590,6 +592,7 @@ impl App {
                         }
                     }
                     if self
+                        .panel
                         .pearl
                         .is_some_and(|info| info.kind == pearls::Kind::Pearl)
                     {
@@ -609,9 +612,9 @@ impl App {
                 call: request.call.clone(),
                 reply: request.reply.clone(),
                 context: CommandContext {
-                    panel_open: self.panel_target,
-                    panel_configured: self.options.panel_spec.is_some(),
-                    panel_view: self.panel_name.clone(),
+                    panel_open: self.panel.target,
+                    panel_configured: self.panel.spec.is_some(),
+                    panel_view: self.panel.name.clone(),
                     hidden: self.hidden,
                 },
             }));
@@ -717,7 +720,7 @@ impl App {
             }
             UiEvent::ClipboardRead => {
                 let panel = self.processing_panel;
-                let epoch = self.panel_epoch;
+                let epoch = self.panel.epoch;
                 let output = self
                     .active_output
                     .as_ref()
@@ -822,9 +825,9 @@ impl App {
                     bead_services::ipc::Reply::ok(
                         request.call.id,
                         serde_json::json!({
-                            "regions":self.panel_runtime.as_ref().map(|r|r.input_regions().into_iter().map(|r|serde_json::json!({"id":r.id,"rect":[r.rect.x,r.rect.y,r.rect.w,r.rect.h],"cursor":r.cursor})).collect::<Vec<_>>()).unwrap_or_default(),
-                            "offset":self.companion.as_ref().map(|c|[c.0.offset.0,c.0.offset.1]),
-                            "size":self.companion.as_ref().map(|c|[c.0.bounds.w,c.0.bounds.h])
+                            "regions":self.panel.runtime.as_ref().map(|r|r.input_regions().into_iter().map(|r|serde_json::json!({"id":r.id,"rect":[r.rect.x,r.rect.y,r.rect.w,r.rect.h],"cursor":r.cursor})).collect::<Vec<_>>()).unwrap_or_default(),
+                            "offset":self.panel.companion.as_ref().map(|c|[c.0.offset.0,c.0.offset.1]),
+                            "size":self.panel.companion.as_ref().map(|c|[c.0.bounds.w,c.0.bounds.h])
                         }),
                     )
                 }
@@ -875,7 +878,7 @@ impl App {
                 "state" => bead_services::ipc::Reply::ok(
                     request.call.id,
                     serde_json::json!({
-                        "surfaces":self.surfaces.len(),"panel":self.companion.is_some(),
+                        "surfaces":self.surfaces.len(),"panel":self.panel.companion.is_some(),
                         "output_sessions":self.output_sessions.values().map(|session| serde_json::json!({
                             "output":session.id,"epoch":session.epoch,"serial":session.ui_serial,
                             "initialized":session.initialized
@@ -906,11 +909,11 @@ impl App {
             }
             return false;
         }
-        if matches!(&event, UiEvent::PanelDismissed) && self.panel_target {
+        if matches!(&event, UiEvent::PanelDismissed) && self.panel.target {
             return false;
         }
         if let UiEvent::PanelSelected(view) = &event
-            && self.panel_name.as_deref() != Some(view.as_str())
+            && self.panel.name.as_deref() != Some(view.as_str())
         {
             return false;
         }
@@ -1006,7 +1009,7 @@ impl App {
                         self.options.renderer = RendererKind::Cpu;
                     }
                     if self.processing_panel
-                        && self.options.companion.as_ref().map(|(_, kind)| *kind)
+                        && self.panel.option_companion.as_ref().map(|(_, kind)| *kind)
                             == Some(RendererKind::FemtovgGl)
                         && !self.renderer.wants_gpu()
                     {
@@ -1066,19 +1069,19 @@ impl App {
                     // Keep the catcher below the panel when pinning, then restore its input.
                     // Recreating it on unpin would map a newer surface above the panel.
                     if runtime.outside_dismiss()
-                        && self.dismiss.is_none()
-                        && self.panel_target
-                        && self.pearl.is_none()
-                        && self.options.panel_spec.as_ref().is_some_and(|spec| {
+                        && self.panel.dismiss.is_none()
+                        && self.panel.target
+                        && self.panel.pearl.is_none()
+                        && self.panel.spec.as_ref().is_some_and(|spec| {
                             spec.keyboard_focus || runtime.surrounding_text().is_some()
                         })
-                        && let Some(output) = self.panel_output.clone()
+                        && let Some(output) = self.panel.output.clone()
                         && let Err(error) = self.create_dismiss(&output)
                     {
                         self.fail(error);
                     }
                     if let Err(error) =
-                        self.set_dismiss_enabled(self.panel_target && runtime.outside_dismiss())
+                        self.set_dismiss_enabled(self.panel.target && runtime.outside_dismiss())
                     {
                         self.fail(error);
                     }
@@ -1093,8 +1096,8 @@ impl App {
                 }
                 self.ui_serial += 1;
                 if self.processing_panel {
-                    self.panel_ui_serial = self.ui_serial;
-                    if let Some(open) = &mut self.panel_open
+                    self.panel.ui_serial = self.ui_serial;
+                    if let Some(open) = &mut self.panel.open
                         && !open.content
                     {
                         // B0415: the wait for fresh content, apart from drawing and presenting it.
@@ -1121,7 +1124,7 @@ impl App {
                     }
                 }
                 self.scene = scene;
-                if self.processing_panel && !self.panel_ready && !self.panel_resuming {
+                if self.processing_panel && !self.panel.ready && !self.panel.resuming {
                     self.panel_content_ready();
                 }
                 if self.options.panel && (self.processing_panel || self.scene.motion.is_some()) {
@@ -1161,8 +1164,8 @@ impl App {
                 if self.options.content_size {
                     let (width, height) = panels::content_extent(&self.scene);
                     if self.processing_panel {
-                        self.panel_open_extent =
-                            panels::open_extent(&self.scene, self.panel_open_extent);
+                        self.panel.open_extent =
+                            panels::open_extent(&self.scene, self.panel.open_extent);
                     }
                     for surface in self.surfaces.iter().filter(|s| {
                         s.native.is_none()
@@ -1223,13 +1226,9 @@ impl App {
         self.runtime = Some(runtime);
         if !self.processing_panel
             && self.scene.resource_revision > 0
-            && self
-                .options
-                .panel_spec
-                .as_ref()
-                .is_some_and(|s| s.initial_open)
+            && self.panel.spec.as_ref().is_some_and(|s| s.initial_open)
         {
-            if let Some(spec) = &mut self.options.panel_spec {
+            if let Some(spec) = &mut self.panel.spec {
                 spec.initial_open = false;
             }
             let output = self.invocation_output(None);
@@ -1242,7 +1241,7 @@ impl App {
         if !self.processing_panel {
             for i in 0..self.surfaces.len() {
                 if output_scope_matches(active_output.as_deref(), &self.surfaces[i].output_name)
-                    && (!self.surfaces[i].companion || self.options.panel_spec.is_none())
+                    && (!self.surfaces[i].companion || self.panel.spec.is_none())
                 {
                     self.draw(i, &qh);
                 }
@@ -1260,13 +1259,14 @@ impl App {
                 && output_scope_matches(self.active_output.as_deref(), &s.output_name)
         });
         let on_panel_output =
-            |output: &wl_output::WlOutput| panel && self.panel_output.as_ref() == Some(output);
+            |output: &wl_output::WlOutput| panel && self.panel.output.as_ref() == Some(output);
         let bar = self
             .surfaces
             .iter()
             .filter(|s| !s.companion && on_panel_output(&s.output));
         let last = self
-            .panel_scale
+            .panel
+            .scale
             .iter()
             .filter(|(output, _)| on_panel_output(output));
         bake_scales([
@@ -1291,7 +1291,7 @@ impl App {
         let source = if self.processing_panel {
             self.runtime.as_ref()
         } else if panel_focus {
-            self.panel_runtime.as_ref()
+            self.panel.runtime.as_ref()
         } else if self.options.primary_factory.is_some() {
             let output = self.keyboard_surface.as_ref().and_then(|surface| {
                 self.surfaces

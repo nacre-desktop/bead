@@ -19,48 +19,18 @@ pub(super) struct App {
     /// B0332: the key now delivered is a repeat (own or SCTK), which a worker may drop.
     pub(super) repeating_key: bool,
     pub(super) event_sender: Option<calloop::channel::Sender<UiEvent>>,
-    pub(super) dismiss: Option<panel::Dismiss>,
     pub(super) hidden: bool,
     pub(super) bar_off: bool,
     pub(super) decoration_variant: u64,
     pub(super) decoration_cache: super::decorations::RasterCache,
     pub(super) edge_surfaces: Vec<edges::EdgeSurface>,
     pub(super) edge: edges::EdgeState,
-    pub(super) panel_runtime: Option<Box<dyn SceneSource>>,
+    /// B0513: the resident panel's state; a pearl slot's is swapped in whole (`pearls::swap_panel`).
+    pub(super) panel: PanelState,
     pub(super) warm_sources: warm::Cache,
-    pub(super) panel_epoch: u64,
-    pub(super) panel_name: Option<String>,
-    pub(super) panel_center: Option<f32>,
-    /// B0499b: the trigger (output rect, radius) of the panel's last open, for `reveal_from = "trigger"`.
-    pub(super) panel_origin: Option<(Rect, f32)>,
-    pub(super) panel_anchor: Option<PanelAnchor>,
-    pub(super) panel_canvas_owner: Option<u64>,
-    pub(super) panel_close_epoch: u64,
-    pub(super) panel_cover: Option<(u64, Vec<Surface>)>,
-    pub(super) panel_dock_transition: Option<pearls::DockTransition>,
-    /// The panel's own scene has been committed at least once (no dark/empty first frame before).
-    pub(super) panel_ready: bool,
-    pub(super) panel_resuming: bool,
-    /// B0405: the panel source's last staged visibility was a close.
-    pub(super) panel_close_heard: bool,
-    /// B0412: the current view's last open content extent; None until it has shown content.
-    pub(super) panel_open_extent: Option<(u32, u32)>,
-    /// B0451: the panel surface's last scale120 and its output, kept when the surface goes.
-    pub(super) panel_scale: Option<(wl_output::WlOutput, u32)>,
-    /// A validated app snapshot can be shown while its live panel worker starts.
-    pub(super) panel_fallback_ready: bool,
-    pub(super) panel_reload_pending: bool,
-    pub(super) panel_target: bool,
-    /// B0346: the open request being timed, until its first content frame is presented.
-    pub(super) panel_open: Option<protocols::PanelOpen>,
-    pub(super) panel_gpu_suspended: bool,
-    #[cfg(feature = "native-gl")]
-    pub(super) panel_cpu_cached: bool,
-    pub(super) panel_snapshot_pending: bool,
-    /// The shown view was offered by a service (see `UiEvent::CompanionOffer`).
-    pub(super) panel_ambient: bool,
+    /// Process-wide: the bar's hovered prepare region (which panel to prewarm), not a panel's state.
     pub(super) panel_hovered: Option<String>,
-    pub(super) panel_output: Option<wl_output::WlOutput>,
+    /// Process-wide: true only inside one panel transaction; it says which source runs.
     pub(super) processing_panel: bool,
     pub(super) runtime: Option<Box<dyn SceneSource>>,
     /// Per-output primary sessions used when `primary_factory` is configured.
@@ -91,17 +61,12 @@ pub(super) struct App {
     pub(super) ui_initialized: bool,
     pub(super) ui_serial: u64,
     pub(super) primary_ui_serial: u64,
-    pub(super) panel_ui_serial: u64,
     pub(super) qh: QueueHandle<App>,
     pub(super) loop_handle: LoopHandle<'static, App>,
-    pub(super) release_timer: bool,
-    pub(super) companion_policy: policy::Policy,
     #[cfg(feature = "wgpu")]
     pub(super) gpu: Option<bead_render::gpu::Transport>,
     #[cfg(feature = "native-gl")]
     pub(super) gl: Option<bead_render::gl::Transport>,
-    #[cfg(feature = "native-gl")]
-    pub(super) panel_gl_prewarm_error: Option<String>,
     #[cfg(feature = "native-gl")]
     pub(super) gl_preparation: Option<rendering::GlPreparation>,
     /// B0398: the transport's EGL shutdown, running on its thread.
@@ -155,7 +120,8 @@ pub(super) struct App {
     pub(super) pending_palette_target: Option<std::collections::BTreeMap<String, [u8; 4]>>,
     /// Until this clock time, a settle of an older tween step is stale, not a rollback.
     pub(super) palette_tween_until: f64,
-    /// B0333: panel steps skipped since the last WALLPAPER_FADE_FINISH.
+    /// B0333: panel steps skipped since the last WALLPAPER_FADE_FINISH. Process-wide: a per-fade
+    /// counter, read when the fade finishes.
     #[cfg_attr(not(feature = "native-gl"), allow(dead_code))]
     pub(super) panel_steps_skipped: u32,
     /// B0319: running main-thread CPU (ns) spent in fade frames and in palette steps.
@@ -170,18 +136,7 @@ pub(super) struct App {
     pub(super) started: Instant,
     pub(super) scene: Scene,
     pub(super) renderer: Box<dyn Renderer>,
-    pub(super) companion: Option<(Scene, Box<dyn Renderer>, RendererKind)>,
     pub(super) animations: bead_core::animation::Animations,
-    pub(super) panel_animations: bead_core::animation::Animations,
-    /// Keep requesting compositor frame callbacks through a committed companion slide.
-    pub(super) panel_frame_until: Option<f64>,
-    /// Last completed panel slide reported to the source; cleared when a new slide begins (B0456).
-    pub(super) panel_slide_reported: Option<bool>,
-    /// Set while a pearl (or guide) is swapped in as the resident panel.
-    pub(super) pearl: Option<pearls::Info>,
-    pub(super) reserved_pearl_id: Option<u32>,
-    pub(super) prewarm_attempted: bool,
-    pub(super) promotion_pending: bool,
     pub(super) slots: Vec<pearls::Group>,
     pub(super) pearl_seq: u32,
     pub(super) epoch_seq: u64,
@@ -402,6 +357,10 @@ pub fn run_runtime(
         options.background_blur,
         background.ext_background_effect_manager_v1().is_ok()
     );
+    let mut panel = PanelState::empty(0, panel_name, options.panel_spec.take());
+    panel.companion = companion;
+    panel.option_companion = options.companion.take();
+    panel.lazy_gl = std::mem::take(&mut options.lazy_gl);
     let mut app = App {
         scrolls: Default::default(),
         subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
@@ -418,7 +377,6 @@ pub fn run_runtime(
         non_repeating: Vec::new(),
         repeating_key: false,
         event_sender: None,
-        dismiss: None,
         hidden: false,
         // App mode never creates the bar-shaped primary surface; its one window or panel is the UI.
         bar_off: options.app.is_some(),
@@ -426,33 +384,9 @@ pub fn run_runtime(
         decoration_cache: Default::default(),
         edge_surfaces: Vec::new(),
         edge: Default::default(),
-        panel_runtime: None,
+        panel,
         warm_sources: Default::default(),
-        panel_epoch: 0,
-        panel_name,
-        panel_center: None,
-        panel_origin: None,
-        panel_anchor: None,
-        panel_canvas_owner: None,
-        panel_close_epoch: 0,
-        panel_cover: None,
-        panel_dock_transition: None,
-        panel_ready: true,
-        panel_resuming: false,
-        panel_close_heard: false,
-        panel_open_extent: None,
-        panel_scale: None,
-        panel_fallback_ready: false,
-        panel_reload_pending: false,
-        panel_target: false,
-        panel_open: None,
-        panel_gpu_suspended: false,
-        #[cfg(feature = "native-gl")]
-        panel_cpu_cached: false,
-        panel_snapshot_pending: false,
-        panel_ambient: false,
         panel_hovered: None,
-        panel_output: None,
         processing_panel: false,
         runtime,
         output_sessions: Default::default(),
@@ -482,17 +416,12 @@ pub fn run_runtime(
         ui_initialized: false,
         ui_serial: 0,
         primary_ui_serial: 0,
-        panel_ui_serial: 0,
         qh: qh.clone(),
         loop_handle: loop_.handle(),
-        release_timer: false,
-        companion_policy: Default::default(),
         #[cfg(feature = "wgpu")]
         gpu: None,
         #[cfg(feature = "native-gl")]
         gl: None,
-        #[cfg(feature = "native-gl")]
-        panel_gl_prewarm_error: None,
         #[cfg(feature = "native-gl")]
         gl_preparation: None,
         #[cfg(feature = "native-gl")]
@@ -543,15 +472,7 @@ pub fn run_runtime(
         started,
         scene,
         renderer,
-        companion,
         animations: Default::default(),
-        panel_animations: Default::default(),
-        panel_frame_until: None,
-        panel_slide_reported: None,
-        pearl: None,
-        reserved_pearl_id: None,
-        prewarm_attempted: false,
-        promotion_pending: false,
         slots: Vec::new(),
         pearl_seq: 0,
         epoch_seq: 0,
@@ -881,7 +802,7 @@ pub fn run_runtime(
     }
     // Destroy GPU-owned renderer objects while their context/surfaces are alive.
     app.renderer = bead_render::renderer(RendererKind::Cpu)?;
-    app.companion = None;
+    app.panel.companion = None;
     app.surfaces.clear();
     let _ = conn.flush();
     println!("STOP surfaces=0");
@@ -959,8 +880,8 @@ impl App {
                 source.frame_interval(shared);
             }
         }
-        if self.panel_output.as_ref() == Some(output)
-            && let Some(source) = &mut self.panel_runtime
+        if self.panel.output.as_ref() == Some(output)
+            && let Some(source) = &mut self.panel.runtime
         {
             source.frame_interval(interval);
         }
@@ -992,8 +913,8 @@ impl App {
             "OUTPUT_FRAME_INTERVAL output={output_name} origin=presented companion={companion} ns={refresh_ns}"
         );
         if companion {
-            if self.panel_output.as_ref() == Some(output)
-                && let Some(source) = &mut self.panel_runtime
+            if self.panel.output.as_ref() == Some(output)
+                && let Some(source) = &mut self.panel.runtime
             {
                 source.frame_interval(interval);
             }
@@ -1719,7 +1640,7 @@ impl App {
         if let Some(control) = &self.options.control {
             control.palette_changed(&palette);
         }
-        if notify_panel && self.panel_runtime.is_some() {
+        if notify_panel && self.panel.runtime.is_some() {
             self.panel_ui(UiEvent::WallpaperPalette(palette.clone()));
         }
         // Canvases got the palette only at creation, so desktop widgets kept their first tint (B0500).
@@ -1882,7 +1803,7 @@ impl App {
         palette_key: std::collections::BTreeMap<String, [u8; 4]>,
     ) {
         let (participants, active) = self.palette_participants();
-        if participants.is_empty() && self.panel_runtime.is_none() {
+        if participants.is_empty() && self.panel.runtime.is_none() {
             self.wallpaper_palette_outputs = None;
             return;
         }
@@ -1891,18 +1812,19 @@ impl App {
             expected: participants.iter().map(|(id, _)| id.clone()).collect(),
             settled: Default::default(),
             accepted: true,
-            panel_epoch: self.panel_runtime.as_ref().map(|_| self.panel_epoch),
+            panel_epoch: self.panel.runtime.as_ref().map(|_| self.panel.epoch),
             panel_settled: false,
         });
         // Keep the old buffers visible while bar and companion prepare together.
-        if self.panel_runtime.is_some() {
+        if self.panel.runtime.is_some() {
             self.panel_ui(UiEvent::WallpaperPalette(palette_key.clone()));
             if !self
-                .panel_runtime
+                .panel
+                .runtime
                 .as_ref()
                 .is_some_and(|source| source.wallpaper_palette_pending())
             {
-                self.wallpaper_panel_palette_settled(self.panel_epoch, &palette_key, true);
+                self.wallpaper_panel_palette_settled(self.panel.epoch, &palette_key, true);
             }
         }
         for (id, epoch) in participants {
@@ -2509,9 +2431,9 @@ impl App {
                 }
             }
         }
-        let selected = self.options.panel_spec.is_none()
-            || (self.panel_target && self.panel_output.as_ref() == Some(&output));
-        if !primary && !(selected && self.companion.is_some()) {
+        let selected = self.panel.spec.is_none()
+            || (self.panel.target && self.panel.output.as_ref() == Some(&output));
+        if !primary && !(selected && self.panel.companion.is_some()) {
             return;
         }
         // With the bar off its surfaces are never created but still counted, so the
@@ -2522,7 +2444,8 @@ impl App {
             } else {
                 self.options.surface_count
             };
-        let total = self.options.surface_count + usize::from(self.companion.is_some() && selected);
+        let total =
+            self.options.surface_count + usize::from(self.panel.companion.is_some() && selected);
         let companion = count == self.options.surface_count;
         if count >= total {
             return;
@@ -2530,9 +2453,9 @@ impl App {
         let result = (|| -> Result<Surface, Box<dyn Error>> {
             let surface = self.compositor.create_surface(qh);
             let empty = Region::new(&self.compositor)?;
-            let companion_closed = !self.panel_target
-                || self.options.panel_spec.is_none()
-                || self.options.panel_spec.as_ref().is_some_and(|s| s.passive);
+            let companion_closed = !self.panel.target
+                || self.panel.spec.is_none()
+                || self.panel.spec.as_ref().is_some_and(|s| s.passive);
             if starts_input_less(
                 self.options.interactive,
                 companion,
@@ -2558,13 +2481,7 @@ impl App {
             let layer = self.layers.create_layer_surface(
                 qh,
                 surface,
-                if companion
-                    && self
-                        .options
-                        .panel_spec
-                        .as_ref()
-                        .is_some_and(|spec| spec.overlay)
-                {
+                if companion && self.panel.spec.as_ref().is_some_and(|spec| spec.overlay) {
                     Layer::Overlay
                 } else {
                     Layer::Top
@@ -2574,7 +2491,7 @@ impl App {
             );
             let content = companion || (self.options.panel && self.options.content_size);
             let scene = if companion {
-                &self.companion.as_ref().unwrap().0
+                &self.panel.companion.as_ref().unwrap().0
             } else {
                 &self.scene
             };
@@ -2597,7 +2514,7 @@ impl App {
                 }
             };
             let size = if content {
-                panels::initial_extent(scene, self.panel_open_extent.filter(|_| companion))
+                panels::initial_extent(scene, self.panel.open_extent.filter(|_| companion))
             } else if self.options.bar && !companion {
                 self.bar_size()
             } else if self.options.panel || companion {
@@ -2618,18 +2535,19 @@ impl App {
             } else {
                 0
             };
-            let keyboard = if self.options.test_passive || (companion && !self.panel_target) {
+            let keyboard = if self.options.test_passive || (companion && !self.panel.target) {
                 KeyboardInteractivity::None
             } else if !self.options.test_passive
                 && ((companion
-                    && self.pearl.is_none()
+                    && self.panel.pearl.is_none()
                     && self
-                        .panel_runtime
+                        .panel
+                        .runtime
                         .as_ref()
                         .is_none_or(|source| source.outside_dismiss())
                     && self
-                        .options
-                        .panel_spec
+                        .panel
+                        .spec
                         .as_ref()
                         .is_some_and(|s| s.keyboard_focus && !s.text_focus_only))
                     || (self.options.test_keyboard && !companion))
@@ -2637,14 +2555,15 @@ impl App {
                 KeyboardInteractivity::Exclusive
             } else if (self.options.interactive && self.options.keyboard_focus && !companion)
                 || (companion
-                    && (self.pearl.is_some()
+                    && (self.panel.pearl.is_some()
                         || self
-                            .panel_runtime
+                            .panel
+                            .runtime
                             .as_ref()
                             .is_some_and(|source| !source.outside_dismiss()))
                     && self
-                        .options
-                        .panel_spec
+                        .panel
+                        .spec
                         .as_ref()
                         .is_some_and(|s| s.keyboard_focus && !s.text_focus_only))
             {
@@ -2759,12 +2678,12 @@ impl App {
                 presented_generation: None,
                 recovered_generation: None,
                 ui_serial: if companion {
-                    self.panel_ui_serial
+                    self.panel.ui_serial
                 } else {
                     self.primary_ui_serial
                 },
                 last_submitted_ui_serial: if companion {
-                    self.panel_ui_serial
+                    self.panel.ui_serial
                 } else {
                     self.primary_ui_serial
                 },

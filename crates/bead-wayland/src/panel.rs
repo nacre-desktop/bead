@@ -42,7 +42,7 @@ impl App {
         let Some(sender) = &self.event_sender else {
             return;
         };
-        if let Some(epoch) = self.panel_canvas_owner {
+        if let Some(epoch) = self.panel.canvas_owner {
             let notification = match &event {
                 UiEvent::PanelSelected(view) => Some(UiEvent::PanelSelected(view.clone())),
                 UiEvent::PanelDismissed => Some(UiEvent::PanelDismissed),
@@ -55,7 +55,8 @@ impl App {
         }
         let event = if self.options.primary_factory.is_some() {
             let Some(output) = self
-                .panel_output
+                .panel
+                .output
                 .as_ref()
                 .map(|o| self.output_id(o))
                 .or_else(|| self.active_output.clone())
@@ -91,7 +92,7 @@ impl App {
     }
     pub(super) fn view_event(&mut self, panel: bool, event: UiEvent) {
         self.flush_planes();
-        if panel && self.panel_runtime.is_some() {
+        if panel && self.panel.runtime.is_some() {
             self.panel_ui(event);
         } else if !panel && self.options.primary_factory.is_some() {
             let output = self.active_input_output.clone().or_else(|| {
@@ -133,17 +134,18 @@ impl App {
         }
         let result = match call.method.as_str() {
             "state" => {
-                let mut value = serde_json::json!({"size":self.surfaces.iter().find(|s|s.companion && s.configured && s.width > 0 && s.height > 0).map(|s|[s.width,s.height]),"target_open":self.panel_target,"resident":self.panel_runtime.is_some(),"prepared":self.panel_ui_serial != 0 && self.companion.as_ref().is_some_and(|c| !c.0.prepared.is_empty()),"surfaces":self.surfaces.iter().filter(|s|s.companion).count(),"keyboard_focus":self.options.panel_spec.as_ref().is_some_and(|spec| spec.keyboard_focus),"dismiss_active":self.dismiss.as_ref().is_some_and(|d| d.enabled),"hidden":self.hidden});
+                let mut value = serde_json::json!({"size":self.surfaces.iter().find(|s|s.companion && s.configured && s.width > 0 && s.height > 0).map(|s|[s.width,s.height]),"target_open":self.panel.target,"resident":self.panel.runtime.is_some(),"prepared":self.panel.ui_serial != 0 && self.panel.companion.as_ref().is_some_and(|c| !c.0.prepared.is_empty()),"surfaces":self.surfaces.iter().filter(|s|s.companion).count(),"keyboard_focus":self.panel.spec.as_ref().is_some_and(|spec| spec.keyboard_focus),"dismiss_active":self.panel.dismiss.as_ref().is_some_and(|d| d.enabled),"hidden":self.hidden});
                 if std::env::var_os("BEAD_PRIVATE_INPUT_PROOF").is_some() {
                     value["stores"] = self
-                        .panel_runtime
+                        .panel
+                        .runtime
                         .as_ref()
                         .and_then(|r| {
                             serde_json::from_str::<serde_json::Value>(&r.state_summary()).ok()
                         })
                         .unwrap_or_default();
                 }
-                if let Some(name) = &self.panel_name {
+                if let Some(name) = &self.panel.name {
                     value["view"] = serde_json::Value::String(name.clone());
                 }
                 if self.options.trace_state {
@@ -175,7 +177,8 @@ impl App {
                     || std::env::var_os("BEAD_PRIVATE_INPUT_PROOF").is_some()
                 {
                     value["regions"] = serde_json::json!(
-                        self.panel_runtime
+                        self.panel
+                            .runtime
                             .as_ref()
                             .map(|r| r
                                 .input_regions()
@@ -190,7 +193,7 @@ impl App {
                             .find(|s| s.companion && s.configured && s.width > 0 && s.height > 0)
                             .map(|s| [s.width, s.height])
                     );
-                    if let Some(output) = self.panel_output.as_ref().or_else(|| {
+                    if let Some(output) = self.panel.output.as_ref().or_else(|| {
                         self.surfaces
                             .iter()
                             .find(|surface| !surface.companion)
@@ -206,26 +209,26 @@ impl App {
                                 .unwrap_or_else(|| format!("output-{}", output.id().protocol_id())),
                         );
                         if let (Some((scene, _, _)), Some(positioner)) = (
-                            self.companion.as_ref(),
-                            self.options
-                                .panel_spec
+                            self.panel.companion.as_ref(),
+                            self.panel
+                                .spec
                                 .as_ref()
                                 .and_then(|spec| spec.position.as_ref()),
                         ) {
-                            let (x, y) = self.panel_anchor.map_or_else(
-                                || positioner(scene, self.panel_center, size),
+                            let (x, y) = self.panel.anchor.map_or_else(
+                                || positioner(scene, self.panel.center, size),
                                 |anchor| panels::anchored_position(scene, anchor, size),
                             );
                             value["origin"] = serde_json::json!([x, y]);
                         }
                     }
-                    if let Some((scene, _, _)) = &self.companion
+                    if let Some((scene, _, _)) = &self.panel.companion
                         && let Some(motion) = &scene.motion
                     {
                         value["edge"] =
                             serde_json::json!(format!("{:?}", motion.edge).to_lowercase());
                     }
-                    if let Some((scene, _, _)) = &self.companion {
+                    if let Some((scene, _, _)) = &self.panel.companion {
                         value["scene_bounds"] = serde_json::json!([
                             scene.bounds.x,
                             scene.bounds.y,
@@ -279,7 +282,7 @@ impl App {
                     self.requested_panel_differs(name)
                         .and_then(|changed| {
                             panels::validate_center(center)?;
-                            if call.method == "toggle" && self.panel_target && !changed {
+                            if call.method == "toggle" && self.panel.target && !changed {
                                 self.validate_panel_output(output)?;
                                 self.close_panel();
                                 Ok(())
@@ -288,7 +291,7 @@ impl App {
                                 self.edge.parent_anchor = call.method == "hover-open";
                                 self.panel_ui(UiEvent::PanelHover {
                                     opened: Some(call.method == "hover-open"),
-                                    anchor: self.edge.anchor(),
+                                    anchor: self.edge.anchor(&self.panel),
                                 });
                                 Ok(())
                             }
@@ -301,7 +304,7 @@ impl App {
                 self.edge.parent_anchor = call.method == "hover-enter";
                 self.panel_ui(UiEvent::PanelHover {
                     opened: None,
-                    anchor: self.edge.anchor(),
+                    anchor: self.edge.anchor(&self.panel),
                 });
                 Ok(serde_json::Value::Null)
             }
@@ -355,7 +358,7 @@ impl App {
         match &self.options.panels {
             Some(panels) => panels
                 .resolve(name)
-                .map(|(name, _)| self.panel_name.as_deref() != Some(name)),
+                .map(|(name, _)| self.panel.name.as_deref() != Some(name)),
             None => Ok(false),
         }
     }
@@ -389,7 +392,7 @@ impl App {
             return Ok(None);
         };
         let (name, spec) = panels.resolve(name)?;
-        if self.panel_name.as_deref() == Some(name) {
+        if self.panel.name.as_deref() == Some(name) {
             return Ok(None);
         }
         self.notify_panel_owner(UiEvent::PanelSelected(name.to_owned()));
@@ -399,29 +402,29 @@ impl App {
         // The target leaves the dormant budget before parking the retiring
         // source, so a one-entry budget can alternate two warm views.
         let warm = self.warm_sources.take(false, &name);
-        if self.panel_runtime.is_some() {
+        if self.panel.runtime.is_some() {
             // B0392: a view switched away mid-close parks once its close is acknowledged.
             // One that never heard a close hears it in release_panel (B0405).
             if self.panel_parks_early()
-                && self.panel_close_heard
-                && let Some(retiring) = self.panel_name.clone()
-                && let Some(source) = self.panel_runtime.take_if(|s| !s.dormant_ready())
+                && self.panel.close_heard
+                && let Some(retiring) = self.panel.name.clone()
+                && let Some(source) = self.panel.runtime.take_if(|s| !s.dormant_ready())
             {
-                let epoch = self.panel_epoch;
+                let epoch = self.panel.epoch;
                 let budget = self.options.warm_source_budget;
                 self.warm_sources
                     .park_closing(false, retiring, epoch, source, budget);
                 self.warm_sources
-                    .set_extent(false, epoch, self.panel_open_extent);
+                    .set_extent(false, epoch, self.panel.open_extent);
                 self.expire_closing_panel(epoch);
             }
             // B0409: an open view replaced by another retires as a closed one, so it hears its
             // close and parks once that is acknowledged (B0405) instead of retiring cold.
-            self.panel_target = false;
+            self.panel.target = false;
             self.release_panel();
         }
-        self.options.panel_spec = Some(spec);
-        self.panel_name = Some(name);
+        self.panel.spec = Some(spec);
+        self.panel.name = Some(name);
         Ok(warm)
     }
 
@@ -437,10 +440,10 @@ impl App {
         let mut spec = spec.clone();
         spec.initial_open = false;
         self.cancel_prepared_native();
-        self.reserved_pearl_id = None;
-        self.prewarm_attempted = false;
-        self.panel_name = Some(resolved.clone());
-        self.options.panel_spec = Some(spec);
+        self.panel.reserved_pearl_id = None;
+        self.panel.prewarm_attempted = false;
+        self.panel.name = Some(resolved.clone());
+        self.panel.spec = Some(spec);
         self.notify_panel_owner(UiEvent::PanelNavigated(resolved));
     }
     pub(super) fn request_panel(
@@ -485,7 +488,7 @@ impl App {
             return Err(format!("panel {name} is disabled"));
         }
         if open {
-            self.panel_ambient = false;
+            self.panel.ambient = false;
         }
         // IPC and keybindings use the same live trigger as pointer activation.
         // View names remain application-defined; no shell geometry lives here.
@@ -508,9 +511,9 @@ impl App {
         // Preparation never replaces a visible view or restarts an already warm one.
         if !open
             && !panels::preparation_allowed(
-                self.panel_target,
+                self.panel.target,
                 self.surfaces.iter().any(|surface| surface.companion),
-                self.panel_runtime.is_some(),
+                self.panel.runtime.is_some(),
                 changed,
             )
         {
@@ -521,17 +524,17 @@ impl App {
         // A missing output must fail before retiring the old worker/surface.
         self.validate_panel_output(output)?;
         let warm = self.select_panel(name)?;
-        self.panel_center = center;
-        self.panel_anchor = anchor;
+        self.panel.center = center;
+        self.panel.anchor = anchor;
         if let Some(panels) = &self.options.panels
             && let Ok((_, original)) = panels.resolve(name)
-            && let Some(spec) = &mut self.options.panel_spec
+            && let Some(spec) = &mut self.panel.spec
         {
             spec.engages_decorations = anchor.is_none() && original.engages_decorations;
         }
         let started = self.start_panel_with_source(output, open, warm, requested);
         if open {
-            self.panel_origin = self.trigger(region.map(|r| r.rect), pressed);
+            self.panel.origin = self.trigger(region.map(|r| r.rect), pressed);
         }
         started
     }
@@ -547,7 +550,7 @@ impl App {
         output: Option<&str>,
         center: Option<f32>,
     ) {
-        if self.options.panel_spec.is_none() {
+        if self.panel.spec.is_none() {
             return;
         }
         if let Err(error) = self.request_panel_at(name, output, false, center) {
@@ -557,7 +560,7 @@ impl App {
     fn notify_panel_origin(&self, scene: &Scene, x: i32, y: i32, tracks_origin: bool) {
         if tracks_origin && let Some(sender) = &self.event_sender {
             let _ = sender.send(UiEvent::Panel(
-                self.panel_epoch,
+                self.panel.epoch,
                 Box::new(UiEvent::Model(std::collections::BTreeMap::from([
                     (
                         "bead.surface.x".into(),
@@ -585,7 +588,7 @@ impl App {
         let source = if self.processing_panel {
             self.runtime.as_ref()
         } else {
-            self.panel_runtime.as_ref()
+            self.panel.runtime.as_ref()
         };
         let tracks_origin = source.is_some_and(|source| source.tracks_origin());
         self.position_panel_surface_with_origin(layer, output, scene, tracks_origin)
@@ -600,7 +603,7 @@ impl App {
         let placement = if let Some(progress) =
             self.dock_transition_progress(self.started.elapsed().as_secs_f64())
             && progress < 1.
-            && let Some(transition) = self.panel_dock_transition.as_ref()
+            && let Some(transition) = self.panel.dock_transition.as_ref()
         {
             let target = self.dock_target_body(output, scene);
             let rect = pearls::interpolate_dock_rect(transition.from, target, progress);
@@ -630,30 +633,26 @@ impl App {
                 self.notify_panel_origin(scene, x, y, tracks_origin);
             }
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])
-        } else if let Some(info) = self.pearl.filter(|i| i.kind == pearls::Kind::Pearl) {
+        } else if let Some(info) = self.panel.pearl.filter(|i| i.kind == pearls::Kind::Pearl) {
             let (x, y) = self.pearl_margins(output, scene, info.rect);
             self.notify_panel_origin(scene, x, y, tracks_origin);
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])
-        } else if let Some(anchor) = self.panel_anchor
+        } else if let Some(anchor) = self.panel.anchor
             && let Some(size) = self.output.info(output).and_then(|info| info.logical_size)
         {
             let (x, y) = panels::anchored_position(scene, anchor, size);
             self.notify_panel_origin(scene, x, y, tracks_origin);
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])
-        } else if let Some(position) = self
-            .options
-            .panel_spec
-            .as_ref()
-            .and_then(|s| s.position.as_ref())
+        } else if let Some(position) = self.panel.spec.as_ref().and_then(|s| s.position.as_ref())
             && let Some(size) = self.output.info(output).and_then(|i| i.logical_size)
         {
-            let (x, y) = position(scene, self.panel_center, size);
+            let (x, y) = position(scene, self.panel.center, size);
             self.notify_panel_origin(scene, x, y, tracks_origin);
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])
         } else {
             panels::placement(
                 scene.motion.as_ref().map_or(self.options.edge, |m| m.edge),
-                self.panel_center,
+                self.panel.center,
                 panels::content_extent(scene),
                 self.output.info(output).and_then(|i| i.logical_size),
             )
@@ -672,17 +671,17 @@ impl App {
             .as_ref()
             .and_then(|info| info.logical_size)
             .unwrap_or((i32::MAX / 2, i32::MAX / 2));
-        let (anchor, margins) = if let Some(anchor) = self.panel_anchor {
+        let (anchor, margins) = if let Some(anchor) = self.panel.anchor {
             let (x, y) = panels::anchored_position(scene, anchor, output_size);
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])
         } else if let Some((position, size)) = self
-            .options
-            .panel_spec
+            .panel
+            .spec
             .as_ref()
             .and_then(|spec| spec.position.as_ref())
             .zip(output_info.and_then(|info| info.logical_size))
         {
-            let (x, y) = position(scene, self.panel_center, size);
+            let (x, y) = position(scene, self.panel.center, size);
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])
         } else {
             let width = scene.bounds.w.ceil().max(1.) as u32;
@@ -694,7 +693,7 @@ impl App {
                     .motion
                     .as_ref()
                     .map_or(self.options.edge, |motion| motion.edge),
-                self.panel_center,
+                self.panel.center,
                 (width, height),
                 Some(output_size),
             )
@@ -741,7 +740,7 @@ impl App {
             (
                 monotonic_ns(),
                 bead_core::profile::thread_cpu_ns(),
-                self.panel_runtime.is_some(),
+                self.panel.runtime.is_some(),
             )
         });
         let result = self.start_panel_inner(output, open, warm, requested);
@@ -749,7 +748,7 @@ impl App {
             bead_core::profile::trace("start_panel", || {
                 format!(
                     "name={} open={open} retained={retained} wall_ms={:.3} cpu_ms={:.3} ok={}",
-                    self.panel_name.as_deref().unwrap_or("-"),
+                    self.panel.name.as_deref().unwrap_or("-"),
                     monotonic_ns().saturating_sub(wall) as f64 / 1e6,
                     bead_core::profile::thread_cpu_ns().saturating_sub(cpu) as f64 / 1e6,
                     result.is_ok()
@@ -765,16 +764,16 @@ impl App {
         warm: Option<warm::Entry>,
         requested: Instant,
     ) -> Result<(), String> {
-        if open && self.panel_name.as_deref() == Some("wallpaper") {
+        if open && self.panel.name.as_deref() == Some("wallpaper") {
             eprintln!(
                 "WALLPAPER_OPEN_PANEL_START monotonic_ns={} retained_runtime={}",
                 monotonic_ns(),
-                self.panel_runtime.is_some()
+                self.panel.runtime.is_some()
             );
         }
         let mut spec = self
-            .options
-            .panel_spec
+            .panel
+            .spec
             .clone()
             .ok_or("dynamic panel not configured")?;
         let output = self
@@ -805,7 +804,7 @@ impl App {
             if let Some(fallback) = factory(viewport) {
                 spec.fallback = fallback;
                 fallback_ready = true;
-                self.options.panel_spec = Some(spec.clone());
+                self.panel.spec = Some(spec.clone());
             }
             bead_core::vprintln!(
                 "PANEL_FALLBACK ready={} viewport={}x{}",
@@ -814,23 +813,23 @@ impl App {
                 viewport.1
             );
         }
-        self.panel_close_epoch = self.panel_close_epoch.wrapping_add(1);
-        self.panel_target = open;
-        self.panel_frame_until = None;
-        self.panel_slide_reported = None;
-        self.panel_open = open.then(|| protocols::PanelOpen {
-            epoch: self.panel_close_epoch,
+        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        self.panel.target = open;
+        self.panel.frame_until = None;
+        self.panel.slide_reported = None;
+        self.panel.open = open.then(|| protocols::PanelOpen {
+            epoch: self.panel.close_epoch,
             requested,
-            cold: self.panel_runtime.is_none() && warm.is_none(),
-            name: self.panel_name.clone().unwrap_or_else(|| "-".into()),
+            cold: self.panel.runtime.is_none() && warm.is_none(),
+            name: self.panel.name.clone().unwrap_or_else(|| "-".into()),
             content: false,
             resume_ms: 0.,
             first_frame_seen: false,
         });
         if open {
-            self.panel_gpu_suspended = false;
+            self.panel.gpu_suspended = false;
             // B0338: PANEL_GPU_SUSPENDED's gl_texture_peak covers this open.
-            if let Some((_, renderer, _)) = self.companion.as_mut() {
+            if let Some((_, renderer, _)) = self.panel.companion.as_mut() {
                 renderer.take_texture_peak();
             }
             #[cfg(feature = "native-gl")]
@@ -840,21 +839,22 @@ impl App {
             let now = self.started.elapsed().as_secs_f64();
             let (duration, curve) = m.transition(open);
             // The reveal holds its first pose until the first frame that shows it is committed.
-            self.panel_animations
+            self.panel
+                .animations
                 .open_to(&m.id, open, now, duration, curve);
             bead_core::profile::mark("reveal_admitted");
         }
         self.edges_panel_changed(false);
-        if let Some(source) = &mut self.panel_runtime {
-            source.panel_center(self.panel_center);
-            source.panel_anchor(self.panel_anchor);
+        if let Some(source) = &mut self.panel.runtime {
+            source.panel_center(self.panel.center);
+            source.panel_anchor(self.panel.anchor);
         }
         if open {
             self.primary_idle(&output, false);
         }
-        if self.panel_runtime.is_some() {
-            if self.panel_output.as_ref() != Some(&output)
-                || ((spec.keyboard_focus && self.pearl.is_none()) != self.dismiss.is_some())
+        if self.panel.runtime.is_some() {
+            if self.panel.output.as_ref() != Some(&output)
+                || ((spec.keyboard_focus && self.panel.pearl.is_none()) != self.panel.dismiss.is_some())
                 // A retained panel whose layer role was unmapped at close is
                 // still present in `surfaces`, but cannot accept buffers until
                 // it receives a new configure. Recreate that role on reopen so
@@ -867,26 +867,27 @@ impl App {
                         .map(|surface| !surface.panel_unmapped),
                 )
             {
-                drop(self.dismiss.take());
+                drop(self.panel.dismiss.take());
                 self.lip_tab_detach();
                 self.surfaces.retain(|s| !s.companion);
-                self.panel_output = Some(output.clone());
-                if spec.keyboard_focus && self.pearl.is_none() {
+                self.panel.output = Some(output.clone());
+                if spec.keyboard_focus && self.panel.pearl.is_none() {
                     self.create_dismiss(&output)?;
                 }
                 let qh = self.qh.clone();
                 self.add_output(&qh, output.clone());
             }
-            if let Some((scene, _, _)) = &self.companion {
+            if let Some((scene, _, _)) = &self.panel.companion {
                 for surface in self.surfaces.iter().filter(|s| s.companion) {
                     self.position_panel_surface(&surface.layer, &surface.output, scene);
                     surface.commit();
                 }
             }
             self.sync_all_decorations()?;
-            if spec.retain_when_closed && open && self.panel_ready {
+            if spec.retain_when_closed && open && self.panel.ready {
                 self.set_dismiss_enabled(
-                    self.panel_runtime
+                    self.panel
+                        .runtime
                         .as_ref()
                         .is_some_and(|source| source.outside_dismiss()),
                 )?;
@@ -898,15 +899,17 @@ impl App {
             }
             let resume = self.options.warm_source_budget > 0
                 && self
-                    .panel_runtime
+                    .panel
+                    .runtime
                     .as_ref()
                     .is_some_and(|source| source.warm_retained_bytes().is_some());
             if resume {
-                self.panel_resuming = true;
+                self.panel.resuming = true;
                 if let Some((width, height)) =
                     self.output.info(&output).and_then(|info| info.logical_size)
                 {
-                    self.panel_runtime
+                    self.panel
+                        .runtime
                         .as_mut()
                         .unwrap()
                         .viewport(width.max(1) as u32, height.max(1) as u32);
@@ -915,15 +918,15 @@ impl App {
             // A prepared panel opened before its worker's first scene shows its fallback first.
             if open
                 && fallback_ready
-                && !self.panel_ready
-                && !self.panel_fallback_ready
-                && !self.panel_resuming
+                && !self.panel.ready
+                && !self.panel.fallback_ready
+                && !self.panel.resuming
             {
                 self.bake_panel_fallback()?;
             }
             self.panel_ui(UiEvent::PanelVisibility(true));
             // A dead source was torn down by that event (B0345).
-            if resume && let Some(source) = self.panel_runtime.as_mut() {
+            if resume && let Some(source) = self.panel.runtime.as_mut() {
                 source.resume().map_err(|error| error.to_string())?;
             }
             return Ok(());
@@ -939,45 +942,46 @@ impl App {
                 m.transition(false).1,
             );
         }
-        self.cancel_scroll(&scroll::Target::Panel(self.panel_epoch));
+        self.cancel_scroll(&scroll::Target::Panel(self.panel.epoch));
         let warm = warm.or_else(|| {
-            self.panel_name
+            self.panel
+                .name
                 .as_deref()
                 .and_then(|name| self.warm_sources.take(false, name))
         });
         let reused = warm.is_some();
         // B0412: a warm view reopens at its last open size; a cold one at its fallback's.
-        self.panel_open_extent = warm.as_ref().and_then(|entry| entry.extent);
-        if reused && let Some(open) = &mut self.panel_open {
+        self.panel.open_extent = warm.as_ref().and_then(|entry| entry.extent);
+        if reused && let Some(open) = &mut self.panel.open {
             open.cold = false;
         }
-        self.panel_epoch = warm
+        self.panel.epoch = warm
             .as_ref()
             .map_or_else(|| self.next_epoch(), |entry| entry.epoch);
-        let epoch = self.panel_epoch;
-        self.panel_reload_pending = false;
-        self.panel_ready = false;
-        self.panel_resuming = reused;
+        let epoch = self.panel.epoch;
+        self.panel.reload_pending = false;
+        self.panel.ready = false;
+        self.panel.resuming = reused;
         // B0390: a fallback shows once it is baked off the main thread (bake_panel_fallback).
-        self.panel_fallback_ready = false;
+        self.panel.fallback_ready = false;
         #[cfg(feature = "native-gl")]
         {
-            self.panel_cpu_cached = false;
+            self.panel.cpu_cached = false;
         }
-        self.panel_output = Some(output.clone());
-        self.panel_scale = crate::transactions::seeded_panel_scale(
-            self.panel_scale.take(),
+        self.panel.output = Some(output.clone());
+        self.panel.scale = crate::transactions::seeded_panel_scale(
+            self.panel.scale.take(),
             self.options.panel_scale120,
             &output,
         );
-        if open && spec.keyboard_focus && self.pearl.is_none() {
+        if open && spec.keyboard_focus && self.panel.pearl.is_none() {
             self.create_dismiss(&output)?;
         }
-        self.companion_policy = Default::default();
-        self.options.companion = Some((spec.fallback.clone(), spec.renderer));
-        self.options.lazy_gl = true;
+        self.panel.policy = Default::default();
+        self.panel.option_companion = Some((spec.fallback.clone(), spec.renderer));
+        self.panel.lazy_gl = true;
         let renderer_kind = RendererKind::Cpu;
-        self.companion = Some((
+        self.panel.companion = Some((
             spec.fallback.clone(),
             bead_render::renderer(renderer_kind).map_err(|e| e.to_string())?,
             renderer_kind,
@@ -991,7 +995,7 @@ impl App {
         }
         self.sync_all_decorations()?;
         let factory = spec.factory.clone();
-        let label = format!("panel:{}", self.panel_name.as_deref().unwrap_or("-"));
+        let label = format!("panel:{}", self.panel.name.as_deref().unwrap_or("-"));
         let mut source: Box<dyn SceneSource> =
             warm.map(|entry| entry.source).unwrap_or_else(|| {
                 Box::new(
@@ -1015,8 +1019,8 @@ impl App {
             let _ = notify.send(UiEvent::Panel(epoch, Box::new(event)));
         }));
         source.frame_interval(self.output_frame_interval(&output));
-        source.panel_center(self.panel_center);
-        source.panel_anchor(self.panel_anchor);
+        source.panel_center(self.panel.center);
+        source.panel_anchor(self.panel.anchor);
         source
             .watch(Box::new(move |result| {
                 let event = match result {
@@ -1046,9 +1050,9 @@ impl App {
                 height.ceil().max(1.) as u32,
             ));
         source.viewport(viewport.0, viewport.1);
-        self.panel_ui_serial = 0;
-        self.panel_runtime = Some(source);
-        self.panel_close_heard = false;
+        self.panel.ui_serial = 0;
+        self.panel.runtime = Some(source);
+        self.panel.close_heard = false;
         let qh = self.qh.clone();
         if open {
             self.add_output(&qh, output);
@@ -1063,7 +1067,8 @@ impl App {
         if let Some(palette) = palette {
             self.panel_ui(UiEvent::WallpaperPalette(palette.clone()));
             if !self
-                .panel_runtime
+                .panel
+                .runtime
                 .as_ref()
                 .is_some_and(|source| source.wallpaper_palette_pending())
             {
@@ -1074,7 +1079,7 @@ impl App {
             self.panel_ui(UiEvent::PanelVisibility(open));
             // The resume packet alone releases the first-frame fence. Palette
             // and service transactions queued ahead of it stay invisible.
-            if let Some(source) = self.panel_runtime.as_mut() {
+            if let Some(source) = self.panel.runtime.as_mut() {
                 source.resume().map_err(|error| error.to_string())?;
             }
         } else {
@@ -1090,7 +1095,7 @@ impl App {
                 .insert_source(
                     Timer::from_duration(Duration::from_secs(2)),
                     move |_, _, app| {
-                        if app.panel_epoch == epoch && !app.panel_target {
+                        if app.panel.epoch == epoch && !app.panel.target {
                             app.release_panel();
                         }
                         TimeoutAction::Drop
@@ -1100,13 +1105,13 @@ impl App {
             println!("PANEL_PREPARE epoch={epoch} timeout_ms=2000");
             return Ok(());
         }
-        let frame_epoch = self.panel_epoch;
+        let frame_epoch = self.panel.epoch;
         let kick = self.qh.clone();
         self.loop_handle
             .insert_source(
                 Timer::from_duration(Duration::from_millis(16)),
                 move |_, _, app| {
-                    if app.panel_epoch == frame_epoch {
+                    if app.panel.epoch == frame_epoch {
                         let indices: Vec<_> = app
                             .surfaces
                             .iter()
@@ -1127,7 +1132,7 @@ impl App {
         Ok(())
     }
     pub(super) fn panel_ui(&mut self, event: UiEvent) {
-        if self.panel_resuming
+        if self.panel.resuming
             && (matches!(&event, UiEvent::Worker(packet) if packet.has_error() || packet.resume_failed())
                 || matches!(
                     &event,
@@ -1135,13 +1140,14 @@ impl App {
                 ))
         {
             let output = self
-                .panel_output
+                .panel
+                .output
                 .as_ref()
                 .and_then(|output| self.output.info(output))
                 .and_then(|info| info.name);
-            let open = self.panel_target;
+            let open = self.panel.target;
             // A rejected resume must never expose the source's old current scene.
-            drop(self.panel_runtime.take());
+            drop(self.panel.runtime.take());
             self.release_panel();
             if let Err(error) = self.start_panel(output.as_deref(), open) {
                 self.fail(error);
@@ -1150,7 +1156,7 @@ impl App {
         }
         // B0345: a dead worker never sends another scene or mirror, so its open panel and
         // dismiss catcher would swallow input forever. Tear down without asking it anything.
-        if self.panel_runtime.as_ref().is_some_and(|r| !r.alive()) {
+        if self.panel.runtime.as_ref().is_some_and(|r| !r.alive()) {
             let error = match &event {
                 UiEvent::Worker(packet) => packet.error(),
                 UiEvent::Fatal(error) => Some(error.as_str()),
@@ -1158,31 +1164,31 @@ impl App {
             };
             eprintln!(
                 "PANEL_FAILED name={} error={}",
-                self.panel_name.as_deref().unwrap_or("-"),
+                self.panel.name.as_deref().unwrap_or("-"),
                 error.unwrap_or("dead")
             );
             // Taken first, so release_panel cannot park it as a warm source.
-            drop(self.panel_runtime.take());
-            if self.panel_target && self.pearl.is_none() {
+            drop(self.panel.runtime.take());
+            if self.panel.target && self.panel.pearl.is_none() {
                 self.notify_panel_owner(UiEvent::PanelDismissed);
-                self.panel_target = false;
+                self.panel.target = false;
                 self.edges_panel_changed(true);
             }
             self.release_panel();
             return;
         }
         if matches!(&event, UiEvent::Worker(packet) if packet.resumed()) {
-            self.panel_resuming = false;
+            self.panel.resuming = false;
         }
         let closing_event = matches!(&event, UiEvent::PanelVisibility(false));
         let _busy = bead_core::profile::Busy::named(|| {
             format!("panel_ui:{}", bead_core::profile::variant_name(&event)).into()
         });
-        if self.panel_runtime.is_none() || self.companion.is_none() {
+        if self.panel.runtime.is_none() || self.panel.companion.is_none() {
             return;
         }
         if let UiEvent::PanelVisibility(open) = &event {
-            self.panel_close_heard = !open;
+            self.panel.close_heard = !open;
         }
         let (bar, panel, content, kind, keyboard) = (
             self.options.bar,
@@ -1191,9 +1197,9 @@ impl App {
             self.options.renderer,
             self.options.keyboard_focus,
         );
-        std::mem::swap(&mut self.runtime, &mut self.panel_runtime);
+        std::mem::swap(&mut self.runtime, &mut self.panel.runtime);
         {
-            let (scene, renderer, effective) = self.companion.as_mut().unwrap();
+            let (scene, renderer, effective) = self.panel.companion.as_mut().unwrap();
             std::mem::swap(&mut self.scene, scene);
             std::mem::swap(&mut self.renderer, renderer);
             self.options.renderer = *effective;
@@ -1206,11 +1212,7 @@ impl App {
         self.options.bar = false;
         self.options.panel = true;
         self.options.content_size = true;
-        self.options.keyboard_focus = self
-            .options
-            .panel_spec
-            .as_ref()
-            .is_some_and(|s| s.keyboard_focus);
+        self.options.keyboard_focus = self.panel.spec.as_ref().is_some_and(|s| s.keyboard_focus);
         let changed = self.ui_inner(event);
         self.options.bar = bar;
         self.options.panel = panel;
@@ -1218,24 +1220,24 @@ impl App {
         self.options.renderer = kind;
         self.options.keyboard_focus = keyboard;
         self.processing_panel = false;
-        std::mem::swap(&mut self.runtime, &mut self.panel_runtime);
+        std::mem::swap(&mut self.runtime, &mut self.panel.runtime);
         {
-            let (scene, renderer, _) = self.companion.as_mut().unwrap();
+            let (scene, renderer, _) = self.panel.companion.as_mut().unwrap();
             std::mem::swap(&mut self.scene, scene);
             std::mem::swap(&mut self.renderer, renderer);
         }
-        if self.pearl.is_none() {
+        if self.panel.pearl.is_none() {
             self.settle_edge_exit();
         }
-        if self.panel_resuming || (!changed && !force_draw) {
+        if self.panel.resuming || (!changed && !force_draw) {
             return;
         }
         if changed
             && !closing_event
-            && !self.panel_target
+            && !self.panel.target
             && self
-                .options
-                .panel_spec
+                .panel
+                .spec
                 .as_ref()
                 .is_some_and(|spec| spec.retain_when_closed)
             && self.panel_snapshot_ready()
@@ -1264,34 +1266,35 @@ impl App {
     /// The first real scene of a panel has arrived: its reveal restarts from closed, never from a blank fallback's pose (unless a same-id fallback motion is already drawing).
     pub(super) fn panel_content_ready(&mut self) {
         bead_core::profile::trace("panel_content_ready", String::new);
-        self.panel_ready = true;
+        self.panel.ready = true;
         let reveal = self
-            .options
-            .panel_spec
+            .panel
+            .spec
             .as_ref()
             .and_then(|spec| spec.fallback.motion.as_ref())
             .filter(|m| m.reveal)
-            .map(|m| (m.id.clone(), m.transition(self.panel_target)));
+            .map(|m| (m.id.clone(), m.transition(self.panel.target)));
         // B0498: a fallback motion with the content's id that has drawn a frame keeps its clock and
         // progress (`open_to` to the same end keeps it): the content continues the slide, no replay.
         let kept = reveal.as_ref().is_some_and(|(id, _)| {
-            self.panel_animations.drawn(id)
+            self.panel.animations.drawn(id)
                 && self.scene.motion.as_ref().is_some_and(|m| m.id == *id)
         });
         if !kept {
-            self.panel_animations = Default::default();
+            self.panel.animations = Default::default();
         }
         if let Some((id, (duration, curve))) = reveal {
             let now = self.started.elapsed().as_secs_f64();
-            self.panel_animations
-                .open_to(&id, self.panel_target, now, duration, curve);
+            self.panel
+                .animations
+                .open_to(&id, self.panel.target, now, duration, curve);
         }
     }
     /// B0390: one short-lived thread bakes the companion's fallback as the panel's worker would
     /// (same scales and presenter policy), so its first draw adopts the rasters instead of
     /// building them on the main thread. The worker's first scene, if sooner, replaces it.
     fn bake_panel_fallback(&self) -> Result<(), String> {
-        let Some((scene, _, _)) = &self.companion else {
+        let Some((scene, _, _)) = &self.panel.companion else {
             return Ok(());
         };
         let scene = scene.clone();
@@ -1300,7 +1303,7 @@ impl App {
         // at once (and adopts any frame), so it takes the worker's configured policy.
         #[cfg(feature = "native-gl")]
         let gl = self.gl.is_some()
-            && self.options.companion.as_ref().map(|(_, kind)| *kind)
+            && self.panel.option_companion.as_ref().map(|(_, kind)| *kind)
                 == Some(RendererKind::FemtovgGl);
         #[cfg(not(feature = "native-gl"))]
         let gl = false;
@@ -1309,7 +1312,7 @@ impl App {
         } else {
             bead_render::tree::ImagePolicy::Dense
         };
-        let (token, started) = ((self.panel_epoch, self.panel_close_epoch), Instant::now());
+        let (token, started) = ((self.panel.epoch, self.panel.close_epoch), Instant::now());
         let (sender, receiver) = calloop::channel::channel();
         self.loop_handle
             .insert_source(receiver, move |event, _, app| {
@@ -1338,16 +1341,17 @@ impl App {
     ) {
         let current = baked_fallback_current(
             token,
-            (self.panel_epoch, self.panel_close_epoch),
-            self.panel_target,
-            self.panel_ready,
+            (self.panel.epoch, self.panel.close_epoch),
+            self.panel.target,
+            self.panel.ready,
         );
         bead_core::vprintln!(
             "PANEL_FALLBACK_BAKED current={current} wall_ms={:.1} error={}",
             started.elapsed().as_secs_f64() * 1e3,
             baked.as_ref().err().map_or("-", String::as_str)
         );
-        let (true, Ok(prepared), Some((scene, _, _))) = (current, baked, self.companion.as_mut())
+        let (true, Ok(prepared), Some((scene, _, _))) =
+            (current, baked, self.panel.companion.as_mut())
         else {
             return;
         };
@@ -1357,8 +1361,8 @@ impl App {
             let timer =
                 self.loop_handle
                     .insert_source(Timer::from_duration(wait), move |_, _, app| {
-                        let now = (app.panel_epoch, app.panel_close_epoch);
-                        if baked_fallback_current(token, now, app.panel_target, app.panel_ready) {
+                        let now = (app.panel.epoch, app.panel.close_epoch);
+                        if baked_fallback_current(token, now, app.panel.target, app.panel.ready) {
                             app.show_panel_fallback();
                         }
                         TimeoutAction::Drop
@@ -1371,7 +1375,7 @@ impl App {
         self.show_panel_fallback();
     }
     fn show_panel_fallback(&mut self) {
-        self.panel_fallback_ready = true;
+        self.panel.fallback_ready = true;
         if let Err(error) = self.sync_all_decorations() {
             self.fail(error);
             return;
@@ -1391,28 +1395,28 @@ impl App {
     pub(super) fn close_panel(&mut self) {
         let _busy = bead_core::profile::Busy::new("close_panel");
         bead_core::profile::trace("close_panel", || {
-            format!("name={}", self.panel_name.as_deref().unwrap_or("-"))
+            format!("name={}", self.panel.name.as_deref().unwrap_or("-"))
         });
-        if self.panel_runtime.is_none() {
+        if self.panel.runtime.is_none() {
             return;
         }
         // A pearl has no edge to slide back to: it simply goes.
-        if self.pearl.is_some() {
+        if self.panel.pearl.is_some() {
             self.release_panel();
             return;
         }
         // Prepared native targets are created only when a docked drag starts;
         // closing the resident panel always retires that target and reservation.
         self.cancel_prepared_native();
-        self.reserved_pearl_id = None;
-        self.prewarm_attempted = false;
+        self.panel.reserved_pearl_id = None;
+        self.panel.prewarm_attempted = false;
         self.notify_panel_owner(UiEvent::PanelDismissed);
-        self.panel_target = false;
-        self.panel_open = None;
+        self.panel.target = false;
+        self.panel.open = None;
         self.edges_panel_changed(true);
         if self
-            .options
-            .panel_spec
+            .panel
+            .spec
             .as_ref()
             .is_some_and(|spec| spec.retain_when_closed)
         {
@@ -1422,7 +1426,7 @@ impl App {
                 self.fail(error);
             }
         } else {
-            drop(self.dismiss.take());
+            drop(self.panel.dismiss.take());
         }
         // Release the seat before waiting for a worker/animation frame. Closed
         // workers remain alive and may publish new models during keep-alive.
@@ -1449,31 +1453,31 @@ impl App {
         if let Err(error) = self.sync_all_decorations() {
             self.fail(error);
         }
-        self.panel_close_epoch = self.panel_close_epoch.wrapping_add(1);
-        let token = self.panel_close_epoch;
-        if let Some((scene, _, _)) = &mut self.companion
+        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        let token = self.panel.close_epoch;
+        if let Some((scene, _, _)) = &mut self.panel.companion
             && let Some(motion) = &mut scene.motion
         {
             motion.open = false;
         }
         // The panel's planes sync and settle first, so a parked worker's last bake is at rest.
-        self.settle_scroll(&scroll::Target::Panel(self.panel_epoch));
+        self.settle_scroll(&scroll::Target::Panel(self.panel.epoch));
         self.panel_ui(UiEvent::PanelVisibility(false));
         if self
-            .options
-            .panel_spec
+            .panel
+            .spec
             .as_ref()
             .is_some_and(|spec| spec.retain_when_closed)
         {
-            let epoch = self.panel_epoch;
+            let epoch = self.panel.epoch;
             if let Err(error) = self.loop_handle.insert_source(
                 // Finish the retained-panel CPU snapshot before the two-second
                 // post-close idle boundary; layer/view release keeps its own timer.
                 Timer::from_duration(Duration::from_millis(1500)),
                 move |_, _, app| {
-                    if app.panel_target
-                        || app.panel_epoch != epoch
-                        || app.panel_close_epoch != token
+                    if app.panel.target
+                        || app.panel.epoch != epoch
+                        || app.panel.close_epoch != token
                     {
                         return TimeoutAction::Drop;
                     }
@@ -1500,11 +1504,11 @@ impl App {
             return; // B0512: a parked app keeps its closed panel built, with nothing armed.
         }
         let qh = self.qh.clone();
-        let epoch = self.panel_epoch;
+        let epoch = self.panel.epoch;
         if let Err(e) = self.loop_handle.insert_source(
             Timer::from_duration(PANEL_KEEP_ALIVE),
             move |_, _, app| {
-                if !app.panel_target && app.panel_epoch == epoch && app.panel_close_epoch == token {
+                if !app.panel.target && app.panel.epoch == epoch && app.panel.close_epoch == token {
                     app.release_panel();
                     for i in 0..app.surfaces.len() {
                         app.draw(i, &qh);
@@ -1531,21 +1535,21 @@ impl App {
     fn panel_parks_early(&self) -> bool {
         parks_early(
             self.options.warm_source_budget,
-            !self.panel_target,
-            self.pearl.is_some(),
+            !self.panel.target,
+            self.panel.pearl.is_some(),
             self.options.app.is_some(),
-            self.options
-                .panel_spec
+            self.panel
+                .spec
                 .as_ref()
                 .is_some_and(|spec| spec.retain_when_closed),
-        ) && self.panel_name.is_some()
+        ) && self.panel.name.is_some()
     }
     /// B0392: a settled close (its surface unmapped) parks the panel PANEL_PARK_GRACE later,
     /// once its worker is dormant and fits the budget; until then the keep-alive still applies.
     /// B0456: tell the resident source its slide completed, once per slide.
     pub(super) fn panel_slide_finished(&mut self, open: bool) {
-        if let Some(source) = self.panel_runtime.as_deref_mut() {
-            report_slide(&mut self.panel_slide_reported, open, |o| {
+        if let Some(source) = self.panel.runtime.as_deref_mut() {
+            report_slide(&mut self.panel.slide_reported, open, |o| {
                 source.slide_finished(o)
             });
         }
@@ -1554,27 +1558,29 @@ impl App {
         self.panel_slide_finished(false);
         if !self.panel_parks_early()
             || !self
-                .panel_runtime
+                .panel
+                .runtime
                 .as_ref()
                 .is_some_and(|source| source.warm_retained_bytes().is_some())
         {
             return;
         }
-        let (epoch, token) = (self.panel_epoch, self.panel_close_epoch);
+        let (epoch, token) = (self.panel.epoch, self.panel.close_epoch);
         if let Err(error) = self.loop_handle.insert_source(
             Timer::from_duration(PANEL_PARK_GRACE),
             move |_, _, app| {
-                if app.panel_epoch != epoch
-                    || app.panel_close_epoch != token
+                if app.panel.epoch != epoch
+                    || app.panel.close_epoch != token
                     || !app.panel_parks_early()
                 {
                     return TimeoutAction::Drop;
                 }
                 let budget = app.options.warm_source_budget;
                 if !app
-                    .panel_name
+                    .panel
+                    .name
                     .as_ref()
-                    .zip(app.panel_runtime.as_ref())
+                    .zip(app.panel.runtime.as_ref())
                     .is_some_and(|(name, source)| {
                         warm::charge(source.as_ref(), name.len(), budget).is_some()
                     })
@@ -1617,24 +1623,25 @@ impl App {
         }
     }
     fn release_panel_body(&mut self, check_app_lifetime: bool) {
-        let closed = !self.panel_target;
+        let closed = !self.panel.target;
         self.clear_promotion_pending();
-        self.panel_cover = None;
-        self.panel_dock_transition = None;
+        self.panel.cover = None;
+        self.panel.dock_transition = None;
         self.cancel_prepared_native();
-        self.reserved_pearl_id = None;
-        self.prewarm_attempted = false;
-        self.panel_gpu_suspended = false;
-        self.panel_fallback_ready = false;
+        self.panel.reserved_pearl_id = None;
+        self.panel.prewarm_attempted = false;
+        self.panel.gpu_suspended = false;
+        self.panel.fallback_ready = false;
         #[cfg(feature = "native-gl")]
         {
-            self.panel_gl_prewarm_error = None;
-            self.panel_cpu_cached = false;
+            self.panel.gl_prewarm_error = None;
+            self.panel.cpu_cached = false;
         }
         // Trace probes are weak: observing retirement must not extend raster lifetime.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let retired_images = self.options.trace_state.then(|| {
-            self.companion
+            self.panel
+                .companion
                 .as_ref()
                 .into_iter()
                 .flat_map(|(scene, _, _)| scene.prepared.values())
@@ -1644,53 +1651,53 @@ impl App {
                 .map(|raster| std::sync::Arc::downgrade(&raster.pixels))
                 .collect::<Vec<_>>()
         });
-        if self.pearl.is_none()
-            && let Some(output) = self.panel_output.clone()
+        if self.panel.pearl.is_none()
+            && let Some(output) = self.panel.output.clone()
         {
             self.primary_idle(&output, true);
         }
-        let retired_panel_epoch = self.panel_epoch;
-        self.panel_target = false;
-        self.panel_open = None;
-        self.panel_ambient = false;
-        self.panel_center = None;
-        self.panel_anchor = None;
-        self.cancel_scroll(&scroll::Target::Panel(self.panel_epoch));
-        self.panel_epoch = self.next_epoch();
-        drop(self.dismiss.take());
-        if let Some(source) = self.panel_runtime.take() {
+        let retired_panel_epoch = self.panel.epoch;
+        self.panel.target = false;
+        self.panel.open = None;
+        self.panel.ambient = false;
+        self.panel.center = None;
+        self.panel.anchor = None;
+        self.cancel_scroll(&scroll::Target::Panel(self.panel.epoch));
+        self.panel.epoch = self.next_epoch();
+        drop(self.panel.dismiss.take());
+        if let Some(source) = self.panel.runtime.take() {
             // Open releases cold-retire: only an acknowledged closed source may preserve
             // interaction state. Worker readiness fences its close (a view switch, B0409,
             // releases its open view as closed).
             // B0405: a prepared panel never shown hears its close first, so its leases drop.
             if check_app_lifetime
                 && closed
-                && self.pearl.is_none()
+                && self.panel.pearl.is_none()
                 && self.options.app.is_none()
-                && let Some(name) = self.panel_name.clone()
+                && let Some(name) = self.panel.name.clone()
                 && self.warm_sources.park_closed(
                     false,
                     name,
                     retired_panel_epoch,
                     source,
                     self.options.warm_source_budget,
-                    self.panel_close_heard,
+                    self.panel.close_heard,
                 )
             {
                 self.expire_closing_panel(retired_panel_epoch);
             }
             self.warm_sources
-                .set_extent(false, retired_panel_epoch, self.panel_open_extent);
+                .set_extent(false, retired_panel_epoch, self.panel.open_extent);
         }
-        self.panel_resuming = false;
+        self.panel.resuming = false;
         #[cfg(feature = "native-gl")]
-        if let Err(error) = self.with_kept_gl_context(|app| drop(app.companion.take())) {
+        if let Err(error) = self.with_kept_gl_context(|app| drop(app.panel.companion.take())) {
             self.fail(error);
         }
         #[cfg(not(feature = "native-gl"))]
-        drop(self.companion.take());
-        self.panel_animations = Default::default();
-        self.options.companion = None;
+        drop(self.panel.companion.take());
+        self.panel.animations = Default::default();
+        self.panel.option_companion = None;
         if self.options.report.is_some() {
             self.report_surfaces.extend(
                 self.surfaces
@@ -1704,7 +1711,7 @@ impl App {
         // The last companion update must not remain the active accessibility
         // tree after its worker and surface retire. Restore this output's
         // primary tree even when the bar has no pending visual update.
-        let primary_tree = self.panel_output.as_ref().and_then(|output| {
+        let primary_tree = self.panel.output.as_ref().and_then(|output| {
             let id = self.output_id(output);
             let source = if self.options.primary_factory.is_none()
                 || self.active_output.as_ref() == Some(&id)
@@ -1723,9 +1730,9 @@ impl App {
             }
             bridge.update(tree);
         }
-        self.panel_output = None;
-        self.companion_policy = Default::default();
-        self.release_timer = false;
+        self.panel.output = None;
+        self.panel.policy = Default::default();
+        self.panel.release_timer = false;
         self.wallpaper_panel_released(retired_panel_epoch);
         #[cfg(feature = "native-gl")]
         if !self.has_gl_surfaces()
@@ -1755,11 +1762,11 @@ impl App {
         // own retired rasters. Let that queue drain before the final trim.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
-            let epoch = self.panel_epoch;
+            let epoch = self.panel.epoch;
             if let Err(error) = self.loop_handle.insert_source(
                 Timer::from_duration(Duration::from_millis(100)),
                 move |_, _, app| {
-                    if app.panel_epoch == epoch && app.panel_runtime.is_none() && !app.panel_target
+                    if app.panel.epoch == epoch && app.panel.runtime.is_none() && !app.panel.target
                     {
                         unsafe {
                             libc::malloc_trim(0);
@@ -1794,7 +1801,7 @@ impl App {
     }
     pub(super) fn stop_app_if_idle(&mut self) {
         let another_panel_open =
-            self.panel_runtime.is_some() || self.slots.iter().any(|group| group.alive());
+            self.panel.runtime.is_some() || self.slots.iter().any(|group| group.alive());
         if should_stop_app_after_panel_release(
             self.options.app.is_some(),
             self.options.app_parked,
@@ -1826,15 +1833,16 @@ impl Drop for Dismiss {
 }
 impl App {
     pub(super) fn set_dismiss_enabled(&mut self, enabled: bool) -> Result<(), String> {
-        let Some(output) = self.dismiss.as_ref().map(|d| d.output.clone()) else {
+        let Some(output) = self.panel.dismiss.as_ref().map(|d| d.output.clone()) else {
             return Ok(());
         };
         let size = self
+            .panel
             .dismiss
             .as_ref()
             .and_then(|d| d.size)
             .or_else(|| self.output.info(&output).and_then(|info| info.logical_size));
-        let enabled = enabled && self.pearl.is_none() && !self.options.test_passive;
+        let enabled = enabled && self.panel.pearl.is_none() && !self.options.test_passive;
         // Panel events run with `options.bar` cleared; their panel is still hosted by the bar, whose
         // strip must stay outside the dismissal catcher so other bar controls keep receiving input.
         let bar_hosted = self.options.bar || self.processing_panel;
@@ -1875,8 +1883,9 @@ impl App {
                 .as_ref()
                 .filter(|c| {
                     c.edge_hover_allowed(
-                        self.panel_target
-                            .then_some(self.panel_name.as_deref())
+                        self.panel
+                            .target
+                            .then_some(self.panel.name.as_deref())
                             .flatten(),
                     )
                 })
@@ -1903,7 +1912,7 @@ impl App {
         } else {
             Vec::new()
         };
-        let dismiss = self.dismiss.as_mut().unwrap();
+        let dismiss = self.panel.dismiss.as_mut().unwrap();
         if dismiss.enabled == enabled && dismiss.bounds == bounds && dismiss.holes == holes {
             return Ok(());
         }
@@ -1936,12 +1945,7 @@ impl App {
         let layer = self.layers.create_layer_surface(
             &self.qh,
             surface,
-            if self
-                .options
-                .panel_spec
-                .as_ref()
-                .is_some_and(|spec| spec.overlay)
-            {
+            if self.panel.spec.as_ref().is_some_and(|spec| spec.overlay) {
                 Layer::Overlay
             } else {
                 Layer::Top
@@ -1961,7 +1965,7 @@ impl App {
             .map_err(|e| e.to_string())?;
         bytes.fill(0);
         layer.commit();
-        self.dismiss = Some(Dismiss {
+        self.panel.dismiss = Some(Dismiss {
             enabled: false,
             output: output.clone(),
             size: None,

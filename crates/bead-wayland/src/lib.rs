@@ -20,6 +20,7 @@ mod layer_promote;
 mod layer_promote_protocol;
 mod layer_role;
 mod panel;
+mod panel_state;
 mod panels;
 mod pointer_motion;
 pub use edges::{
@@ -49,6 +50,7 @@ mod window;
 pub use overlay::Overlays;
 /// A stepped node: id, clipped bounds and its `scroll_steps` spec.
 pub type StepRegion = (String, Rect, bead_render::ScrollSteps);
+use panel_state::PanelState;
 use runtime::App;
 pub use runtime::run_runtime;
 pub(crate) use runtime::{output_event_is_current, output_scope_matches};

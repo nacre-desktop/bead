@@ -245,84 +245,29 @@ fn same_output(anchor: pearl::Rect, rect: pearl::Rect, monitors: &[Monitor]) -> 
     of(anchor).is_some() && of(anchor) == of(rect)
 }
 
-/// The resident-panel state, as one movable unit.
+/// A pearl slot: its panel's whole state and its companion surfaces.
 pub(crate) struct Group {
-    runtime: Option<Box<dyn SceneSource>>,
-    epoch: u64,
-    name: Option<String>,
-    center: Option<f32>,
-    anchor: Option<PanelAnchor>,
-    canvas_owner: Option<u64>,
-    close_epoch: u64,
-    cover: Option<(u64, Vec<Surface>)>,
-    dock_transition: Option<DockTransition>,
-    reload_pending: bool,
-    resuming: bool,
-    target: bool,
-    output: Option<wl_output::WlOutput>,
-    companion: Option<(Scene, Box<dyn Renderer>, RendererKind)>,
-    animations: bead_core::animation::Animations,
-    policy: policy::Policy,
-    dismiss: Option<panel::Dismiss>,
-    ui_serial: u64,
-    open_extent: Option<(u32, u32)>,
-    spec: Option<PanelSpec>,
-    option_companion: Option<(Scene, RendererKind)>,
-    lazy_gl: bool,
-    release_timer: bool,
-    pub(crate) info: Option<Info>,
-    reserved_pearl_id: Option<u32>,
-    prewarm_attempted: bool,
-    promotion_pending: bool,
-    /// The panel's lip tab: a subsurface of this group's panel, so it travels with it.
-    tab: Option<edges::LipTab>,
+    panel: PanelState,
     surfaces: Vec<Surface>,
 }
 impl Group {
     fn empty(epoch: u64, name: Option<String>, spec: Option<PanelSpec>) -> Self {
         Self {
-            runtime: None,
-            epoch,
-            name,
-            center: None,
-            anchor: None,
-            canvas_owner: None,
-            close_epoch: 0,
-            cover: None,
-            dock_transition: None,
-            reload_pending: false,
-            resuming: false,
-            target: false,
-            output: None,
-            companion: None,
-            animations: Default::default(),
-            policy: Default::default(),
-            dismiss: None,
-            ui_serial: 0,
-            open_extent: None,
-            spec,
-            option_companion: None,
-            lazy_gl: false,
-            release_timer: false,
-            info: None,
-            reserved_pearl_id: None,
-            prewarm_attempted: false,
-            promotion_pending: false,
-            tab: None,
+            panel: PanelState::empty(epoch, name, spec),
             surfaces: Vec::new(),
         }
     }
     pub(crate) fn id(&self) -> Option<u32> {
-        self.info.map(|i| i.id)
+        self.panel.pearl.map(|i| i.id)
     }
     pub(crate) fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
         self.surfaces.iter().any(|s| s.owns_surface(surface))
     }
     pub(crate) fn key_repeat(&self) -> Option<bead_render::KeyRepeat> {
-        self.companion.as_ref()?.0.key_repeat
+        self.panel.companion.as_ref()?.0.key_repeat
     }
     pub(crate) fn alive(&self) -> bool {
-        self.runtime.is_some() && !self.surfaces.is_empty()
+        self.panel.runtime.is_some() && !self.surfaces.is_empty()
     }
 }
 
@@ -349,6 +294,16 @@ pub(super) fn interpolate_dock_rect(
     )
 }
 
+/// Exchange the resident panel with a slot's: the whole `PanelState` in one swap, and the companion
+/// surfaces (the resident's `surfaces` also hold the bar's, which stay).
+fn swap_panel(panel: &mut PanelState, surfaces: &mut Vec<Surface>, g: &mut Group) {
+    std::mem::swap(panel, &mut g.panel);
+    let (mine, kept) = surfaces.drain(..).partition(|s| s.companion);
+    *surfaces = kept;
+    surfaces.append(&mut g.surfaces);
+    g.surfaces = mine;
+}
+
 /// A press that may become a drag, and the drag it became.
 pub(crate) struct Gesture {
     surface: wl_surface::WlSurface,
@@ -368,9 +323,9 @@ impl App {
         for group in self
             .slots
             .iter_mut()
-            .filter(|group| group.output.as_ref() == Some(output))
+            .filter(|group| group.panel.output.as_ref() == Some(output))
         {
-            if let Some(source) = &mut group.runtime {
+            if let Some(source) = &mut group.panel.runtime {
                 source.frame_interval(interval);
             }
         }
@@ -380,12 +335,12 @@ impl App {
     fn retained_surfaces(&self) -> impl Iterator<Item = &Surface> {
         self.surfaces
             .iter()
-            .chain(self.panel_cover.iter().flat_map(|(_, surfaces)| surfaces))
+            .chain(self.panel.cover.iter().flat_map(|(_, surfaces)| surfaces))
             .chain(self.slots.iter().flat_map(|group| {
                 group
                     .surfaces
                     .iter()
-                    .chain(group.cover.iter().flat_map(|(_, surfaces)| surfaces))
+                    .chain(group.panel.cover.iter().flat_map(|(_, surfaces)| surfaces))
             }))
     }
     #[cfg(feature = "native-gl")]
@@ -399,7 +354,7 @@ impl App {
                     || s.prepared_native.as_ref().is_some_and(|p| p.gl.is_some())
             })
                 // B0334: a closed retained panel keeps its GL renderer, without a surface.
-                || rendering::keeps_gl_closed(self.companion.as_ref().map(|(_, _, kind)| *kind)),
+                || rendering::keeps_gl_closed(self.panel.companion.as_ref().map(|(_, _, kind)| *kind)),
             self.wallpaper_surfaces.iter().any(|s| s.fade.is_some()),
         )
     }
@@ -413,68 +368,25 @@ impl App {
         self.epoch_seq
     }
     fn swap_group(&mut self, g: &mut Group) {
-        use std::mem::swap;
-        swap(&mut self.panel_runtime, &mut g.runtime);
-        swap(&mut self.panel_epoch, &mut g.epoch);
-        swap(&mut self.panel_name, &mut g.name);
-        swap(&mut self.panel_center, &mut g.center);
-        swap(&mut self.panel_anchor, &mut g.anchor);
-        swap(&mut self.panel_canvas_owner, &mut g.canvas_owner);
-        swap(&mut self.panel_close_epoch, &mut g.close_epoch);
-        swap(&mut self.panel_cover, &mut g.cover);
-        swap(&mut self.panel_dock_transition, &mut g.dock_transition);
-        swap(&mut self.panel_reload_pending, &mut g.reload_pending);
-        swap(&mut self.panel_resuming, &mut g.resuming);
-        swap(&mut self.panel_target, &mut g.target);
-        swap(&mut self.panel_output, &mut g.output);
-        swap(&mut self.companion, &mut g.companion);
-        swap(&mut self.panel_animations, &mut g.animations);
-        swap(&mut self.companion_policy, &mut g.policy);
-        swap(&mut self.dismiss, &mut g.dismiss);
-        swap(&mut self.panel_ui_serial, &mut g.ui_serial);
-        swap(&mut self.panel_open_extent, &mut g.open_extent);
-        swap(&mut self.options.panel_spec, &mut g.spec);
-        swap(&mut self.options.companion, &mut g.option_companion);
-        swap(&mut self.options.lazy_gl, &mut g.lazy_gl);
-        swap(&mut self.release_timer, &mut g.release_timer);
-        swap(&mut self.pearl, &mut g.info);
-        swap(&mut self.reserved_pearl_id, &mut g.reserved_pearl_id);
-        swap(&mut self.prewarm_attempted, &mut g.prewarm_attempted);
-        swap(&mut self.promotion_pending, &mut g.promotion_pending);
-        swap(&mut self.edge.tab, &mut g.tab);
-        let mine: Vec<Surface> = {
-            let mut kept = Vec::new();
-            let mut out = Vec::new();
-            for s in self.surfaces.drain(..) {
-                if s.companion {
-                    out.push(s)
-                } else {
-                    kept.push(s)
-                }
-            }
-            self.surfaces = kept;
-            out
-        };
-        self.surfaces.append(&mut g.surfaces);
-        g.surfaces = mine;
+        swap_panel(&mut self.panel, &mut self.surfaces, g);
     }
 
     pub(super) fn dock_transition_progress(&self, now: f64) -> Option<f32> {
-        let transition = self.panel_dock_transition.as_ref()?;
+        let transition = self.panel.dock_transition.as_ref()?;
         if !transition.started {
             return Some(0.);
         }
         Some(
             self.animations
                 .value(&transition.animation_id, now)
-                .or_else(|| self.panel_animations.value(&transition.animation_id, now))
+                .or_else(|| self.panel.animations.value(&transition.animation_id, now))
                 .map_or(1., |(progress, _)| progress),
         )
     }
 
     /// Start the shell-selected easing after the destination's first content frame.
     pub(super) fn start_dock_transition_after_commit(&mut self) {
-        let Some(transition) = self.panel_dock_transition.as_mut() else {
+        let Some(transition) = self.panel.dock_transition.as_mut() else {
             return;
         };
         if transition.started {
@@ -482,6 +394,7 @@ impl App {
         }
         let now = self.started.elapsed().as_secs_f64();
         if let Some(motion) = self
+            .panel
             .companion
             .as_ref()
             .and_then(|(scene, _, _)| scene.motion.as_ref())
@@ -510,7 +423,7 @@ impl App {
             .and_then(|p| p.resolve(None).ok())
         {
             Some((name, spec)) => (Some(name.to_owned()), Some(spec.clone())),
-            None => (self.panel_name.clone(), self.options.panel_spec.clone()),
+            None => (self.panel.name.clone(), self.panel.spec.clone()),
         };
         let mut spec = spec;
         if let Some(spec) = &mut spec {
@@ -521,12 +434,12 @@ impl App {
     /// Run `f` with a slot's panel in place of the resident one. A slot whose panel
     /// was released, or whose surfaces are gone, is dropped afterwards.
     pub(super) fn in_slot<R>(&mut self, id: u32, f: impl FnOnce(&mut App) -> R) -> Option<R> {
-        if self.pearl.is_some_and(|i| i.id == id) {
+        if self.panel.pearl.is_some_and(|i| i.id == id) {
             return Some(f(self));
         }
         let at = self.slots.iter().position(|g| g.id() == Some(id))?;
         let mut g = self.slots.remove(at);
-        let previous_output = g.output.clone();
+        let previous_output = g.panel.output.clone();
         let lifetime_was_deferred = self.app_lifetime_deferred;
         self.app_lifetime_deferred = true;
         self.swap_group(&mut g);
@@ -535,11 +448,11 @@ impl App {
         if g.alive() {
             self.slots.insert(at.min(self.slots.len()), g);
         } else {
-            let was_pearl = g.info.is_some_and(|i| i.kind == Kind::Pearl);
-            let output = g.output.clone().or(previous_output);
+            let was_pearl = g.panel.pearl.is_some_and(|i| i.kind == Kind::Pearl);
+            let output = g.panel.output.clone().or(previous_output);
             drop(g);
             if was_pearl {
-                if self.panel_runtime.is_none()
+                if self.panel.runtime.is_none()
                     && !self.slots.iter().any(|slot| slot.is_pearl())
                     && let Some(output) = output
                 {
@@ -566,13 +479,13 @@ impl App {
     }
     /// Run `f` against the panel a worker epoch belongs to.
     pub(super) fn with_epoch<R>(&mut self, epoch: u64, f: impl FnOnce(&mut App) -> R) -> Option<R> {
-        if self.panel_epoch == epoch && self.panel_runtime.is_some() {
+        if self.panel.epoch == epoch && self.panel.runtime.is_some() {
             Some(f(self))
         } else {
             let id = self
                 .slots
                 .iter()
-                .find(|g| g.epoch == epoch)
+                .find(|g| g.panel.epoch == epoch)
                 .and_then(|g| g.id())?;
             self.in_slot(id, f)
         }
@@ -649,14 +562,15 @@ impl App {
     fn surface_origin_global(&self, surface: &Surface) -> (f64, f64) {
         let (ox, oy) = self.output_origin(&surface.output);
         let (x, y) = self
+            .panel
             .companion
             .as_ref()
             .map(|(scene, _, _)| {
-                if let Some(info) = &self.pearl {
+                if let Some(info) = &self.panel.pearl {
                     self.pearl_margins(&surface.output, scene, info.rect)
                 } else {
-                    self.options
-                        .panel_spec
+                    self.panel
+                        .spec
                         .as_ref()
                         .and_then(|s| s.position.as_ref())
                         .zip(
@@ -665,7 +579,7 @@ impl App {
                                 .and_then(|i| i.logical_size),
                         )
                         .map_or((0, 0), |(position, size)| {
-                            position(scene, self.panel_center, size)
+                            position(scene, self.panel.center, size)
                         })
                 }
             })
@@ -675,7 +589,7 @@ impl App {
     /// The visible body of the resident (docked) panel in global coordinates.
     fn resident_body(&self) -> Option<(pearl::Rect, String)> {
         let surface = self.surfaces.iter().find(|s| s.companion)?;
-        let (scene, _, _) = self.companion.as_ref()?;
+        let (scene, _, _) = self.panel.companion.as_ref()?;
         let body = rendering::content_input_rect(scene)?;
         let (gx, gy) = self.surface_origin_global(surface);
         Some((
@@ -689,7 +603,8 @@ impl App {
         ))
     }
     fn resident_edge(&self) -> bead_core::Edge {
-        self.companion
+        self.panel
+            .companion
             .as_ref()
             .and_then(|(s, _, _)| s.motion.as_ref().map(|m| m.edge))
             .unwrap_or(self.options.edge)
@@ -728,8 +643,8 @@ impl App {
         {
             return Err("native pearls require xdg-shell".into());
         }
-        let name = self.panel_name.clone().unwrap_or_default();
-        if self.panel_runtime.is_none() || !self.panel_target || self.pearl.is_some() {
+        let name = self.panel.name.clone().unwrap_or_default();
+        if self.panel.runtime.is_none() || !self.panel.target || self.panel.pearl.is_some() {
             return Err("no open docked panel".into());
         }
         if self
@@ -744,7 +659,7 @@ impl App {
         if self.slots.iter().filter(|g| g.is_pearl()).count() >= max {
             return Err("too many pearls".into());
         }
-        let reserved_id = self.reserved_pearl_id.take();
+        let reserved_id = self.panel.reserved_pearl_id.take();
         let id = reserved_id.unwrap_or_else(|| {
             self.pearl_seq += 1;
             self.pearl_seq
@@ -752,8 +667,8 @@ impl App {
         let mut g = self.blank_group();
         self.swap_group(&mut g);
         // `g` now holds the panel; keep the admission identity through the lift.
-        g.reserved_pearl_id = Some(id);
-        g.info = Some(Info {
+        g.panel.reserved_pearl_id = Some(id);
+        g.panel.pearl = Some(Info {
             id,
             kind: Kind::Pearl,
             rect,
@@ -773,12 +688,16 @@ impl App {
     fn become_pearl(&mut self, native: bool) {
         // B0200: a pearl has no outside-dismiss catcher; destroy (unmap) its
         // full-output layer rather than leaving it mapped. Docking recreates it.
-        drop(self.dismiss.take());
+        drop(self.panel.dismiss.take());
+        // B0513: the hover exit is the resident's; the detached panel's own state must not dock back with it.
+        self.panel.hover_opened = None;
+        self.panel.exit = Default::default();
+        self.panel.body_hovered = false;
         self.panel_ui(UiEvent::PanelDetached(true));
         if native {
             match policy::command_promotion(
                 self.compositor_promotion_enabled(),
-                !self.promotion_pending && self.promotion_body_rect().is_some(),
+                !self.panel.promotion_pending && self.promotion_body_rect().is_some(),
             ) {
                 policy::CommandPromotion::Immediate => {
                     self.promote_layer_pearl(0, None);
@@ -787,7 +706,7 @@ impl App {
                     // Restored pearls have no mapped/ready source yet. Place
                     // the existing layer role without a buffer and promote it
                     // with its first content commit; never create an xdg target.
-                    self.promotion_pending = true;
+                    self.panel.promotion_pending = true;
                     self.reposition_companions(true);
                 }
                 policy::CommandPromotion::LegacyXdg if self.native_pearls_enabled() => {
@@ -804,7 +723,7 @@ impl App {
                 .surfaces
                 .iter()
                 .any(|surface| surface.prepared_native.is_some())
-            && !self.prewarm_attempted
+            && !self.panel.prewarm_attempted
             && let Err(error) = self.prepare_native_pearl()
         {
             eprintln!("PEARL_NATIVE_ERROR {error}");
@@ -814,7 +733,9 @@ impl App {
         }
     }
     fn native_pearls_enabled(&self) -> bool {
-        self.pearl.is_some_and(|info| info.kind == Kind::Pearl)
+        self.panel
+            .pearl
+            .is_some_and(|info| info.kind == Kind::Pearl)
             && self
                 .options
                 .pearls
@@ -832,7 +753,8 @@ impl App {
         if !surface.configured || !surface.ready || surface.frames == 0 {
             return None;
         }
-        self.companion
+        self.panel
+            .companion
             .as_ref()
             .and_then(|(scene, _, _)| rendering::content_input_rect(scene))
             .and_then(|body| {
@@ -840,7 +762,7 @@ impl App {
             })
     }
     pub(super) fn clear_promotion_pending(&mut self) {
-        self.promotion_pending = false;
+        self.panel.promotion_pending = false;
     }
     fn promote_layer_pearl(&mut self, button_serial: u32, seat: Option<&wl_seat::WlSeat>) {
         let Some(index) = self
@@ -852,6 +774,7 @@ impl App {
         };
         let size = (self.surfaces[index].width, self.surfaces[index].height);
         let Some(body) = self
+            .panel
             .companion
             .as_ref()
             .and_then(|(scene, _, _)| rendering::content_input_rect(scene))
@@ -885,15 +808,16 @@ impl App {
     /// Prepare a hidden native target after a valid drag press on this docked
     /// panel. The active layer remains the renderer and input surface.
     fn prewarm_drag_target(&mut self) {
-        if self.pearl.is_some()
+        if self.panel.pearl.is_some()
             || !self.pearls_on()
-            || !self.panel_target
-            || !self.panel_ready
+            || !self.panel.target
+            || !self.panel.ready
             || self
-                .panel_animations
+                .panel
+                .animations
                 .active(self.started.elapsed().as_secs_f64())
-            || self.panel_runtime.is_none()
-            || self.prewarm_attempted
+            || self.panel.runtime.is_none()
+            || self.panel.prewarm_attempted
             || !self
                 .surfaces
                 .iter()
@@ -901,7 +825,7 @@ impl App {
         {
             return;
         }
-        let Some((name, native)) = self.panel_name.as_deref().zip(
+        let Some((name, native)) = self.panel.name.as_deref().zip(
             self.options
                 .pearls
                 .as_ref()
@@ -924,10 +848,10 @@ impl App {
         {
             return;
         }
-        self.prewarm_attempted = true;
-        if self.reserved_pearl_id.is_none() {
+        self.panel.prewarm_attempted = true;
+        if self.panel.reserved_pearl_id.is_none() {
             self.pearl_seq = self.pearl_seq.wrapping_add(1).max(1);
-            self.reserved_pearl_id = Some(self.pearl_seq);
+            self.panel.reserved_pearl_id = Some(self.pearl_seq);
         }
         if let Err(error) = self.prepare_native_pearl() {
             eprintln!("PEARL_PREWARM_ERROR {error}");
@@ -938,8 +862,11 @@ impl App {
     /// renderer and input surface. The target stays transparent until release.
     fn prepare_native_pearl(&mut self) -> Result<(), String> {
         let (Some(id), Some(name), Some(native)) = (
-            self.pearl.map(|info| info.id).or(self.reserved_pearl_id),
-            self.panel_name.clone(),
+            self.panel
+                .pearl
+                .map(|info| info.id)
+                .or(self.panel.reserved_pearl_id),
+            self.panel.name.clone(),
             self.options
                 .pearls
                 .as_ref()
@@ -951,6 +878,7 @@ impl App {
             return Ok(());
         }
         let Some(anchor) = self
+            .panel
             .pearl
             .map(|info| info.rect)
             .or_else(|| self.resident_body().map(|(rect, _)| rect))
@@ -978,6 +906,7 @@ impl App {
                 None
             };
             let cpu_target = self
+                .panel
                 .companion
                 .as_ref()
                 .is_some_and(|(_, _, kind)| *kind == RendererKind::Cpu);
@@ -999,6 +928,7 @@ impl App {
                 true,
             ));
             let body = self
+                .panel
                 .companion
                 .as_ref()
                 .and_then(|(scene, _, _)| rendering::content_window_rect(scene));
@@ -1036,7 +966,7 @@ impl App {
                 anchor,
                 request: anchor,
                 id,
-                epoch: self.panel_epoch,
+                epoch: self.panel.epoch,
                 size_generation: 1,
                 source_size: (self.surfaces[i].width, self.surfaces[i].height),
                 scale120: self.surfaces[i].scale120,
@@ -1064,8 +994,8 @@ impl App {
         Ok(())
     }
     fn promote_native_pearl(&mut self) -> Result<(), String> {
-        let id = self.pearl.ok_or("no pearl to promote")?.id;
-        let name = self.panel_name.clone().ok_or("pearl has no view")?;
+        let id = self.panel.pearl.ok_or("no pearl to promote")?.id;
+        let name = self.panel.name.clone().ok_or("pearl has no view")?;
         let native = self
             .options
             .pearls
@@ -1073,6 +1003,7 @@ impl App {
             .and_then(|p| p.native.clone())
             .ok_or("native pearl options unavailable")?;
         if let Some([_, _, w, h]) = self
+            .panel
             .companion
             .as_ref()
             .and_then(|(scene, _, _)| rendering::content_window_rect(scene))
@@ -1116,7 +1047,7 @@ impl App {
                 true,
             ));
             window.set_min_size(Some((1, 1)));
-            if let Some((scene, _, _)) = &self.companion
+            if let Some((scene, _, _)) = &self.panel.companion
                 && let Some([x, y, w, h]) = rendering::content_window_rect(scene)
             {
                 smithay_client_toolkit::shell::xdg::XdgSurface::set_window_geometry(
@@ -1189,7 +1120,7 @@ impl App {
         if w <= 0 || h <= 0 {
             return;
         }
-        let Some(info) = self.pearl.filter(|info| info.kind == Kind::Pearl) else {
+        let Some(info) = self.panel.pearl.filter(|info| info.kind == Kind::Pearl) else {
             return;
         };
         let monitors = self.monitors();
@@ -1208,19 +1139,19 @@ impl App {
             &monitor.rect,
             &self.tuning(),
         );
-        self.pearl = Some(Info { rect, ..info });
+        self.panel.pearl = Some(Info { rect, ..info });
         if let Some(output) = self.output_named(&monitor.name) {
-            self.panel_output = Some(output.clone());
+            self.panel.output = Some(output.clone());
             for surface in self.surfaces.iter_mut().filter(|s| s.companion) {
                 surface.output = output.clone();
                 surface.output_name = monitor.name.clone();
             }
-            if let Some(source) = &mut self.panel_runtime
+            if let Some(source) = &mut self.panel.runtime
                 && source.viewport(monitor.rect.w as u32, monitor.rect.h as u32)
                 && let Some(sender) = &self.event_sender
             {
                 let _ = sender.send(UiEvent::Panel(
-                    self.panel_epoch,
+                    self.panel.epoch,
                     Box::new(UiEvent::Relayout),
                 ));
             }
@@ -1235,7 +1166,7 @@ impl App {
         }) {
             return false;
         }
-        let Some((scene, _, _)) = &self.companion else {
+        let Some((scene, _, _)) = &self.panel.companion else {
             return false;
         };
         let width = scene.bounds.w.ceil().max(1.) as u32;
@@ -1244,11 +1175,11 @@ impl App {
                 .ceil()
                 .max(1.) as u32;
         let body = rendering::content_window_rect(scene);
-        let previous = self.pearl.map(|info| info.rect);
+        let previous = self.panel.pearl.map(|info| info.rect);
         if let Some([_, _, w, h]) = body {
             self.bound_native_pearl_body(w, h);
         }
-        let mut changed = previous != self.pearl.map(|info| info.rect);
+        let mut changed = previous != self.panel.pearl.map(|info| info.rect);
         for surface in self.surfaces.iter_mut().filter(|surface| {
             surface.companion && (surface.native.is_some() || surface.prepared_native.is_some())
         }) {
@@ -1279,7 +1210,7 @@ impl App {
             if let Some(prepared) = surface.prepared_native.as_mut()
                 && (size_changed
                     || prepared.source_size != (width, height)
-                    || self.pearl.is_some_and(|info| {
+                    || self.panel.pearl.is_some_and(|info| {
                         prepared.anchor.w != info.rect.w || prepared.anchor.h != info.rect.h
                     }))
             {
@@ -1308,7 +1239,7 @@ impl App {
                 }
                 prepared.snapshot_size_generation = 0;
                 prepared.ready_logged_generation = None;
-                if let Some(info) = self.pearl {
+                if let Some(info) = self.panel.pearl {
                     prepared.anchor = pearl::Rect::new(
                         prepared.anchor.x,
                         prepared.anchor.y,
@@ -1333,10 +1264,10 @@ impl App {
             || self.scrolls.is_animating()
             || self.options.animate
             || self.options.debug_continuous
-            || self.pearl.is_some()
-            || !self.panel_target
-            || !self.panel_ready
-            || self.panel_runtime.is_none()
+            || self.panel.pearl.is_some()
+            || !self.panel.target
+            || !self.panel.ready
+            || self.panel.runtime.is_none()
             || !self
                 .surfaces
                 .get(index)
@@ -1356,8 +1287,8 @@ impl App {
 
     pub(super) fn place_native_pearl(&mut self, first: bool) {
         let (Some(info), Some(name), Some(native)) = (
-            self.pearl,
-            self.panel_name.clone(),
+            self.panel.pearl,
+            self.panel.name.clone(),
             self.options.pearls.as_ref().and_then(|p| p.native.clone()),
         ) else {
             return;
@@ -1394,14 +1325,14 @@ impl App {
             for index in pending {
                 if let Err(error) = self.map_native_pearl_transparent(index) {
                     eprintln!("PEARL_NATIVE_ERROR {error}");
-                    self.native_pearl_placed(self.panel_epoch, info.rect, false);
+                    self.native_pearl_placed(self.panel.epoch, info.rect, false);
                     return;
                 }
             }
         }
         let title = (native.title)(info.id, &name);
         let sender = self.event_sender.clone();
-        let epoch = self.panel_epoch;
+        let epoch = self.panel.epoch;
         (native.place)(
             NativePearlPlacement {
                 id: info.id,
@@ -1436,7 +1367,7 @@ impl App {
     /// Apply the swapped-in panel's placement; `reset` forgets cached input and
     /// keyboard state so the next frame recomputes it (a pearl focuses on click).
     fn reposition_companions(&mut self, reset: bool) {
-        if let Some((scene, _, _)) = &self.companion {
+        if let Some((scene, _, _)) = &self.panel.companion {
             for s in self
                 .surfaces
                 .iter()
@@ -1456,7 +1387,7 @@ impl App {
     }
     pub(super) fn move_pearl(&mut self, id: u32, rect: pearl::Rect) {
         self.in_slot(id, |app| {
-            if let Some(info) = &mut app.pearl {
+            if let Some(info) = &mut app.panel.pearl {
                 info.rect = rect;
             }
             if app.compositor_promotion_enabled() {
@@ -1625,7 +1556,7 @@ impl App {
                 prepared.gl_ready = false;
             }
         }
-        if let Some(info) = self.pearl {
+        if let Some(info) = self.panel.pearl {
             prepared.anchor = pearl::Rect::new(
                 prepared.anchor.x,
                 prepared.anchor.y,
@@ -1644,7 +1575,7 @@ impl App {
 
     fn place_prepared_native(&mut self, i: usize) {
         let (Some(name), Some(native), Some(prepared)) = (
-            self.panel_name.clone(),
+            self.panel.name.clone(),
             self.options
                 .pearls
                 .as_ref()
@@ -1696,7 +1627,7 @@ impl App {
         rect: pearl::Rect,
         anchor: Option<pearl::Rect>,
     ) {
-        if self.panel_epoch != epoch {
+        if self.panel.epoch != epoch {
             return;
         }
         let index = self.surfaces.iter_mut().position(|surface| {
@@ -1736,7 +1667,7 @@ impl App {
     }
 
     pub(super) fn log_prepared_native_ready(&mut self, i: usize) {
-        let id = self.pearl.map_or(0, |info| info.id);
+        let id = self.panel.pearl.map_or(0, |info| info.id);
         let Some(surface) = self.surfaces.get_mut(i) else {
             return;
         };
@@ -1796,9 +1727,9 @@ impl App {
                 surface.prepared_native = None;
             }
         }
-        if self.pearl.is_none() && self.reserved_pearl_id == Some(id) {
-            self.reserved_pearl_id = None;
-            self.prewarm_attempted = true;
+        if self.panel.pearl.is_none() && self.panel.reserved_pearl_id == Some(id) {
+            self.panel.reserved_pearl_id = None;
+            self.panel.prewarm_attempted = true;
         }
         self.release_pearl_watch_if_idle();
         true
@@ -1811,7 +1742,11 @@ impl App {
         if native.prewarm.is_none() {
             return false;
         }
-        let expected_id = self.pearl.map(|info| info.id).or(self.reserved_pearl_id);
+        let expected_id = self
+            .panel
+            .pearl
+            .map(|info| info.id)
+            .or(self.panel.reserved_pearl_id);
         let indices: Vec<_> = self
             .surfaces
             .iter()
@@ -1861,7 +1796,7 @@ impl App {
         {
             return false;
         }
-        if let Some(info) = &mut self.pearl {
+        if let Some(info) = &mut self.panel.pearl {
             info.rect = rect;
         }
         for i in indices {
@@ -1991,7 +1926,7 @@ impl App {
     }
 
     pub(super) fn native_pearl_placed(&mut self, epoch: u64, rect: pearl::Rect, success: bool) {
-        if self.panel_epoch != epoch {
+        if self.panel.epoch != epoch {
             return;
         }
         let Some(i) = self
@@ -2041,7 +1976,7 @@ impl App {
             s.redraw = true;
             eprintln!("PEARL_HANDOFF_FAILED source retained");
         } else {
-            if self.pearl.is_some_and(|info| info.rect != rect) {
+            if self.panel.pearl.is_some_and(|info| info.rect != rect) {
                 self.place_native_pearl(true);
                 return;
             }
@@ -2093,8 +2028,8 @@ impl App {
             }
             bead_core::vprintln!(
                 "PEARL_HANDOFF_COMMITTED id={} rect={:?} monotonic_ns={} backend={}",
-                self.pearl.map_or(0, |info| info.id),
-                self.pearl.map(|info| info.rect),
+                self.panel.pearl.map_or(0, |info| info.id),
+                self.panel.pearl.map(|info| info.rect),
                 bead_core::profile::monotonic_ns(),
                 backend
             );
@@ -2116,13 +2051,13 @@ impl App {
         }
     }
     fn native_pearl_motion_in_slot(&mut self, motion: &NativePearlMotion) -> Option<Outcome> {
-        let mut info = self.pearl?;
+        let mut info = self.panel.pearl?;
         if info.kind != Kind::Pearl {
             return None;
         }
         if let Some(rect) = motion.rect {
             info.rect = rect;
-            self.pearl = Some(info);
+            self.panel.pearl = Some(info);
         }
         let monitors = self.monitors();
         if motion.moving {
@@ -2173,7 +2108,7 @@ impl App {
             return Some(Outcome::Moved { rect: info.rect });
         };
         if let Some(output) = self.output_named(&monitor.name) {
-            self.panel_output = Some(output.clone());
+            self.panel.output = Some(output.clone());
             for surface in self.surfaces.iter_mut().filter(|s| s.companion) {
                 surface.output = output.clone();
                 surface.output_name = monitor.name.clone();
@@ -2268,7 +2203,8 @@ impl App {
             .position(|g| g.id() == Some(id) && g.is_pearl())
             .ok_or("no such pearl")?;
         let dropped = self.slots[at]
-            .info
+            .panel
+            .pearl
             .filter(|info| info.kind == Kind::Pearl)
             .map(|info| info.rect);
         let promoted_output = self.slots[at]
@@ -2287,23 +2223,19 @@ impl App {
             .ok_or("no output to dock to")?;
         let mut g = self.slots.remove(at);
         // One docked panel at a time: whatever is open yields at once.
-        if self.panel_runtime.is_some() {
+        if self.panel.runtime.is_some() {
             self.release_panel_for_handoff();
         }
         self.swap_group(&mut g);
         self.cancel_prepared_native();
-        self.reserved_pearl_id = None;
-        self.prewarm_attempted = false;
+        self.panel.reserved_pearl_id = None;
+        self.panel.prewarm_attempted = false;
         drop(g);
-        self.pearl = None;
-        let spec = self
-            .options
-            .panel_spec
-            .clone()
-            .ok_or("pearl lost its view")?;
-        self.panel_target = true;
-        self.panel_center = None;
-        self.panel_dock_transition = (!preserve_surface)
+        self.panel.pearl = None;
+        let spec = self.panel.spec.clone().ok_or("pearl lost its view")?;
+        self.panel.target = true;
+        self.panel.center = None;
+        self.panel.dock_transition = (!preserve_surface)
             .then_some(dropped)
             .flatten()
             .map(|from| DockTransition {
@@ -2311,31 +2243,32 @@ impl App {
                 animation_id: format!("bead.pearl.dock.{id}"),
                 started: false,
             });
-        let moved = self.panel_output.as_ref() != Some(&target);
+        let moved = self.panel.output.as_ref() != Some(&target);
         // Native EGL/wgpu resources must retire before their xdg role. A fresh
         // layer surface also receives fresh idle timers and fractional state.
         let native = self
             .surfaces
             .iter()
             .any(|s| s.companion && s.native.is_some());
-        if (moved || native || (spec.keyboard_focus && self.dismiss.is_none())) && !preserve_surface
+        if (moved || native || (spec.keyboard_focus && self.panel.dismiss.is_none()))
+            && !preserve_surface
         {
-            drop(self.dismiss.take());
+            drop(self.panel.dismiss.take());
             let (cover, primary) = self.surfaces.drain(..).partition(|s| s.companion);
             self.surfaces = primary;
-            self.panel_cover = Some((self.panel_ui_serial.wrapping_add(1), cover));
-            self.panel_output = Some(target.clone());
+            self.panel.cover = Some((self.panel.ui_serial.wrapping_add(1), cover));
+            self.panel.output = Some(target.clone());
             if spec.keyboard_focus {
                 self.create_dismiss(&target)?;
             }
             let qh = self.qh.clone();
             self.add_output(&qh, target.clone());
         }
-        if preserve_surface && spec.keyboard_focus && self.dismiss.is_none() {
+        if preserve_surface && spec.keyboard_focus && self.panel.dismiss.is_none() {
             self.create_dismiss(&target)?;
         }
         if preserve_surface {
-            self.panel_output = Some(target.clone());
+            self.panel.output = Some(target.clone());
             let output_name = self
                 .output
                 .info(&target)
@@ -2362,16 +2295,18 @@ impl App {
                     )
                 })
             && self
-                .panel_runtime
+                .panel
+                .runtime
                 .as_mut()
                 .is_some_and(|source| source.viewport(width, height))
         {
             self.panel_ui(UiEvent::Relayout);
         }
         self.set_dismiss_enabled(
-            self.panel_ready
+            self.panel.ready
                 && self
-                    .panel_runtime
+                    .panel
+                    .runtime
                     .as_ref()
                     .is_some_and(|source| source.outside_dismiss()),
         )?;
@@ -2409,8 +2344,8 @@ impl App {
         if let Some(gesture) = self.gesture.take() {
             self.on_surface(&gesture.surface, |app| {
                 app.cancel_prepared_native();
-                app.reserved_pearl_id = None;
-                app.prewarm_attempted = false;
+                app.panel.reserved_pearl_id = None;
+                app.panel.prewarm_attempted = false;
             });
         }
         self.end_guides();
@@ -2432,10 +2367,10 @@ impl App {
                 .iter()
                 .filter(|g| g.is_pearl())
                 .filter_map(|g| {
-                    let i = g.info?;
+                    let i = g.panel.pearl?;
                     Some(serde_json::json!({
                         "id": i.id,
-                        "view": g.name,
+                        "view": g.panel.name,
                         "output": g.surfaces.first().map(|s| s.output_name.clone()),
                         "rect": [i.rect.x, i.rect.y, i.rect.w, i.rect.h],
                     }))
@@ -2478,7 +2413,7 @@ impl App {
         // Pearls whose output has not appeared yet are kept, not forgotten.
         layout.windows.extend(self.pending_pearls.iter().cloned());
         for g in self.slots.iter().filter(|g| g.is_pearl()) {
-            if let (Some(i), Some(name)) = (g.info, &g.name) {
+            if let (Some(i), Some(name)) = (g.panel.pearl, &g.panel.name) {
                 layout.windows.push(pearl::Entry {
                     kind: name.clone(),
                     origin: g
@@ -2487,6 +2422,7 @@ impl App {
                         .map(|s| s.output_name.clone())
                         .unwrap_or_default(),
                     initial: g
+                        .panel
                         .runtime
                         .as_ref()
                         .map_or(serde_json::Value::Null, |source| source.saved_state()),
@@ -2497,9 +2433,9 @@ impl App {
         // Configure callbacks can save while their slot is swapped in. Include
         // that live group as well, otherwise resizing forgets the current pearl.
         if let (Some(info), Some(name), Some(source)) = (
-            self.pearl.filter(|info| info.kind == Kind::Pearl),
-            self.panel_name.as_ref(),
-            self.panel_runtime.as_ref(),
+            self.panel.pearl.filter(|info| info.kind == Kind::Pearl),
+            self.panel.name.as_ref(),
+            self.panel.runtime.as_ref(),
         ) {
             layout.windows.push(pearl::Entry {
                 kind: name.clone(),
@@ -2596,10 +2532,10 @@ impl App {
             let (name, spec) = panels.resolve(Some(view))?;
             (name.to_owned(), spec.clone())
         };
-        if self.panel_runtime.is_some() && self.pearl.is_none() {
+        if self.panel.runtime.is_some() && self.panel.pearl.is_none() {
             self.cancel_prepared_native();
-            self.reserved_pearl_id = None;
-            self.prewarm_attempted = false;
+            self.panel.reserved_pearl_id = None;
+            self.panel.prewarm_attempted = false;
         }
         self.pearl_seq += 1;
         let id = self.pearl_seq;
@@ -2608,7 +2544,7 @@ impl App {
             .unwrap_or((spec.fallback.bounds.w as f64, spec.fallback.bounds.h as f64));
         let rect = pearl::recover(rect, fallback_size, &monitor.rect, &self.tuning());
         let mut g = Group::empty(self.epoch_seq, Some(name), Some(spec));
-        g.info = Some(Info {
+        g.panel.pearl = Some(Info {
             id,
             kind: Kind::Pearl,
             rect,
@@ -2618,7 +2554,7 @@ impl App {
         let started = self.start_panel(Some(&monitor.name), true);
         if started.is_ok() {
             if self.compositor_promotion_enabled() {
-                self.promotion_pending = true;
+                self.panel.promotion_pending = true;
             }
             self.become_pearl(true);
         }
@@ -2660,7 +2596,7 @@ impl App {
         Point,
         Option<u32>,
     )> {
-        if self.pearl.is_some_and(|i| i.kind == Kind::Guide) {
+        if self.panel.pearl.is_some_and(|i| i.kind == Kind::Guide) {
             return None;
         }
         let s = self
@@ -2672,7 +2608,7 @@ impl App {
             x: gx + local.0,
             y: gy + local.1,
         };
-        if let Some(info) = self.pearl {
+        if let Some(info) = self.panel.pearl {
             return Some((
                 info.rect,
                 Source::Pearl,
@@ -2682,7 +2618,7 @@ impl App {
                 Some(info.id),
             ));
         }
-        let name = self.panel_name.clone().unwrap_or_default();
+        let name = self.panel.name.clone().unwrap_or_default();
         if self
             .options
             .control
@@ -2897,8 +2833,8 @@ impl App {
             (_, None) => {
                 self.on_surface(&gesture.surface, |app| {
                     app.cancel_prepared_native();
-                    app.reserved_pearl_id = None;
-                    app.prewarm_attempted = false;
+                    app.panel.reserved_pearl_id = None;
+                    app.panel.prewarm_attempted = false;
                 });
             }
         }
@@ -2965,7 +2901,7 @@ impl App {
         self.pearl_seq += 1;
         let id = self.pearl_seq;
         let mut g = Group::empty(self.epoch_seq, Some(name), Some(spec));
-        g.info = Some(Info {
+        g.panel.pearl = Some(Info {
             id,
             kind: Kind::Guide,
             rect: Default::default(),
@@ -2987,7 +2923,7 @@ impl App {
 
 impl Group {
     pub(crate) fn is_pearl(&self) -> bool {
-        self.info.is_some_and(|i| i.kind == Kind::Pearl)
+        self.panel.pearl.is_some_and(|i| i.kind == Kind::Pearl)
     }
 }
 impl App {
@@ -3022,11 +2958,14 @@ impl App {
             .partition(|g| g.surfaces.iter().any(|s| s.output == *output));
         self.slots = kept;
         for g in gone.iter().filter(|g| g.is_pearl()) {
-            if let (Some(i), Some(name), Some(s)) = (g.info, &g.name, g.surfaces.first()) {
+            if let (Some(i), Some(name), Some(s)) =
+                (g.panel.pearl, &g.panel.name, g.surfaces.first())
+            {
                 self.pending_pearls.push(pearl::Entry {
                     kind: name.clone(),
                     origin: s.output_name.clone(),
                     initial: g
+                        .panel
                         .runtime
                         .as_ref()
                         .map_or(serde_json::Value::Null, |source| source.saved_state()),
@@ -3130,5 +3069,210 @@ mod placement_tests {
         }
         assert_eq!(previous, to);
         assert_eq!(interpolate_dock_rect(from, to, 0.), from);
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Every field a test can build, set from `n` and distinct for odd and even `n`.
+    fn marked(n: u64) -> PanelState {
+        let odd = n % 2 == 1;
+        let kind = if odd {
+            RendererKind::Cpu
+        } else {
+            RendererKind::FemtovgGl
+        };
+        let spec = PanelSpec {
+            engages_decorations: odd,
+            overlay: false,
+            retain_when_closed: false,
+            passive: false,
+            keyboard_focus: false,
+            text_focus_only: false,
+            initial_open: false,
+            factory: std::sync::Arc::new(|_| Err("unused".into())),
+            fallback: Scene::empty(1., 1.),
+            fallback_factory: None,
+            renderer: RendererKind::Cpu,
+            position: None,
+        };
+        let at = Rect::new(n as f32, 0., 1., 1.);
+        let mut p = PanelState::empty(n, Some(n.to_string()), Some(spec));
+        p.center = Some(n as f32);
+        p.origin = Some((at, n as f32));
+        p.anchor = Some(PanelAnchor {
+            rect: at,
+            edge: bead_core::Edge::Top,
+        });
+        p.canvas_owner = Some(n);
+        p.close_epoch = n;
+        p.cover = Some((n, Vec::new()));
+        p.dock_transition = Some(DockTransition {
+            from: Default::default(),
+            animation_id: n.to_string(),
+            started: odd,
+        });
+        (p.ready, p.resuming, p.close_heard) = (odd, odd, odd);
+        p.open_extent = Some((n as u32, n as u32));
+        (p.fallback_ready, p.reload_pending, p.target) = (odd, odd, odd);
+        p.open = Some(protocols::PanelOpen {
+            epoch: n,
+            requested: Instant::now(),
+            cold: odd,
+            name: n.to_string(),
+            content: odd,
+            resume_ms: 0.,
+            first_frame_seen: odd,
+        });
+        (p.gpu_suspended, p.snapshot_pending, p.ambient) = (odd, odd, odd);
+        #[cfg(feature = "native-gl")]
+        {
+            p.cpu_cached = odd;
+            p.gl_prewarm_error = Some(n.to_string());
+        }
+        p.ui_serial = n;
+        p.frame_until = Some(n as f64);
+        p.slide_reported = Some(odd);
+        p.option_companion = Some((Scene::empty(1., 1.), kind));
+        (p.lazy_gl, p.release_timer) = (odd, odd);
+        p.pearl = Some(Info {
+            id: n as u32,
+            kind: Kind::Pearl,
+            rect: Default::default(),
+        });
+        p.reserved_pearl_id = Some(n as u32);
+        (p.prewarm_attempted, p.promotion_pending) = (odd, odd);
+        p.hover_opened = Some(n.to_string());
+        p.body_hovered = odd;
+        if odd {
+            let curve = bead_core::animation::Curve::EaseOut;
+            p.animations.target("mark", 1., 0., 0., curve);
+            let renderer = bead_render::renderer(RendererKind::Cpu).unwrap();
+            p.companion = Some((Scene::empty(1., 1.), renderer, kind));
+            p.policy.frame(0., false);
+            let grace = Duration::from_secs(60);
+            p.exit
+                .update(true, (false, false), false, Instant::now(), grace);
+        }
+        p
+    }
+    /// One entry per field. Exhaustive (no `..`): a new field must be listed here, or named `_`
+    /// below with its reason, before this compiles.
+    fn fingerprint(p: &PanelState) -> Vec<String> {
+        let PanelState {
+            // A live source and Wayland objects: a unit test cannot build them.
+            runtime: _,
+            output: _,
+            scale: _,
+            dismiss: _,
+            tab: _,
+            epoch,
+            name,
+            center,
+            origin,
+            anchor,
+            canvas_owner,
+            close_epoch,
+            cover,
+            dock_transition,
+            ready,
+            resuming,
+            close_heard,
+            open_extent,
+            fallback_ready,
+            reload_pending,
+            target,
+            open,
+            gpu_suspended,
+            #[cfg(feature = "native-gl")]
+            cpu_cached,
+            snapshot_pending,
+            ambient,
+            ui_serial,
+            #[cfg(feature = "native-gl")]
+            gl_prewarm_error,
+            animations,
+            frame_until,
+            slide_reported,
+            companion,
+            policy,
+            spec,
+            option_companion,
+            lazy_gl,
+            release_timer,
+            pearl,
+            reserved_pearl_id,
+            prewarm_attempted,
+            promotion_pending,
+            hover_opened,
+            exit,
+            body_hovered,
+        } = p;
+        let open = open.as_ref().map(|o| (o.epoch, o.cold, &o.name, o.content));
+        #[allow(unused_mut)]
+        let mut fields = vec![
+            format!("{epoch}"),
+            format!("{name:?}"),
+            format!("{center:?}"),
+            format!("{origin:?}"),
+            format!("{anchor:?}"),
+            format!("{canvas_owner:?}"),
+            format!("{close_epoch}"),
+            format!("{:?}", cover.as_ref().map(|(serial, _)| serial)),
+            format!("{:?}", dock_transition.as_ref().map(|t| &t.animation_id)),
+            format!("{ready}"),
+            format!("{resuming}"),
+            format!("{close_heard}"),
+            format!("{open_extent:?}"),
+            format!("{fallback_ready}"),
+            format!("{reload_pending}"),
+            format!("{target}"),
+            format!("{open:?}"),
+            format!("{gpu_suspended}"),
+            format!("{snapshot_pending}"),
+            format!("{ambient}"),
+            format!("{ui_serial}"),
+            format!("{}", animations.value("mark", 1e9).is_some()),
+            format!("{frame_until:?}"),
+            format!("{slide_reported:?}"),
+            format!("{:?}", companion.as_ref().map(|c| c.2)),
+            format!("{}", policy.needs_warmup()),
+            format!("{:?}", spec.as_ref().map(|s| s.engages_decorations)),
+            format!("{:?}", option_companion.as_ref().map(|c| c.1)),
+            format!("{lazy_gl}"),
+            format!("{release_timer}"),
+            format!("{:?}", pearl.as_ref().map(|i| i.id)),
+            format!("{reserved_pearl_id:?}"),
+            format!("{prewarm_attempted}"),
+            format!("{promotion_pending}"),
+            format!("{hover_opened:?}"),
+            format!("{}", exit.deadline().is_some()),
+            format!("{body_hovered}"),
+        ];
+        #[cfg(feature = "native-gl")]
+        fields.extend([format!("{cpu_cached}"), format!("{gl_prewarm_error:?}")]);
+        fields
+    }
+    #[test]
+    fn a_swap_moves_every_panel_field_and_leaves_none_behind() {
+        let (one, two) = (fingerprint(&marked(1)), fingerprint(&marked(2)));
+        for (i, (a, b)) in one.iter().zip(&two).enumerate() {
+            assert_ne!(a, b, "field {i} is marked distinctly");
+        }
+        let (mut resident, mut surfaces) = (marked(1), Vec::new());
+        let mut slot = Group {
+            panel: marked(2),
+            surfaces: Vec::new(),
+        };
+        swap_panel(&mut resident, &mut surfaces, &mut slot);
+        assert_eq!(fingerprint(&resident), two, "the slot's panel is in place");
+        assert_eq!(
+            fingerprint(&slot.panel),
+            one,
+            "the resident's waits in the slot"
+        );
     }
 }

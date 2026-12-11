@@ -553,7 +553,7 @@ impl App {
         drop(overlay);
         // With no view of either slot up, the primary session may shed its warm caches,
         // as it does when the panel slot closes.
-        if !self.panel_target && self.panel_runtime.is_none() {
+        if !self.panel.target && self.panel.runtime.is_none() {
             self.primary_idle(&output, true);
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]

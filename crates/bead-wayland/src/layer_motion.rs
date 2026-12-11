@@ -483,7 +483,7 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
             let surface_companion = state.surfaces[index].companion;
             let surface_output = state.surfaces[index].output_name.clone();
             let target_scene = if surface_companion {
-                state.companion.as_ref().map(|(scene, _, _)| scene)
+                state.panel.companion.as_ref().map(|(scene, _, _)| scene)
             } else if state.options.primary_factory.is_some()
                 && state.active_output.as_deref() != Some(surface_output.as_str())
             {
@@ -495,8 +495,8 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
                 Some(&state.scene)
             };
             let target_motion = target_scene.and_then(|scene| scene.motion.as_ref());
-            let target_open = if surface_companion && state.options.panel_spec.is_some() {
-                state.panel_target
+            let target_open = if surface_companion && state.panel.spec.is_some() {
+                state.panel.target
             } else {
                 target_motion.is_some_and(|motion| motion.open)
             };
@@ -517,7 +517,7 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
                     motion.take_events();
                     motion.retire_completed(serial);
                 }
-                state.panel_frame_until = None;
+                state.panel.frame_until = None;
                 state.surfaces[index].redraw = true;
                 state.draw(index, qh);
                 return;
@@ -525,7 +525,7 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
             let settled_open = completed
                 && state.surfaces[index].layer_motion_open == Some(true)
                 && state.surfaces[index].layer_motion_ui_serial == state.surfaces[index].ui_serial
-                && (!state.surfaces[index].companion || state.panel_target);
+                && (!state.surfaces[index].companion || state.panel.target);
             let reveal_contour_available = target_scene.is_some_and(|scene| {
                 target_motion.is_some_and(|motion| motion.reveal)
                     && crate::rendering::reveal_contour_capable(
@@ -541,7 +541,7 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
                     motion.take_events();
                     motion.retire_completed(serial);
                 }
-                state.panel_frame_until = None;
+                state.panel.frame_until = None;
                 state.surfaces[index].layer_motion_active = true;
                 if settled_open {
                     // Keep the contour controller and atlas attached as static
@@ -564,8 +564,8 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
             drop(state.surfaces[index].layer_motion.take());
             state.surfaces[index].layer_motion_plan = None;
             state.surfaces[index].layer_motion_resting_offset = None;
-            state.panel_frame_until = None;
-            if state.surfaces[index].companion && !state.panel_target {
+            state.panel.frame_until = None;
+            if state.surfaces[index].companion && !state.panel.target {
                 // Same order as the client close: the tab goes before its parent unmaps (a tab panel
                 // stays on the client path, so this is a no-op guard).
                 state.lip_tab_detach();

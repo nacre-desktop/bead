@@ -979,9 +979,13 @@ impl App {
     fn apply_palette_step(&mut self, palette: PaletteMap, last: bool) {
         let _busy = bead_core::profile::Busy::new("palette_step");
         let _span = bead_core::profile::Span::new("wallpaper_palette_step");
-        let at_rest = self.companion.as_ref().is_some_and(|c| c.0.palette_at_rest);
-        let notify = panel_takes_step(last, self.panel_target, at_rest);
-        self.panel_steps_skipped += u32::from(!notify && self.panel_runtime.is_some());
+        let at_rest = self
+            .panel
+            .companion
+            .as_ref()
+            .is_some_and(|c| c.0.palette_at_rest);
+        let notify = panel_takes_step(last, self.panel.target, at_rest);
+        self.panel_steps_skipped += u32::from(!notify && self.panel.runtime.is_some());
         self.apply_wallpaper_palette(palette.clone(), notify);
         if self.options.primary_factory.is_some() {
             let (participants, active) = self.palette_participants();
@@ -1587,7 +1591,8 @@ impl App {
 
     /// B0455: a panel slide animates, on the client path or as compositor motion.
     fn panel_sliding(&self) -> bool {
-        self.panel_animations
+        self.panel
+            .animations
             .active(self.started.elapsed().as_secs_f64())
             || self
                 .surfaces

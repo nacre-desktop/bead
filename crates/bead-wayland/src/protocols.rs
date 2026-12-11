@@ -265,7 +265,7 @@ impl CompositorHandler for App {
         {
             self.surfaces[i].scale120 = scale.max(1) as u32 * 120;
             if self.surfaces[i].companion {
-                self.panel_scale =
+                self.panel.scale =
                     Some((self.surfaces[i].output.clone(), self.surfaces[i].scale120));
             }
             if self.options.primary_factory.is_some() && !self.surfaces[i].companion {
@@ -315,10 +315,10 @@ impl CompositorHandler for App {
             let now_seconds = self.started.elapsed().as_secs_f64();
             let animation_active = if self.surfaces[i].companion {
                 companion_frame_active(
-                    self.panel_animations.active(now_seconds),
-                    self.panel_frame_until,
+                    self.panel.animations.active(now_seconds),
+                    self.panel.frame_until,
                     now_seconds,
-                ) || self.panel_dock_transition.is_some()
+                ) || self.panel.dock_transition.is_some()
             } else if self.options.primary_factory.is_some() {
                 self.output_sessions
                     .get(&self.surfaces[i].output_name)
@@ -357,7 +357,7 @@ impl CompositorHandler for App {
             }
             if closed_panel_ready_to_unmap(
                 s.companion,
-                self.panel_target,
+                self.panel.target,
                 s.redraw,
                 animation_active,
                 s.layer_motion_active,
@@ -371,7 +371,7 @@ impl CompositorHandler for App {
                 s.panel_unmapped = true;
                 eprintln!(
                     "PANEL_SURFACE_UNMAPPED output={output} close_epoch={}",
-                    self.panel_close_epoch
+                    self.panel.close_epoch
                 );
                 self.panel_close_settled();
                 return;
@@ -401,8 +401,8 @@ impl CompositorHandler for App {
                 || self.options.debug_continuous
                 || self.surfaces[i].redraw
                 || (self.surfaces[i].companion
-                    && self.options.lazy_gl
-                    && self.companion_policy.needs_warmup())
+                    && self.panel.lazy_gl
+                    && self.panel.policy.needs_warmup())
                 || animation_active
             {
                 self.draw(i, qh);
@@ -492,12 +492,12 @@ impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for App {
             let changed = state.surfaces[i].scale120 != scale;
             state.surfaces[i].scale120 = scale;
             if state.surfaces[i].companion {
-                state.panel_scale = Some((state.surfaces[i].output.clone(), scale));
+                state.panel.scale = Some((state.surfaces[i].output.clone(), scale));
             }
             let relayout = if state.surfaces[i].companion {
-                state.panel_runtime.as_ref().map(|source| {
+                state.panel.runtime.as_ref().map(|source| {
                     (
-                        UiEvent::Panel(state.panel_epoch, Box::new(UiEvent::Relayout)),
+                        UiEvent::Panel(state.panel.epoch, Box::new(UiEvent::Relayout)),
                         source.deferred_updates(),
                     )
                 })
@@ -555,7 +555,7 @@ impl App {
             return;
         };
         let companion = self.surfaces[index].companion;
-        if (companion && epoch != self.panel_epoch)
+        if (companion && epoch != self.panel.epoch)
             || self.surfaces[index].recovered_generation == Some((epoch, revision))
         {
             return;
@@ -576,7 +576,7 @@ impl App {
             return;
         }
         let source = if companion {
-            &mut self.panel_runtime
+            &mut self.panel.runtime
         } else {
             &mut self.runtime
         };
@@ -682,7 +682,7 @@ impl Dispatch<WpPresentationFeedback, PresentationData> for App {
                 .surfaces
                 .iter()
                 .any(|surface| surface.companion && surface.wl_surface() == &data.surface)
-            && let Some(open) = &mut state.panel_open
+            && let Some(open) = &mut state.panel.open
             && open.epoch == data.visibility
         {
             if !open.first_frame_seen && std::env::var_os("BEAD_ACCEPTANCE_PANEL_LATENCY").is_some()
@@ -696,7 +696,7 @@ impl Dispatch<WpPresentationFeedback, PresentationData> for App {
             }
             open.first_frame_seen = true;
             if let Some(open) =
-                PanelOpen::take_first_content(&mut state.panel_open, data.visibility, data.content)
+                PanelOpen::take_first_content(&mut state.panel.open, data.visibility, data.content)
             {
                 bead_core::profile::eline(format_args!(
                     "PANEL_OPEN_LATENCY name={} cold={} ms_to_first_content_frame={:.3} resume_ms={:.3} monotonic_ns={}",
@@ -750,7 +750,7 @@ impl Dispatch<WpPresentationFeedback, PresentationData> for App {
                         );
                     }
                     if s.presented_generation != Some(data.update)
-                        && (!s.companion || data.visibility == state.panel_close_epoch)
+                        && (!s.companion || data.visibility == state.panel.close_epoch)
                     {
                         bead_core::vprintln!(
                             "UI_PRESENTED generation={} monotonic_ns={} refresh_ns={} companion={} update={} cpu_ns={}",
@@ -877,7 +877,7 @@ impl OutputHandler for App {
         if finish_palette && let Some(waiting) = self.wallpaper_palette_outputs.take() {
             self.finish_wallpaper_palette_group(waiting);
         }
-        if self.panel_output.as_ref() == Some(&output) {
+        if self.panel.output.as_ref() == Some(&output) {
             self.release_panel();
         }
         self.drop_slots_on(&output);
@@ -953,13 +953,14 @@ impl LayerShellHandler for App {
             let promoted_pearl = self
                 .in_slot(id, |app| {
                     native_promotion_pearl_close(
-                        app.pearl
+                        app.panel
+                            .pearl
                             .is_some_and(|info| info.kind == pearls::Kind::Pearl),
                         app.compositor_promotion_enabled(),
                         app.surfaces.iter().any(|surface| {
                             surface.layer == *layer && surface.layer_promotion.is_some()
                         }),
-                        app.promotion_pending,
+                        app.panel.promotion_pending,
                     )
                 })
                 .unwrap_or(false);
@@ -1062,8 +1063,13 @@ impl LayerShellHandler for App {
             }
             return;
         }
-        if self.dismiss.as_ref().is_some_and(|d| d.layer == *layer) {
-            let dismiss = self.dismiss.as_mut().unwrap();
+        if self
+            .panel
+            .dismiss
+            .as_ref()
+            .is_some_and(|d| d.layer == *layer)
+        {
+            let dismiss = self.panel.dismiss.as_mut().unwrap();
             let size = (
                 config.new_size.0.max(1) as i32,
                 config.new_size.1.max(1) as i32,
@@ -1123,7 +1129,7 @@ impl LayerShellHandler for App {
                 bridge.adapter.set_root_window_bounds(bounds, bounds);
             }
 
-            if self.surfaces[i].companion && self.panel_runtime.is_some() {
+            if self.surfaces[i].companion && self.panel.runtime.is_some() {
                 let surface = &self.surfaces[i];
                 let viewport = policy::panel_viewport_from_output(
                     self.output
@@ -1132,7 +1138,8 @@ impl LayerShellHandler for App {
                     (surface.width, surface.height),
                 );
                 let viewport_changed = self
-                    .panel_runtime
+                    .panel
+                    .runtime
                     .as_mut()
                     .is_some_and(|source| source.viewport(viewport.0, viewport.1));
                 if viewport_changed {
@@ -1543,6 +1550,7 @@ impl App {
             return;
         }
         if self
+            .panel
             .dismiss
             .as_ref()
             .is_some_and(|d| d.layer.wl_surface() == &event.surface)
@@ -1558,7 +1566,8 @@ impl App {
                     return;
                 }
                 if self
-                    .panel_runtime
+                    .panel
+                    .runtime
                     .as_ref()
                     .is_none_or(|r| r.outside_dismiss() || !r.alive())
                 {
@@ -1655,7 +1664,8 @@ impl App {
         if panel
             && matches!(event.kind, PointerEventKind::Press { button: 0x110, .. })
             && self
-                .panel_runtime
+                .panel
+                .runtime
                 .as_ref()
                 .is_none_or(|r| r.outside_dismiss())
             && (event.position.0 < 0.
@@ -1675,7 +1685,8 @@ impl App {
         if panel
             && matches!(event.kind, PointerEventKind::Press { button: 0x110, .. })
             && self
-                .panel_runtime
+                .panel
+                .runtime
                 .as_ref()
                 .is_some_and(|r| r.dismiss_at(visual_x, visual_y))
         {
@@ -1701,7 +1712,7 @@ impl App {
         {
             let output_name = self.active_input_output.as_deref();
             let source = if panel {
-                self.panel_runtime.as_ref()
+                self.panel.runtime.as_ref()
             } else if self.options.primary_factory.is_some() {
                 output_name
                     .and_then(|name| self.output_sessions.get(name))
@@ -1959,7 +1970,7 @@ impl App {
             self.in_slot(id, |app| app.deliver_key(conn, qh, keyboard, serial, event));
             return;
         }
-        if self.pearl.is_some() && self.modifiers.ctrl && event.keysym == Keysym::w {
+        if self.panel.pearl.is_some() && self.modifiers.ctrl && event.keysym == Keysym::w {
             self.close_panel();
             return;
         }
@@ -2007,14 +2018,16 @@ impl App {
             if let Some(command) = command {
                 if panel
                     && ((command == "escape"
-                        && self.pearl.is_none()
+                        && self.panel.pearl.is_none()
                         && !self
-                            .panel_runtime
+                            .panel
+                            .runtime
                             .as_ref()
                             .is_some_and(|r| r.focused_cancel()))
                         || (command == "enter"
                             && self
-                                .panel_runtime
+                                .panel
+                                .runtime
                                 .as_ref()
                                 .is_some_and(|r| r.focused_dismiss())))
                 {
@@ -2044,7 +2057,7 @@ impl App {
         surface: &wl_surface::WlSurface,
     ) -> Option<bead_render::KeyRepeat> {
         if self.surfaces.iter().any(|s| s.wl_surface() == surface) {
-            return self.companion.as_ref()?.0.key_repeat;
+            return self.panel.companion.as_ref()?.0.key_repeat;
         }
         self.slots.iter().find(|g| g.owns(surface))?.key_repeat()
     }

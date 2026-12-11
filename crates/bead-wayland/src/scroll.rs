@@ -1706,7 +1706,7 @@ impl App {
         }
         let layer = self.surfaces.iter().find(|s| s.wl_surface() == surface)?;
         Some(if layer.companion {
-            Target::Panel(self.panel_epoch)
+            Target::Panel(self.panel.epoch)
         } else if self.options.primary_factory.is_some() {
             Target::Primary(
                 self.output_sessions
@@ -1732,6 +1732,7 @@ impl App {
                 .find(|c| c.epoch == *epoch)
                 .map_or(0, |c| c.scene.resource_revision),
             Target::Panel(_) => self
+                .panel
                 .companion
                 .as_ref()
                 .map_or(0, |(scene, _, _)| scene.resource_revision),
@@ -1776,7 +1777,7 @@ impl App {
             Target::Panel(epoch) => self
                 .surfaces
                 .iter_mut()
-                .find(|s| s.companion && *epoch == self.panel_epoch)
+                .find(|s| s.companion && *epoch == self.panel.epoch)
                 .and_then(|s| {
                     s.callbacks
                         .request_if_presentable(s.shows_buffer())
@@ -1856,8 +1857,8 @@ impl App {
                 .as_ref()
                 .filter(|o| o.epoch() == *epoch)
                 .and_then(|o| o.wakeup_at()),
-            Target::Panel(epoch) if *epoch == self.panel_epoch => {
-                self.panel_runtime.as_ref().and_then(|s| s.wakeup_at())
+            Target::Panel(epoch) if *epoch == self.panel.epoch => {
+                self.panel.runtime.as_ref().and_then(|s| s.wakeup_at())
             }
             Target::Primary(Some((epoch, id))) => self
                 .output_sessions
@@ -1983,7 +1984,7 @@ impl App {
             Target::Panel(epoch) => self
                 .surfaces
                 .iter()
-                .find(|s| s.companion && *epoch == self.panel_epoch)
+                .find(|s| s.companion && *epoch == self.panel.epoch)
                 .map(|s| (s.width, s.height)),
             Target::Primary(output) => self
                 .surfaces
@@ -2002,7 +2003,7 @@ impl App {
     }
     pub(super) fn scroll_target(&self, panel: bool) -> Target {
         if panel {
-            Target::Panel(self.panel_epoch)
+            Target::Panel(self.panel.epoch)
         } else {
             let output = self.options.primary_factory.as_ref().and_then(|_| {
                 self.active_input_output
@@ -2044,7 +2045,7 @@ impl App {
         now: Instant,
     ) {
         let surface = match target {
-            Target::Panel(_) => self.companion.as_mut().map(|(s, r, _)| (&*s, r)),
+            Target::Panel(_) => self.panel.companion.as_mut().map(|(s, r, _)| (&*s, r)),
             Target::Primary(Some((epoch, id))) => self
                 .output_sessions
                 .get(id)
@@ -2137,7 +2138,7 @@ impl App {
                 .map(|c| &*c.source),
             Target::Window(_) => self.window.as_ref().map(|w| w.source()),
             Target::Overlay(_) => self.overlay.as_ref().map(|o| o.source()),
-            Target::Panel(_) => self.panel_runtime.as_deref(),
+            Target::Panel(_) => self.panel.runtime.as_deref(),
             Target::Primary(Some((_, id))) => self
                 .output_sessions
                 .get(id)

@@ -198,7 +198,7 @@ impl App {
     }
     fn sync_decorations_in(&mut self, index: usize, background: bool) -> Result<(), String> {
         // A pearl is not part of the frame; the docked panel's tiles stay as they are.
-        if self.pearl.is_some() {
+        if self.panel.pearl.is_some() {
             return Ok(());
         }
         let surface = &self.surfaces[index];
@@ -216,28 +216,29 @@ impl App {
         else {
             return Ok(());
         };
-        let on_output = self.panel_output.as_ref() == Some(&surface.output);
+        let on_output = self.panel.output.as_ref() == Some(&surface.output);
         // B0205: a panel shows nothing until its content (or a ready fallback) arrives, so the
         // frame keeps its current tiles instead of rasterising a join for the placeholder's shape
         // that is replaced a moment later (one extra set per open, ~30 ms on battery).
-        if self.panel_target && on_output && !self.panel_ready && !self.panel_fallback_ready {
+        if self.panel.target && on_output && !self.panel.ready && !self.panel.fallback_ready {
             return Ok(());
         }
         let joined = on_output && self.panel_joins();
         let engaged = joined
             && self
-                .options
-                .panel_spec
+                .panel
+                .spec
                 .as_ref()
                 .is_some_and(|s| s.engages_decorations);
         let panel = if joined {
-            self.companion
+            self.panel
+                .companion
                 .as_ref()
-                .zip(self.options.panel_spec.as_ref())
+                .zip(self.panel.spec.as_ref())
                 .and_then(|((scene, _, _), spec)| {
                     spec.position.as_ref().map(|position| DecorationPanel {
                         scene,
-                        origin: position(scene, self.panel_center, (width, height)),
+                        origin: position(scene, self.panel.center, (width, height)),
                     })
                 })
         } else {
@@ -385,18 +386,18 @@ impl App {
     /// compositor-drawn reveal (opt-in) never poses the scene: it joins at once while targeted.
     /// B0421b: a closing reveal keeps the join while it has drawn; no companion left, no join.
     fn panel_joins(&self) -> bool {
-        let Some((scene, _, _)) = &self.companion else {
-            return self.panel_target;
+        let Some((scene, _, _)) = &self.panel.companion else {
+            return self.panel.target;
         };
         if crate::rendering::reveal_contour_capable(scene, self.layer_motion_manager.as_ref()) {
-            return self.panel_target;
+            return self.panel.target;
         }
         let now = self.started.elapsed().as_secs_f64();
         scene.motion.as_ref().is_some_and(|m| {
             // The companion's draw swaps the panel's clock into `animations`.
             let clock = self.animations.value(&m.id, now);
-            let clock = clock.or_else(|| self.panel_animations.value(&m.id, now));
-            frame_joins(self.panel_target, m.reveal, m.progress, clock)
+            let clock = clock.or_else(|| self.panel.animations.value(&m.id, now));
+            frame_joins(self.panel.target, m.reveal, m.progress, clock)
         })
     }
     /// Start the pending request on one thread; its answer comes back through the calloop channel.

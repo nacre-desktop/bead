@@ -330,7 +330,7 @@ impl Dispatch<BeadLayerPromoteV1, wl_surface::WlSurface> for App {
                             return (action, false);
                         }
                         let redraw = configure_requires_redraw(was_promoted, configured);
-                        if let Some(info) = &mut app.pearl {
+                        if let Some(info) = &mut app.panel.pearl {
                             info.rect = bead_core::pearl::Rect::new(x, y, width, height);
                         }
                         layer.layer_promoted = layer.promotion_state.is_promoted();
@@ -353,8 +353,8 @@ impl Dispatch<BeadLayerPromoteV1, wl_surface::WlSurface> for App {
                                 == Some(layer.output_name.as_str())
                         }) {
                             layer.output = target.clone();
-                            if app.pearl.is_some() {
-                                app.panel_output = Some(target);
+                            if app.panel.pearl.is_some() {
+                                app.panel.output = Some(target);
                             }
                         }
                         (action, redraw)
@@ -375,7 +375,7 @@ impl Dispatch<BeadLayerPromoteV1, wl_surface::WlSurface> for App {
                     });
                 }
                 let docked_id = state
-                    .on_surface(surface, |app| app.pearl.map(|info| info.id))
+                    .on_surface(surface, |app| app.panel.pearl.map(|info| info.id))
                     .flatten();
                 if action == ConfigureAction::Docked
                     && let Some(id) = docked_id.filter(|id| {
@@ -419,7 +419,7 @@ impl Dispatch<BeadLayerPromoteV1, wl_surface::WlSurface> for App {
                                 layer.promoted_body_origin = None;
                                 layer.promoted_size = None;
                                 layer.promoted_body_size = None;
-                                (app.pearl.map(|info| info.id), true)
+                                (app.panel.pearl.map(|info| info.id), true)
                             }
                             RejectAction::KeepPromotion => {
                                 layer.layer_promoted = true;
@@ -428,7 +428,7 @@ impl Dispatch<BeadLayerPromoteV1, wl_surface::WlSurface> for App {
                             RejectAction::RejectedDock => {
                                 layer.layer_promoted = true;
                                 layer.redraw = true;
-                                (app.pearl.map(|info| info.id), true)
+                                (app.panel.pearl.map(|info| info.id), true)
                             }
                             RejectAction::Ignore => (None, false),
                         };

@@ -32,7 +32,7 @@ impl App {
     /// Destroy every layer surface and recreate those the current state allows.
     fn rebuild_surfaces(&mut self) {
         // The dismiss catcher would otherwise keep swallowing clicks.
-        drop(self.dismiss.take());
+        drop(self.panel.dismiss.take());
         self.surfaces.clear();
         // Edge surfaces are recreated after the bars: later surfaces stack above earlier
         // ones in a layer, and a lip must sit above the bar's frame tiles.
@@ -40,14 +40,14 @@ impl App {
         if self.hidden {
             return;
         }
-        let keyboard_dismiss = self.panel_target
+        let keyboard_dismiss = self.panel.target
             && self
-                .options
-                .panel_spec
+                .panel
+                .spec
                 .as_ref()
                 .is_some_and(|spec| spec.keyboard_focus);
         if keyboard_dismiss
-            && let Some(output) = self.panel_output.clone()
+            && let Some(output) = self.panel.output.clone()
             && let Err(error) = self.create_dismiss(&output)
         {
             self.fail(error);
@@ -70,9 +70,10 @@ impl App {
         self.set_bar_off(bar_off(self.options.app.is_some(), &*control));
         #[cfg(feature = "native-gl")]
         self.set_wallpaper_warm(control.wallpaper_warm());
-        if self.panel_target
+        if self.panel.target
             && self
-                .panel_name
+                .panel
+                .name
                 .as_deref()
                 .is_some_and(|name| !control.panel_allowed(name))
         {
@@ -92,9 +93,10 @@ impl App {
             }
         }
         self.sync_edges();
-        let dismiss = self.panel_target
+        let dismiss = self.panel.target
             && self
-                .panel_runtime
+                .panel
+                .runtime
                 .as_ref()
                 .is_some_and(|r| r.outside_dismiss());
         if let Err(error) = self.set_dismiss_enabled(dismiss) {

@@ -1168,7 +1168,7 @@ impl App {
             return true;
         }
         let source = if self.surfaces[index].companion {
-            self.panel_runtime.as_mut()
+            self.panel.runtime.as_mut()
         } else {
             self.runtime.as_mut()
         };
@@ -1209,15 +1209,15 @@ impl App {
     }
     #[cfg(feature = "native-gl")]
     pub(super) fn prepare_panel_gl(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.panel_gl_prewarm_error.is_some()
+        if self.panel.gl_prewarm_error.is_some()
             || self.options.renderer != RendererKind::Cpu
-            || !self.panel_target
+            || !self.panel.target
             || !self
-                .options
-                .panel_spec
+                .panel
+                .spec
                 .as_ref()
                 .is_some_and(|s| s.retain_when_closed)
-            || self.options.companion.as_ref().map(|(_, kind)| *kind)
+            || self.panel.option_companion.as_ref().map(|(_, kind)| *kind)
                 != Some(RendererKind::FemtovgGl)
         {
             return Ok(());
@@ -1317,12 +1317,13 @@ impl App {
     ) {
         let _guard = self.gl_preparation.take();
         let active_gl_companion = self
+            .panel
             .companion
             .as_ref()
             .is_some_and(|(_, _, kind)| *kind == RendererKind::FemtovgGl);
-        let panel = self.panel_runtime.is_some()
-            && (!self.panel_gpu_suspended || active_gl_companion)
-            && self.options.companion.as_ref().map(|(_, kind)| *kind)
+        let panel = self.panel.runtime.is_some()
+            && (!self.panel.gpu_suspended || active_gl_companion)
+            && self.panel.option_companion.as_ref().map(|(_, kind)| *kind)
                 == Some(RendererKind::FemtovgGl);
         let prime = self.prime_target();
         let installed = self.gl.is_some();
@@ -1348,25 +1349,25 @@ impl App {
                     eprintln!("WALLPAPER_FADE_FALLBACK output={name} reason={error}");
                 }
                 if panel {
-                    self.panel_gl_prewarm_error = Some(error);
+                    self.panel.gl_prewarm_error = Some(error);
                 }
             }
         }
     }
     /// Cache a CPU first frame, then retire closed-panel GPU and SHM allocations.
     pub(super) fn start_panel_snapshot(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.panel_snapshot_pending
-            || self.panel_target
-            || self.panel_runtime.is_none()
+        if self.panel.snapshot_pending
+            || self.panel.target
+            || self.panel.runtime.is_none()
             || !self
-                .options
-                .panel_spec
+                .panel
+                .spec
                 .as_ref()
                 .is_some_and(|spec| spec.retain_when_closed)
         {
             return Ok(());
         }
-        let Some((scene, renderer, kind)) = &self.companion else {
+        let Some((scene, renderer, kind)) = &self.panel.companion else {
             return Ok(());
         };
         let cpu_renderer = *kind == RendererKind::Cpu;
@@ -1381,15 +1382,15 @@ impl App {
         if gl_renderer {
             // B0334: a GL panel closes without a CPU snapshot. It keeps its renderer and the
             // shared context, so its next open paints on GL from the first frame.
-            return if self.panel_gpu_suspended {
+            return if self.panel.gpu_suspended {
                 Ok(())
             } else {
                 self.suspend_panel_gpu(None)
             };
         }
-        let epoch = self.panel_epoch;
-        let close_epoch = self.panel_close_epoch;
-        let ui_serial = self.panel_ui_serial;
+        let epoch = self.panel.epoch;
+        let close_epoch = self.panel.close_epoch;
+        let ui_serial = self.panel.ui_serial;
         let scale = self
             .surfaces
             .iter()
@@ -1422,7 +1423,7 @@ impl App {
                     .map_err(|error| error.to_string());
                 let _ = sender.send(result);
             })?;
-        self.panel_snapshot_pending = true;
+        self.panel.snapshot_pending = true;
         let mut worker = PanelSnapshotWorker(Some(worker));
         let mut completed = false;
         if let Err(error) = self.loop_handle.insert_source(receiver, move |event, _, app| {
@@ -1439,7 +1440,7 @@ impl App {
                         epoch,
                         close_epoch
                     );
-                    app.panel_snapshot_pending = false;
+                    app.panel.snapshot_pending = false;
                     if !joined {
                         app.fail("panel CPU snapshot worker panicked");
                         return;
@@ -1449,18 +1450,18 @@ impl App {
                         .iter()
                         .find(|surface| surface.companion)
                         .map_or(1., |surface| surface.scale120 as f32 / 120.);
-                    let current = !app.panel_target
+                    let current = !app.panel.target
                         && app.panel_snapshot_ready()
-                        && app.panel_runtime.is_some()
-                        && app.panel_epoch == epoch
-                        && app.panel_close_epoch == close_epoch
-                        && app.panel_ui_serial == ui_serial
+                        && app.panel.runtime.is_some()
+                        && app.panel.epoch == epoch
+                        && app.panel.close_epoch == close_epoch
+                        && app.panel.ui_serial == ui_serial
                         && current_scale.to_bits() == scale.to_bits();
                     if current {
                         match result {
                             Ok(snapshot) => {
                                 #[cfg(feature = "native-gl")]
-                                let accepted = if app.companion.as_ref().is_some_and(
+                                let accepted = if app.panel.companion.as_ref().is_some_and(
                                     |(_, _, kind)| *kind == RendererKind::FemtovgGl,
                                 ) {
                                     app.suspend_panel_gpu(Some((snapshot, scale)))
@@ -1508,7 +1509,7 @@ impl App {
                                 }
                             }
                         }
-                    } else if app.panel_target {
+                    } else if app.panel.target {
                         drop(result);
                         let qh = app.qh.clone();
                         let indices = app
@@ -1521,8 +1522,8 @@ impl App {
                         for index in indices {
                             app.draw(index, &qh);
                         }
-                    } else if !app.panel_target
-                        && app.panel_runtime.is_some()
+                    } else if !app.panel.target
+                        && app.panel.runtime.is_some()
                         && let Err(error) = app.start_panel_snapshot()
                     {
                         app.fail(error);
@@ -1530,13 +1531,13 @@ impl App {
                 }
                 calloop::channel::Event::Closed => {
                     if let Some(error) = panel_snapshot_worker_failure(&mut worker, completed) {
-                        app.panel_snapshot_pending = false;
+                        app.panel.snapshot_pending = false;
                         app.fail(error);
                     }
                 }
             }
         }) {
-            self.panel_snapshot_pending = false;
+            self.panel.snapshot_pending = false;
             return Err(error.into());
         }
         Ok(())
@@ -1550,6 +1551,7 @@ impl App {
         keep_renderer: bool,
     ) -> Result<(), Box<dyn Error>> {
         if !self
+            .panel
             .companion
             .as_ref()
             .is_some_and(|(_, _, kind)| *kind == RendererKind::FemtovgGl)
@@ -1565,7 +1567,7 @@ impl App {
                 (surface.width as f32 * scale).ceil() as u32,
                 (surface.height as f32 * scale).ceil() as u32,
             )?;
-            if let Some((_, renderer, _)) = &mut self.companion {
+            if let Some((_, renderer, _)) = &mut self.panel.companion {
                 renderer.release_gpu_resources(keep_renderer);
                 if !keep_renderer {
                     *renderer = bead_render::renderer(RendererKind::FemtovgGl)?;
@@ -1583,7 +1585,7 @@ impl App {
         &mut self,
         f: impl FnOnce(&mut Self),
     ) -> Result<(), Box<dyn Error>> {
-        let bound = keeps_gl_closed(self.companion.as_ref().map(|(_, _, kind)| *kind))
+        let bound = keeps_gl_closed(self.panel.companion.as_ref().map(|(_, _, kind)| *kind))
             && !self.surfaces.iter().any(|s| s.companion && s.gl.is_some())
             && self
                 .gl
@@ -1603,7 +1605,7 @@ impl App {
     fn end_kept_gl(&mut self) -> Result<(), Box<dyn Error>> {
         let cpu = bead_render::renderer(RendererKind::Cpu)?;
         self.with_kept_gl_context(|app| {
-            if let Some((_, renderer, kind)) = &mut app.companion {
+            if let Some((_, renderer, kind)) = &mut app.panel.companion {
                 *renderer = cpu;
                 *kind = RendererKind::Cpu;
             }
@@ -1626,7 +1628,7 @@ impl App {
         println!(
             "PANEL_GPU_SUSPENDED shared_context_retained={} kept_renderer=false snapshot={} reason=grace monotonic_ns={}",
             self.gl.is_some(),
-            self.panel_snapshot_pending,
+            self.panel.snapshot_pending,
             monotonic_ns()
         );
         Ok(())
@@ -1643,25 +1645,26 @@ impl App {
         let snapshot_taken = snapshot.is_some();
         // B0338: read before the release, which may replace the renderer.
         let gl_texture_peak = self
+            .panel
             .companion
             .as_mut()
             .map_or(0, |(_, renderer, _)| renderer.take_texture_peak());
         self.release_companion_gpu_resources(!snapshot_taken)?;
         if let Some((snapshot, scale)) = snapshot {
             let snapshot = snapshot.accept()?;
-            let frozen = if let Some((scene, _, _)) = self.companion.as_ref() {
+            let frozen = if let Some((scene, _, _)) = self.panel.companion.as_ref() {
                 accepted_frozen_snapshot(&snapshot, scene, scale)?
             } else {
                 false
             };
-            if let Some((_, renderer, kind)) = &mut self.companion {
+            if let Some((_, renderer, kind)) = &mut self.panel.companion {
                 *renderer = Box::new(snapshot);
                 *kind = RendererKind::Cpu;
-                self.panel_cpu_cached = true;
+                self.panel.cpu_cached = true;
             }
             if frozen {
                 self.release_panel_prepared();
-            } else if let Some((scene, _, _)) = &mut self.companion {
+            } else if let Some((scene, _, _)) = &mut self.panel.companion {
                 // Preserve the legacy reveal/direct fallback handoff. Those frames
                 // are not frozen snapshots and must not retire source ownership.
                 scene.prepared.clear();
@@ -1716,9 +1719,9 @@ impl App {
             // SAFETY: renderers and all EGL surfaces are gone; the CPU bar owns no EGL objects.
             unsafe { transport.shutdown_exclusive() }?;
         }
-        self.options.lazy_gl = true;
-        self.companion_policy = Default::default();
-        self.panel_gpu_suspended = true;
+        self.panel.lazy_gl = true;
+        self.panel.policy = Default::default();
+        self.panel.gpu_suspended = true;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         unsafe {
             libc::malloc_trim(0);
@@ -1726,31 +1729,31 @@ impl App {
         println!(
             "PANEL_GPU_SUSPENDED shared_context_retained={} kept_renderer={} snapshot={snapshot_taken} gl_texture_peak={gl_texture_peak} monotonic_ns={}",
             self.gl.is_some(),
-            keeps_gl_closed(self.companion.as_ref().map(|(_, _, kind)| *kind)),
+            keeps_gl_closed(self.panel.companion.as_ref().map(|(_, _, kind)| *kind)),
             monotonic_ns()
         );
         if !snapshot_taken {
             // Guarded like close_panel's snapshot timer: a reopen bumps the close epoch.
-            let (epoch, close_epoch) = (self.panel_epoch, self.panel_close_epoch);
+            let (epoch, close_epoch) = (self.panel.epoch, self.panel.close_epoch);
             self.loop_handle.insert_source(
                 Timer::from_duration(KEPT_GL_GRACE),
                 move |_, _, app| {
-                    let kept = app.panel_gpu_suspended
-                        && keeps_gl_closed(app.companion.as_ref().map(|(_, _, kind)| *kind));
+                    let kept = app.panel.gpu_suspended
+                        && keeps_gl_closed(app.panel.companion.as_ref().map(|(_, _, kind)| *kind));
                     let same_close =
-                        app.panel_epoch == epoch && app.panel_close_epoch == close_epoch;
-                    if !kept_gl_grace_due(app.panel_target, same_close, kept) {
+                        app.panel.epoch == epoch && app.panel.close_epoch == close_epoch;
+                    if !kept_gl_grace_due(app.panel.target, same_close, kept) {
                         return TimeoutAction::Drop;
                     }
                     let retained = app
-                        .options
-                        .panel_spec
+                        .panel
+                        .spec
                         .as_ref()
                         .is_some_and(|spec| spec.retain_when_closed);
                     if kept_gl_end_retires(
                         retained,
-                        app.panel_dock_transition.is_some(),
-                        app.pearl.is_some(),
+                        app.panel.dock_transition.is_some(),
+                        app.panel.pearl.is_some(),
                     ) {
                         // B0435: no warm park (the handoff variant skips it): this view is done.
                         app.release_panel_for_handoff();
@@ -1775,7 +1778,7 @@ impl App {
         scale: f32,
     ) -> Result<(), Box<dyn Error>> {
         let snapshot = prepared.accept()?;
-        let frozen = if let Some((scene, _, kind)) = self.companion.as_ref() {
+        let frozen = if let Some((scene, _, kind)) = self.panel.companion.as_ref() {
             *kind == RendererKind::Cpu && accepted_frozen_snapshot(&snapshot, scene, scale)?
         } else {
             false
@@ -1783,7 +1786,7 @@ impl App {
         if !frozen {
             return Ok(());
         }
-        if let Some((_, renderer, _)) = &mut self.companion {
+        if let Some((_, renderer, _)) = &mut self.panel.companion {
             *renderer = Box::new(snapshot);
         }
         self.release_panel_prepared();
@@ -1791,20 +1794,21 @@ impl App {
     }
 
     fn release_panel_prepared(&mut self) {
-        let Some((scene, _, _)) = self.companion.as_mut() else {
+        let Some((scene, _, _)) = self.panel.companion.as_mut() else {
             return;
         };
-        if let Some(source) = self.panel_runtime.as_mut() {
+        if let Some(source) = self.panel.runtime.as_mut() {
             source.release_prepared(scene);
         }
         scene.prepared.clear();
     }
 
     pub(super) fn panel_snapshot_ready(&self) -> bool {
-        !self.panel_target
-            && self.panel_dock_transition.is_none()
+        !self.panel.target
+            && self.panel.dock_transition.is_none()
             && !self
-                .panel_animations
+                .panel
+                .animations
                 .active(self.started.elapsed().as_secs_f64())
             && self
                 .surfaces
@@ -1912,37 +1916,39 @@ impl App {
         if !self.surfaces[index].companion {
             return Ok(());
         }
-        let desired = self.options.companion.as_ref().map(|(_, kind)| *kind);
+        let desired = self.panel.option_companion.as_ref().map(|(_, kind)| *kind);
         if desired != Some(RendererKind::FemtovgGl) {
             return Ok(());
         }
         #[cfg(feature = "native-gl")]
-        if self.panel_target
+        if self.panel.target
             && self
+                .panel
                 .companion
                 .as_ref()
                 .is_some_and(|(_, _, kind)| *kind != RendererKind::FemtovgGl)
-            && (!self.options.lazy_gl || self.gl.is_some())
+            && (!self.panel.lazy_gl || self.gl.is_some())
             && !self.animations.active(self.started.elapsed().as_secs_f64())
             && !self
-                .panel_animations
+                .panel
+                .animations
                 .active(self.started.elapsed().as_secs_f64())
         {
             // The warm CPU snapshot is the fallback while a lazy GL context is
             // being prepared. Once GL is ready, promote before relayout/buffer
             // callback gates can defer the first visible panel frame.
-            if let Some((_, renderer, kind)) = &mut self.companion {
+            if let Some((_, renderer, kind)) = &mut self.panel.companion {
                 *renderer = bead_render::renderer(RendererKind::FemtovgGl)?;
                 *kind = RendererKind::FemtovgGl;
             }
-            if let Some(source) = self.panel_runtime.as_mut() {
+            if let Some(source) = self.panel.runtime.as_mut() {
                 source.restore_image_policy();
             }
             self.surfaces[index].visual_damage = Default::default();
             println!("RENDER_POLICY companion=true transition=cpu-to-gl");
             return Ok(());
         }
-        if !self.options.lazy_gl
+        if !self.panel.lazy_gl
             || !self.surfaces[index].configured
             || self.surfaces[index].callbacks.pending
             || self.surfaces[index].scale_relayout_pending
@@ -1954,8 +1960,8 @@ impl App {
             || (self.options.renderer == RendererKind::Cpu
                 && self.gl.is_none()
                 && self
-                    .options
-                    .panel_spec
+                    .panel
+                    .spec
                     .as_ref()
                     .is_some_and(|s| s.retain_when_closed))
         {
@@ -1966,21 +1972,22 @@ impl App {
         // existing GL renderer warm during prewarm, but let an idle CPU panel
         // hand off and return using its already rendered pixels.
         let animated = self.options.animate
-            || (self.panel_dock_transition.is_none()
-                && (self.animations.active(now) || self.panel_animations.active(now)));
-        let promote = self.companion_policy.frame(now, animated);
+            || (self.panel.dock_transition.is_none()
+                && (self.animations.active(now) || self.panel.animations.active(now)));
+        let promote = self.panel.policy.frame(now, animated);
         #[cfg(feature = "native-gl")]
-        let promote = if self.panel_dock_transition.is_none()
+        let promote = if self.panel.dock_transition.is_none()
             && self.gl.is_some()
             && self
-                .options
-                .panel_spec
+                .panel
+                .spec
                 .as_ref()
                 .is_some_and(|s| s.retain_when_closed)
         {
             // Cold content may use already-prepared GL immediately. A warm open
             // paints its CPU snapshot while the one replacement context starts.
-            self.companion
+            self.panel
+                .companion
                 .as_ref()
                 .is_some_and(|(_, _, kind)| *kind != RendererKind::FemtovgGl)
                 && !animated
@@ -1988,48 +1995,48 @@ impl App {
             promote
         };
         if promote {
-            if let Some((_, renderer, kind)) = &mut self.companion {
+            if let Some((_, renderer, kind)) = &mut self.panel.companion {
                 *renderer = bead_render::renderer(RendererKind::FemtovgGl)?;
                 *kind = RendererKind::FemtovgGl;
             }
-            if let Some(source) = self.panel_runtime.as_mut() {
+            if let Some(source) = self.panel.runtime.as_mut() {
                 source.restore_image_policy();
             }
             self.surfaces[index].visual_damage = Default::default();
             println!("RENDER_POLICY companion=true transition=cpu-to-gl");
             // A retained panel keeps its prepared renderer along with its
             // worker/layer. Replacing that single panel releases all three.
-            if !self.release_timer
+            if !self.panel.release_timer
                 && !self
-                    .options
-                    .panel_spec
+                    .panel
+                    .spec
                     .as_ref()
                     .is_some_and(|spec| spec.retain_when_closed)
             {
                 let qh = qh.clone();
                 self.loop_handle.insert_source(Timer::from_duration(Duration::from_secs(2)), move |_, _, app| {
-                    if !app.release_timer||app.companion.is_none(){return TimeoutAction::Drop;}
+                    if !app.panel.release_timer||app.panel.companion.is_none(){return TimeoutAction::Drop;}
                     let now = app.started.elapsed().as_secs_f64();
-                    if app.panel_target
+                    if app.panel.target
                         && app
                             .surfaces
                             .iter()
                             .any(|surface| surface.companion && surface.pointer_visual.is_some())
                     {
-                        app.companion_policy.touch(now);
+                        app.panel.policy.touch(now);
                         return TimeoutAction::ToDuration(Duration::from_secs_f64(
-                            app.companion_policy.remaining(now),
+                            app.panel.policy.remaining(now),
                         ));
                     }
                     if app.surfaces.iter().any(|surface| surface.prepared_native.is_some()) {
-                        app.companion_policy.frame(now, true);
+                        app.panel.policy.frame(now, true);
                     }
-                    if app.companion_policy.expire(now) {
+                    if app.panel.policy.expire(now) {
                         #[cfg(feature="native-gl")]
                         if let Err(error) = app.release_companion_gpu_resources(false) {
                             app.fail(error); return TimeoutAction::Drop;
                         }
-                        if let Some((_, renderer, kind)) = &mut app.companion {
+                        if let Some((_, renderer, kind)) = &mut app.panel.companion {
                             match bead_render::renderer(RendererKind::Cpu) {
                                 Ok(cpu) => { *renderer = cpu; *kind = RendererKind::Cpu; }
                                 Err(error) => { app.fail(error); return TimeoutAction::Drop; }
@@ -2062,19 +2069,19 @@ impl App {
                             if !app.has_gpu_surfaces() { app.gpu = None; }
                         }
                         println!("RENDER_POLICY companion=true transition=gl-to-cpu shared_context_released={}", app.options.renderer == RendererKind::Cpu);
-                        app.release_timer = false;
+                        app.panel.release_timer = false;
                         let indices: Vec<_> = app.surfaces.iter().enumerate().filter(|(_, s)| s.companion).map(|(i, _)| i).collect();
                         for i in indices { app.draw(i, &qh); }
                         TimeoutAction::Drop
                     } else {
-                        TimeoutAction::ToDuration(Duration::from_secs_f64(app.companion_policy.remaining(now)))
+                        TimeoutAction::ToDuration(Duration::from_secs_f64(app.panel.policy.remaining(now)))
                     }
                 })?;
-                self.release_timer = true;
+                self.panel.release_timer = true;
             }
         } else if self.surfaces[index].frames == 0
             // B0334: a retained panel that closed on GL is still GL: its first frame paints on GL.
-            && !keeps_gl_closed(self.companion.as_ref().map(|(_, _, kind)| *kind))
+            && !keeps_gl_closed(self.panel.companion.as_ref().map(|(_, _, kind)| *kind))
         {
             self.surfaces[index].redraw = true;
             println!("RENDER_POLICY companion=true first_frame=cpu");
@@ -2091,7 +2098,8 @@ impl App {
         let surface = &mut self.surfaces[index];
         let (w, h, _, _) = buffer_dimensions(surface.width, surface.height, surface.scale120)?;
         let renderer_kind = if surface.companion {
-            self.companion
+            self.panel
+                .companion
                 .as_ref()
                 .map_or(RendererKind::Cpu, |(_, _, kind)| *kind)
         } else {
@@ -2160,7 +2168,7 @@ impl App {
         }
         if self.surfaces[index].companion
             && self.surfaces[index].panel_unmapped
-            && !self.panel_target
+            && !self.panel.target
         {
             // Keep the resident scene and renderer warm, but don't remap a closed
             // layer when its provider publishes a background model update.
@@ -2174,7 +2182,7 @@ impl App {
             self.surfaces[index].layer.commit();
             return;
         }
-        if self.surfaces[index].companion && self.panel_gpu_suspended && !self.panel_target {
+        if self.surfaces[index].companion && self.panel.gpu_suspended && !self.panel.target {
             return;
         }
         #[cfg(feature = "native-gl")]
@@ -2191,7 +2199,7 @@ impl App {
         if self.surfaces[index].companion {
             // A worker failure publishes an error scene. A loading worker must never
             // expose the fallback buffer, even when hydration takes longer than a frame.
-            if self.panel_resuming || (!self.panel_ready && !self.panel_fallback_ready) {
+            if self.panel.resuming || (!self.panel.ready && !self.panel.fallback_ready) {
                 self.surfaces[index].redraw = true;
                 return;
             }
@@ -2199,6 +2207,7 @@ impl App {
             if self.gl_preparation.is_some()
                 && self.gl.is_none()
                 && self
+                    .panel
                     .companion
                     .as_ref()
                     .is_some_and(|(_, _, kind)| *kind == RendererKind::FemtovgGl)
@@ -2209,9 +2218,10 @@ impl App {
                 return;
             }
             #[cfg(feature = "native-gl")]
-            if self.options.companion.as_ref().map(|(_, kind)| *kind)
+            if self.panel.option_companion.as_ref().map(|(_, kind)| *kind)
                 == Some(RendererKind::FemtovgGl)
                 && self
+                    .panel
                     .companion
                     .as_ref()
                     .is_some_and(|(_, _, kind)| *kind == RendererKind::Cpu)
@@ -2223,13 +2233,13 @@ impl App {
                 return;
             }
             #[cfg(feature = "native-gl")]
-            if self.options.companion.as_ref().map(|(_, kind)| *kind)
+            if self.panel.option_companion.as_ref().map(|(_, kind)| *kind)
                 == Some(RendererKind::FemtovgGl)
-                && let Some((scene, renderer, kind)) = self.companion.as_ref()
+                && let Some((scene, renderer, kind)) = self.panel.companion.as_ref()
                 && *kind == RendererKind::Cpu
                 && !self
-                    .options
-                    .panel_spec
+                    .panel
+                    .spec
                     .as_ref()
                     .is_some_and(|spec| spec.fallback_factory.is_some())
                 && !renderer
@@ -2239,22 +2249,22 @@ impl App {
                 self.surfaces[index].redraw = true;
                 return;
             }
-            std::mem::swap(&mut self.animations, &mut self.panel_animations);
+            std::mem::swap(&mut self.animations, &mut self.panel.animations);
             let previous_frames = self.surfaces[index].frames;
             // CPU label repaints may replace a frame while its callback is still
             // pending. Every parent submission must omit the child-owned slider;
             // otherwise the retained pre-drag fill flashes underneath its pose.
             self.pointer_visual_position(index);
-            let original = self
-                .pointer_visual_scene(index)
-                .map(|scene| std::mem::replace(&mut self.companion.as_mut().unwrap().0, scene));
+            let original = self.pointer_visual_scene(index).map(|scene| {
+                std::mem::replace(&mut self.panel.companion.as_mut().unwrap().0, scene)
+            });
             self.draw_current(index, qh);
             if let Some(scene) = original {
-                self.companion.as_mut().unwrap().0 = scene;
+                self.panel.companion.as_mut().unwrap().0 = scene;
             }
             let pending = (self.surfaces[index].frames > previous_frames)
                 .then(|| self.pointer_visual_retire(index));
-            std::mem::swap(&mut self.animations, &mut self.panel_animations);
+            std::mem::swap(&mut self.animations, &mut self.panel.animations);
             #[cfg(feature = "native-gl")]
             if self.surfaces[index].gl_prepare_pending {
                 self.surfaces[index].gl_prepare_pending = false;
@@ -2338,7 +2348,7 @@ impl App {
     fn draw_current(&mut self, index: usize, qh: &QueueHandle<Self>) {
         let draw_start = self.started.elapsed().as_secs_f64();
         if (if self.surfaces[index].companion {
-            self.panel_runtime.as_ref()
+            self.panel.runtime.as_ref()
         } else {
             self.runtime.as_ref()
         })
@@ -2350,9 +2360,10 @@ impl App {
 
         if self.surfaces[index].companion
             && self
-                .panel_cover
+                .panel
+                .cover
                 .as_ref()
-                .is_some_and(|(serial, _)| self.panel_ui_serial < *serial)
+                .is_some_and(|(serial, _)| self.panel.ui_serial < *serial)
         {
             return;
         }
@@ -2370,7 +2381,7 @@ impl App {
         }
         if self.surfaces[index].layer_motion_active && self.surfaces[index].native.is_none() {
             let wanted_open = if self.surfaces[index].companion {
-                self.panel_target
+                self.panel.target
             } else {
                 self.scene.motion.as_ref().is_some_and(|motion| motion.open)
             };
@@ -2389,8 +2400,8 @@ impl App {
             return;
         }
         if self.surfaces[index].companion
-            && self.panel_dock_transition.is_some()
-            && let Some((scene, _, _)) = self.companion.as_ref()
+            && self.panel.dock_transition.is_some()
+            && let Some((scene, _, _)) = self.panel.companion.as_ref()
         {
             let output = self.surfaces[index].output.clone();
             self.position_panel_surface(&self.surfaces[index].layer, &output, scene);
@@ -2443,13 +2454,13 @@ impl App {
         let result = (|| -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "native-gl")]
             if self.surfaces[index].companion
-                && let Some(error) = self.panel_gl_prewarm_error.take()
+                && let Some(error) = self.panel.gl_prewarm_error.take()
             {
                 return Err(Box::new(GpuUnavailable(error)));
             }
             let s = &mut self.surfaces[index];
             let command_promotion_pending = should_stage_command_promotion(
-                self.promotion_pending,
+                self.panel.promotion_pending,
                 s.companion,
                 s.configured,
                 s.layer_promotion.is_some(),
@@ -2459,23 +2470,27 @@ impl App {
                 && !command_promotion_pending
                 && s.native.is_none()
                 && s.layer_motion.is_some()
-                && self.edge.tab.is_none()
+                && self.panel.tab.is_none()
                 && !bead_core::animation::reduced_motion()
                 && !self.options.background_blur
-                && self.companion.as_ref().is_some_and(|(scene, _, kind)| {
-                    layer_motion_renderer_supported(*kind)
-                        && scene.slide.is_none()
-                        && scene.motion.as_ref().is_some_and(|motion| {
-                            !bead_render::layer_motion::still_motion(motion)
+                && self
+                    .panel
+                    .companion
+                    .as_ref()
+                    .is_some_and(|(scene, _, kind)| {
+                        layer_motion_renderer_supported(*kind)
+                            && scene.slide.is_none()
+                            && scene.motion.as_ref().is_some_and(|motion| {
+                                !bead_render::layer_motion::still_motion(motion)
                                 && motion.origin.is_none() // B0499b: a morph is drawn per frame
-                                && (!self.panel_target
+                                && (!self.panel.target
                                     || !motion.reveal
                                     || reveal_contour_capable(
                                         scene,
                                         self.layer_motion_manager.as_ref(),
                                     ))
-                        })
-                });
+                            })
+                    });
             if s.configured
                 && !s.callbacks.pending
                 && !s.scale_relayout_pending
@@ -2484,12 +2499,13 @@ impl App {
                 })
             {
                 let generation = self
+                    .panel
                     .companion
                     .as_ref()
                     .map_or(self.scene.resource_revision, |(scene, _, _)| {
                         scene.resource_revision
                     });
-                let source_epoch = if s.companion { self.panel_epoch } else { 0 };
+                let source_epoch = if s.companion { self.panel.epoch } else { 0 };
                 let (w, h, _, _) = buffer_dimensions(s.width, s.height, s.scale120)?;
                 buffer_px = (w, h);
                 wl_surface.damage_buffer(0, 0, w, h);
@@ -2511,10 +2527,10 @@ impl App {
                         qh,
                         PresentationData {
                             content: s.companion
-                                && self.panel_open.as_ref().is_some_and(|o| o.content),
+                                && self.panel.open.as_ref().is_some_and(|o| o.content),
                             source_epoch,
                             visibility: if s.companion {
-                                self.panel_close_epoch
+                                self.panel.close_epoch
                             } else {
                                 0
                             },
@@ -2533,12 +2549,12 @@ impl App {
                         // The held first pose (a reveal's zero-area frame) is not drawn by niri, so its
                         // callback only comes on the ~1 s fallback timer and the motion would not start
                         // until then. Draw the next pose a frame later unless a commit got there first (B0294).
-                        let (epoch, frames) = (self.panel_epoch, s.frames + 1);
+                        let (epoch, frames) = (self.panel.epoch, s.frames + 1);
                         let (identity, kick) = (wl_surface.clone(), qh.clone());
                         let _ = self.loop_handle.insert_source(
                             Timer::from_duration(Duration::from_millis(16)),
                             move |_, _, app| {
-                                if app.panel_epoch == epoch
+                                if app.panel.epoch == epoch
                                     && let Some(i) = app
                                         .surfaces
                                         .iter()
@@ -2566,8 +2582,11 @@ impl App {
                 return Ok(());
             }
             let (scene, renderer, _kind, panel) = if s.companion {
-                let (scene, renderer, kind) =
-                    self.companion.as_mut().ok_or("missing companion scene")?;
+                let (scene, renderer, kind) = self
+                    .panel
+                    .companion
+                    .as_mut()
+                    .ok_or("missing companion scene")?;
                 (scene, renderer, *kind, true)
             } else {
                 (
@@ -2581,7 +2600,7 @@ impl App {
                 return Ok(());
             }
             // B0422: the next draw presents a pose prepared ahead while it is still current.
-            let epochs = (self.panel_epoch, self.panel_close_epoch);
+            let epochs = (self.panel.epoch, self.panel.close_epoch);
             let key = (s.ui_serial, (s.width, s.height), s.scale120, _kind, epochs);
             let elapsed = self.started.elapsed().as_secs_f64();
             let (pose_at, ready) = match s.ahead.take() {
@@ -2606,7 +2625,7 @@ impl App {
                     || (command_promotion_pending && s.layer_motion_active));
             if s.scale_relayout_pending {
                 let deferred = if s.companion {
-                    self.panel_runtime.as_ref()
+                    self.panel.runtime.as_ref()
                 } else {
                     self.runtime.as_ref()
                 }
@@ -2627,8 +2646,8 @@ impl App {
                 let now = pose_at.unwrap_or(elapsed);
                 let open = if self.options.animate {
                     ((now - 3.).max(0.) % 2.) >= 1. || now < 3.
-                } else if s.companion && self.options.panel_spec.is_some() {
-                    self.panel_target
+                } else if s.companion && self.panel.spec.is_some() {
+                    self.panel.target
                 } else {
                     motion.open
                 };
@@ -2684,7 +2703,8 @@ impl App {
                     let origin = surface_at();
                     let (x, y) = (origin.0 as f32 + x, origin.1 as f32 + y);
                     let origin = self
-                        .panel_origin
+                        .panel
+                        .origin
                         .map(|(r, radius)| (r.translated(-x, -y), radius))
                         .or_else(|| scene.edge_origin()); // B0504: no trigger, the joined edge's centre
                     if let Some(m) = scene.motion.as_mut() {
@@ -2709,16 +2729,17 @@ impl App {
                 // Not in a pass ahead (B0502): the desync tab would commit that future pose at once.
                 if panel
                     && !drawing_ahead
-                    && self.edge.tab.is_some()
+                    && self.panel.tab.is_some()
                     && let Some(body) = scene.posed_body()
                 {
                     let origin = surface_at();
                     self.edge.pose_tab(
+                        &mut self.panel.tab,
                         body,
                         progress,
                         origin,
                         (dx, dy),
-                        self.panel_target,
+                        self.panel.target,
                         s.scale120,
                         self.options.edge_art.as_ref(),
                     );
@@ -2732,8 +2753,8 @@ impl App {
             }
             if panel {
                 if self
-                    .options
-                    .panel_spec
+                    .panel
+                    .spec
                     .as_ref()
                     .is_none_or(|spec| spec.position.is_none())
                     && scene.motion.as_ref().is_none_or(|m| {
@@ -2801,7 +2822,7 @@ impl App {
                             surface: wl_surface.clone(),
                             epoch,
                             generation: scene.resource_revision,
-                            source_epoch: self.panel_epoch,
+                            source_epoch: self.panel.epoch,
                         },
                     );
                     s.callbacks.pending = true;
@@ -2891,7 +2912,7 @@ impl App {
                 && !s.layer_promoted
                 && !command_promotion_pending
                 && s.layer_motion.is_some()
-                && self.edge.tab.is_none()
+                && self.panel.tab.is_none()
                 && layer_motion_active
                 && !bead_core::animation::reduced_motion()
                 && !self.options.background_blur
@@ -2946,14 +2967,15 @@ impl App {
             }
             if panel
                 && self.options.interactive
-                && (!s.companion || self.options.panel_spec.is_some())
+                && (!s.companion || self.panel.spec.is_some())
                 && !(s.layer_motion_active && !layer_motion_target_changed)
             {
-                let spec = self.options.panel_spec.as_ref();
+                let spec = self.panel.spec.as_ref();
                 let passive = s.companion && spec.is_some_and(|spec| spec.passive);
                 let text_focus = s.companion
                     && self
-                        .panel_runtime
+                        .panel
+                        .runtime
                         .as_ref()
                         .is_some_and(|source| source.surrounding_text().is_some());
                 let keyboard_focus = text_focus
@@ -2961,15 +2983,15 @@ impl App {
                     || spec.is_some_and(|spec| spec.keyboard_focus && !spec.text_focus_only);
                 let visible = if layer_motion_candidate {
                     layer_motion_opening.unwrap_or(false)
-                        && if s.companion && self.options.panel_spec.is_some() {
-                            self.panel_target
+                        && if s.companion && self.panel.spec.is_some() {
+                            self.panel.target
                         } else {
                             true
                         }
                 } else {
                     scene.opacity > 0.001
-                        && if s.companion && self.options.panel_spec.is_some() {
-                            self.panel_target
+                        && if s.companion && self.panel.spec.is_some() {
+                            self.panel.target
                         } else {
                             scene.motion.as_ref().is_none_or(|m| m.open)
                         }
@@ -3014,9 +3036,10 @@ impl App {
                 let interactivity = panel_keyboard_mode(
                     focus_visible,
                     s.companion
-                        && (self.pearl.is_some()
+                        && (self.panel.pearl.is_some()
                             || self
-                                .panel_runtime
+                                .panel
+                                .runtime
                                 .as_ref()
                                 .is_some_and(|source| !source.outside_dismiss())),
                     self.options.test_keyboard || s.companion,
@@ -3088,7 +3111,7 @@ impl App {
                             surface: wl_surface.clone(),
                             epoch,
                             generation: scene.resource_revision,
-                            source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                            source_epoch: if s.companion { self.panel.epoch } else { 0 },
                         },
                     );
                 }
@@ -3301,7 +3324,7 @@ impl App {
                                 surface: wl_surface.clone(),
                                 epoch,
                                 generation: source_scene.resource_revision,
-                                source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                                source_epoch: if s.companion { self.panel.epoch } else { 0 },
                             },
                         );
                     }
@@ -3317,10 +3340,10 @@ impl App {
                             qh,
                             PresentationData {
                                 content: s.companion
-                                    && self.panel_open.as_ref().is_some_and(|o| o.content),
-                                source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                                    && self.panel.open.as_ref().is_some_and(|o| o.content),
+                                source_epoch: if s.companion { self.panel.epoch } else { 0 },
                                 visibility: if s.companion {
-                                    self.panel_close_epoch
+                                    self.panel.close_epoch
                                 } else {
                                     0
                                 },
@@ -3422,7 +3445,7 @@ impl App {
             // B0419: moving planes paint at main's offset. One renderer draws every layer surface,
             // so each draw sets its own target's shifts, empty without planes.
             let target = if s.companion {
-                crate::scroll::Target::Panel(self.panel_epoch)
+                crate::scroll::Target::Panel(self.panel.epoch)
             } else {
                 let output = self.active_output_epoch.zip(self.active_output.clone());
                 crate::scroll::Target::Primary(
@@ -3580,13 +3603,13 @@ impl App {
                 let retained_gl_prepare = s.companion
                     && !s.gl_prepared
                     && self
-                        .options
-                        .panel_spec
+                        .panel
+                        .spec
                         .as_ref()
                         .is_some_and(|spec| spec.retain_when_closed);
                 // B0334: a visible panel uploads and presents its first GL frame in one draw.
-                let first_gl_upload = retained_gl_prepare && self.panel_target;
-                let retained_gl_prepare = retained_gl_prepare && !self.panel_target;
+                let first_gl_upload = retained_gl_prepare && self.panel.target;
+                let retained_gl_prepare = retained_gl_prepare && !self.panel.target;
                 let activate_started = Instant::now();
                 transport.activate(s.gl.as_ref().unwrap(), w as u32, h as u32)?;
                 if self.started.elapsed().as_secs_f64() > 2. {
@@ -3601,7 +3624,7 @@ impl App {
                             surface: wl_surface.clone(),
                             epoch: s.callbacks.request(),
                             generation: scene.resource_revision,
-                            source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                            source_epoch: if s.companion { self.panel.epoch } else { 0 },
                         },
                     );
                     s.callbacks.pending = true;
@@ -3698,7 +3721,7 @@ impl App {
                         surface: wl_surface.clone(),
                         epoch: s.callbacks.request(),
                         generation: scene.resource_revision,
-                        source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                        source_epoch: if s.companion { self.panel.epoch } else { 0 },
                     },
                 );
                 s.callbacks.pending = true;
@@ -3714,10 +3737,10 @@ impl App {
                         qh,
                         PresentationData {
                             content: s.companion
-                                && self.panel_open.as_ref().is_some_and(|o| o.content),
-                            source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                                && self.panel.open.as_ref().is_some_and(|o| o.content),
+                            source_epoch: if s.companion { self.panel.epoch } else { 0 },
                             visibility: if s.companion {
-                                self.panel_close_epoch
+                                self.panel.close_epoch
                             } else {
                                 0
                             },
@@ -3735,7 +3758,7 @@ impl App {
                 s.gl_prepared |= first_gl_upload;
                 bead_core::profile::split("swap");
                 if pending_promotion_staged {
-                    self.promotion_pending = false;
+                    self.panel.promotion_pending = false;
                 }
                 if s.promotion_state.renders_natural_extent() {
                     s.promoted_size = Some(render_size);
@@ -3861,7 +3884,7 @@ impl App {
                             surface: wl_surface.clone(),
                             epoch: s.callbacks.request(),
                             generation: scene.resource_revision,
-                            source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                            source_epoch: if s.companion { self.panel.epoch } else { 0 },
                         },
                     );
                     s.callbacks.pending = true;
@@ -3877,10 +3900,10 @@ impl App {
                             qh,
                             PresentationData {
                                 content: s.companion
-                                    && self.panel_open.as_ref().is_some_and(|o| o.content),
-                                source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                                    && self.panel.open.as_ref().is_some_and(|o| o.content),
+                                source_epoch: if s.companion { self.panel.epoch } else { 0 },
                                 visibility: if s.companion {
-                                    self.panel_close_epoch
+                                    self.panel.close_epoch
                                 } else {
                                     0
                                 },
@@ -3892,7 +3915,7 @@ impl App {
                     }
                     dev.queue.present(frame);
                     if pending_promotion_staged {
-                        self.promotion_pending = false;
+                        self.panel.promotion_pending = false;
                     }
                     if s.promotion_state.renders_natural_extent() {
                         s.promoted_size = Some(render_size);
@@ -4091,7 +4114,7 @@ impl App {
                         surface: wl_surface.clone(),
                         epoch,
                         generation: scene.resource_revision,
-                        source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                        source_epoch: if s.companion { self.panel.epoch } else { 0 },
                     },
                 );
                 s.callbacks.pending = true;
@@ -4107,10 +4130,10 @@ impl App {
                     &wl_surface,
                     qh,
                     PresentationData {
-                        content: s.companion && self.panel_open.as_ref().is_some_and(|o| o.content),
-                        source_epoch: if s.companion { self.panel_epoch } else { 0 },
+                        content: s.companion && self.panel.open.as_ref().is_some_and(|o| o.content),
+                        source_epoch: if s.companion { self.panel.epoch } else { 0 },
                         visibility: if s.companion {
-                            self.panel_close_epoch
+                            self.panel.close_epoch
                         } else {
                             0
                         },
@@ -4162,7 +4185,7 @@ impl App {
             }
             wl_surface.commit();
             if pending_promotion_staged {
-                self.promotion_pending = false;
+                self.panel.promotion_pending = false;
             }
             if s.promotion_state.renders_natural_extent() {
                 s.promoted_size = Some(render_size);
@@ -4177,7 +4200,7 @@ impl App {
                 s.layer_motion_plan = None;
                 s.layer_motion_resting_offset = None;
                 s.layer_motion_ui_serial = 0;
-                self.panel_frame_until = None;
+                self.panel.frame_until = None;
             }
             if replace_pending_ui {
                 let marked = s.callbacks.mark_replacement_used();
@@ -4226,7 +4249,7 @@ impl App {
         }
         if result.is_ok()
             && self.surfaces[index].companion
-            && self.panel_target
+            && self.panel.target
             && self.surfaces[index].frames > previous_frames
         {
             self.surfaces[index].panel_unmapped = false;
@@ -4239,7 +4262,8 @@ impl App {
             && self.surfaces[index].frames > previous_frames
         {
             if self
-                .panel_dock_transition
+                .panel
+                .dock_transition
                 .as_ref()
                 .is_some_and(|t| !t.started)
             {
@@ -4248,7 +4272,7 @@ impl App {
                 .dock_transition_progress(self.started.elapsed().as_secs_f64())
                 .is_some_and(|progress| progress >= 1.)
             {
-                self.panel_dock_transition = None;
+                self.panel.dock_transition = None;
             }
         }
         self.retire_native_cover(
@@ -4261,9 +4285,9 @@ impl App {
         {
             // Reverse handoff: native resources retire only after the attached
             // destination has committed accepted content, never on dock request.
-            self.panel_cover = None;
+            self.panel.cover = None;
             // The panel's input rect or position may have changed: move the catcher's hole.
-            if let Some(enabled) = self.dismiss.as_ref().map(|d| d.enabled)
+            if let Some(enabled) = self.panel.dismiss.as_ref().map(|d| d.enabled)
                 && let Err(error) = self.set_dismiss_enabled(enabled)
             {
                 self.fail(error);
@@ -4272,7 +4296,7 @@ impl App {
         let no_motion = motion_clock.is_none();
         if no_motion
             && self.surfaces[index].companion
-            && self.panel_target
+            && self.panel.target
             && self.surfaces[index].frames > previous_frames
         {
             self.panel_slide_finished(true); // B0456: a panel without a motion opens at once
@@ -4311,13 +4335,13 @@ impl App {
                 .is_some_and(|(_, active)| active);
             // B0456: a finished open, or one that needed no slide (from == to), is complete.
             if self.surfaces[index].companion
-                && self.panel_target
+                && self.panel.target
                 && opened.unwrap_or(!motion_active)
             {
                 self.panel_slide_finished(true);
             }
-            if self.surfaces[index].companion && self.panel_frame_until.is_none() && motion_active {
-                self.panel_frame_until = Some(committed_at + duration);
+            if self.surfaces[index].companion && self.panel.frame_until.is_none() && motion_active {
+                self.panel.frame_until = Some(committed_at + duration);
                 slide_start = Some((committed_at, duration));
             }
         }
@@ -4344,12 +4368,12 @@ impl App {
             let o = self.output.info(&s.output).and_then(|i| i.logical_size);
             let (x, y) = edges::surface_origin(l.anchor, l.margin, size, o.unwrap_or_default());
             let rect = Rect::new(x as f32, y as f32, size.0 as f32, size.1 as f32);
-            let scene = match &self.companion {
+            let scene = match &self.panel.companion {
                 Some((scene, _, _)) if s.companion => scene,
                 _ => &self.scene,
             };
             let id = scene.motion.as_ref().map_or("-", |m| m.id.as_str());
-            let tab = self.edge.tab.as_ref().filter(|_| s.companion);
+            let tab = self.panel.tab.as_ref().filter(|_| s.companion);
             let kind = if s.companion { "companion" } else { "panel" };
             super::overlay::panel_geom(
                 true,
@@ -4411,7 +4435,7 @@ impl App {
         }
         let companion = self.surfaces[index].companion;
         let s = &self.surfaces[index];
-        let in_progress = layer_motion_active || (companion && self.panel_open.is_some());
+        let in_progress = layer_motion_active || (companion && self.panel.open.is_some());
         if result.is_ok()
             && s.frames > previous_frames
             && let Some(delay) = missed_callback_delay(damage_px, in_progress, s.refresh_ns)
@@ -4430,14 +4454,15 @@ impl App {
             });
         }
         let arm_transient = if companion {
-            self.companion
+            self.panel
+                .companion
                 .as_mut()
                 .is_some_and(|(_, r, _)| r.take_transient_timer())
         } else {
             self.renderer.take_transient_timer()
         };
         if arm_transient {
-            let epoch = self.panel_epoch;
+            let epoch = self.panel.epoch;
             if let Err(error) = self.loop_handle.insert_source(
                 // B0205: the first check also starts quiet-time work (a close layer).
                 Timer::from_duration(Duration::from_millis(150)),
@@ -4445,7 +4470,7 @@ impl App {
                     // A pearl's renderer is only in `app.companion` while its slot is swapped in.
                     let remaining = if companion {
                         app.with_epoch(epoch, |app| {
-                            app.companion.as_mut().and_then(|(scene, r, _)| {
+                            app.panel.companion.as_mut().and_then(|(scene, r, _)| {
                                 r.idle_work(scene);
                                 r.trim_transient_idle()
                             })
@@ -4473,14 +4498,15 @@ impl App {
             self.trim_idle_shm(index);
             if self.surfaces[index].frames > previous_frames {
                 let revision = if companion {
-                    self.companion
+                    self.panel
+                        .companion
                         .as_ref()
                         .map(|(scene, _, _)| scene.resource_revision)
                 } else {
                     Some(self.scene.resource_revision)
                 };
                 let generation = revision
-                    .map(|revision| (if companion { self.panel_epoch } else { 0 }, revision));
+                    .map(|revision| (if companion { self.panel.epoch } else { 0 }, revision));
                 if self.surfaces[index].heap_trim_generation != generation {
                     self.surfaces[index].heap_trim_generation = generation;
                     // Acceptance precedes presenting the replacement. Wait until
@@ -4521,7 +4547,8 @@ impl App {
             if self.options.auto_fallback
                 && self.surfaces[index].companion
                 && companion_falls_back(
-                    self.companion
+                    self.panel
+                        .companion
                         .as_ref()
                         .is_some_and(|(_, _, kind)| *kind == RendererKind::FemtovgGl),
                     e.as_ref(),
@@ -4537,14 +4564,14 @@ impl App {
                         return;
                     }
                 };
-                if let Some((_, active, kind)) = &mut self.companion {
+                if let Some((_, active, kind)) = &mut self.panel.companion {
                     *active = renderer;
                     *kind = RendererKind::Cpu;
                 } else {
                     self.fail("companion renderer unavailable during GPU fallback");
                     return;
                 }
-                if let Some((_, desired)) = &mut self.options.companion {
+                if let Some((_, desired)) = &mut self.panel.option_companion {
                     // Keep this slot on CPU after fallback instead of retrying GL
                     // on every frame. A replacement panel may choose its own policy.
                     *desired = RendererKind::Cpu;
@@ -4561,8 +4588,8 @@ impl App {
                     surface.callbacks.invalidate();
                     surface.visual_damage = Default::default();
                 }
-                self.release_timer = false;
-                self.companion_policy = Default::default();
+                self.panel.release_timer = false;
+                self.panel.policy = Default::default();
                 #[cfg(feature = "native-gl")]
                 if self.options.renderer == RendererKind::Cpu
                     && !self.has_gl_surfaces()

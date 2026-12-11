@@ -773,7 +773,7 @@ impl App {
             return;
         };
         if matches!(&event, UiEvent::CompanionSelectAt { .. })
-            && let Some(previous) = self.panel_canvas_owner.replace(epoch)
+            && let Some(previous) = self.panel.canvas_owner.replace(epoch)
             && previous != epoch
             && let Some(sender) = &self.event_sender
         {
@@ -1387,10 +1387,10 @@ impl App {
         if self
             .canvases
             .get(key)
-            .is_some_and(|canvas| Some(canvas.epoch) == self.panel_canvas_owner)
+            .is_some_and(|canvas| Some(canvas.epoch) == self.panel.canvas_owner)
         {
             self.close_panel();
-            self.panel_canvas_owner = None;
+            self.panel.canvas_owner = None;
         }
         if let Some(canvas) = self.canvases.remove(key) {
             self.cancel_scroll(&scroll::Target::Canvas(canvas.epoch));

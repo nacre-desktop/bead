@@ -358,7 +358,8 @@ impl App {
     pub(super) fn pointer_visual_begin(&mut self, index: usize, x: f32, y: f32) {
         if !self.surfaces[index].companion
             || self
-                .panel_animations
+                .panel
+                .animations
                 .active(self.started.elapsed().as_secs_f64())
         {
             return;
@@ -373,7 +374,7 @@ impl App {
             }
             return;
         }
-        let Some(spec) = self.panel_runtime.as_ref().and_then(|source| {
+        let Some(spec) = self.panel.runtime.as_ref().and_then(|source| {
             source
                 .drag_visuals()
                 .into_iter()
@@ -392,7 +393,7 @@ impl App {
         x: f32,
     ) -> Result<(), Box<dyn Error>> {
         let _create = bead_core::profile::Span::new("slider_create");
-        let Some((original, _, _)) = &self.companion else {
+        let Some((original, _, _)) = &self.panel.companion else {
             return Ok(());
         };
         let Some(draw) = painted_layer(original, &spec.id) else {
@@ -557,7 +558,8 @@ impl App {
             position: None,
             pixels: (width, height),
         });
-        self.companion_policy
+        self.panel
+            .policy
             .touch(self.started.elapsed().as_secs_f64());
         // Removing the parent copy and mapping the child happen on the same parent commit.
         let qh = self.qh.clone();
@@ -572,7 +574,8 @@ impl App {
         if visual.released || visual.retiring {
             return false;
         }
-        self.companion_policy
+        self.panel
+            .policy
             .touch(self.started.elapsed().as_secs_f64());
         visual.x = pose(&visual.spec, x);
         visual.received = monotonic_ns();
@@ -583,7 +586,7 @@ impl App {
         visual.timer = true;
         let parent = self.surfaces[index].wl_surface().clone();
         if arm {
-            let epoch = self.panel_epoch;
+            let epoch = self.panel.epoch;
             if let Err(error) = self.loop_handle.insert_source(
                 Timer::from_duration(Duration::from_millis(34)),
                 move |_, _, app| {
@@ -623,7 +626,8 @@ impl App {
         }
     }
     pub(super) fn pointer_visual_release(&mut self, index: usize) {
-        self.companion_policy
+        self.panel
+            .policy
             .touch(self.started.elapsed().as_secs_f64());
         // A release is an ordering barrier, not another replaceable motion.
         self.pointer_visual_commit_now(index);
@@ -669,7 +673,7 @@ impl App {
         }
         visual.commit_queued = true;
         let parent = surface.wl_surface().clone();
-        let epoch = self.panel_epoch;
+        let epoch = self.panel.epoch;
         self.loop_handle.insert_idle(move |app| {
             app.with_epoch(epoch, |app| {
                 if let Some(index) = app.surfaces.iter().position(|s| s.wl_surface() == &parent) {
@@ -701,14 +705,18 @@ impl App {
         }
         let s = &mut self.surfaces[index];
         let parent = s.wl_surface().clone();
-        let generation = self.companion.as_ref().map_or(0, |c| c.0.resource_revision);
+        let generation = self
+            .panel
+            .companion
+            .as_ref()
+            .map_or(0, |c| c.0.resource_revision);
         parent.frame(
             &self.qh,
             FrameData {
                 surface: parent.clone(),
                 epoch: s.callbacks.request(),
                 generation,
-                source_epoch: self.panel_epoch,
+                source_epoch: self.panel.epoch,
             },
         );
         if let Some(presentation) = &self.presentation {
@@ -737,15 +745,16 @@ impl App {
             .id
             .clone();
         let live = self
-            .panel_runtime
+            .panel
+            .runtime
             .as_ref()
             .and_then(|source| source.drag_visuals().into_iter().find(|v| v.id == id));
         let s = &mut self.surfaces[index];
         let visual = s.pointer_visual.as_mut()?;
-        let scene = &self.companion.as_ref()?.0;
+        let scene = &self.panel.companion.as_ref()?.0;
         let layer = scene.layers.iter().find(|layer| layer.id == visual.spec.id);
-        visual.retiring |= !self.panel_target
-            || (s.prepared_native.is_some() && self.pearl.is_some())
+        visual.retiring |= !self.panel.target
+            || (s.prepared_native.is_some() && self.panel.pearl.is_some())
             || s.handoff.is_some()
             || self.animations.active(self.started.elapsed().as_secs_f64())
             || visual.scale120 != s.scale120
