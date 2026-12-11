@@ -954,7 +954,7 @@ pub struct Options {
     pub app_as_pearl: bool,
     /// B0512: a parked panel app prepares its default panel at start without opening it, keeps it
     /// built while closed (no release timers) and does not end when it closes, so every open is warm;
-    /// SIGTERM or a window close still ends it.
+    /// SIGTERM, SIGINT or `bead.window close` (B0512b) end it.
     pub app_parked: bool,
     /// B0194: the output the user is working on (compositor focus). Keyboard and IPC opens
     /// without an explicit output use it; pointer opens use the output under the pointer.

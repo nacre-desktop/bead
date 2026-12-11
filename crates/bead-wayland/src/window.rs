@@ -354,7 +354,17 @@ impl App {
         let result = match call.method.as_str() {
             "open" => self.open_window(&call.args),
             "close" => {
+                // B0512b: a panel app has no window, so `bead.window close` quits it (a parked one has no
+                // other way out besides a signal).
+                let quits = window_close_quits(
+                    self.options.app.is_some(),
+                    self.options.window.is_some(),
+                    self.window.is_some(),
+                );
                 self.close_window();
+                if quits {
+                    self.signal.stop();
+                }
                 Ok(())
             }
             _ => Err("unknown window method".into()),
@@ -1047,5 +1057,34 @@ mod key_command_tests {
         assert_eq!(key_command(Keysym::KP_Page_Down, false), Some("page-down"));
         assert_eq!(key_command(Keysym::k, true), Some("find"));
         assert_eq!(key_command(Keysym::k, false), None);
+    }
+}
+
+/// B0512b: `bead.window close` ends a panel app (app mode, no window mode, no window open).
+fn window_close_quits(app_mode: bool, window_app: bool, window_open: bool) -> bool {
+    app_mode && !window_app && !window_open
+}
+
+#[cfg(test)]
+mod window_close_tests {
+    use super::window_close_quits;
+    #[test]
+    fn window_close_quits_only_a_windowless_panel_app() {
+        assert!(
+            window_close_quits(true, false, false),
+            "a (parked) panel app quits"
+        );
+        assert!(
+            !window_close_quits(true, true, true),
+            "a window app closes its window instead"
+        );
+        assert!(
+            !window_close_quits(true, true, false),
+            "a window app with no window stays"
+        );
+        assert!(
+            !window_close_quits(false, false, false),
+            "the shell never quits on it"
+        );
     }
 }
