@@ -19,11 +19,12 @@ fn parks_early(budget: usize, closed: bool, pearl: bool, app_mode: bool, retaine
 }
 fn should_stop_app_after_panel_release(
     app_mode: bool,
+    parked: bool,
     pending: bool,
     another_panel_open: bool,
     lifetime_deferred: bool,
 ) -> bool {
-    app_mode && !pending && !another_panel_open && !lifetime_deferred
+    app_mode && !parked && !pending && !another_panel_open && !lifetime_deferred
 }
 /// B0390: an off-main fallback bake (panel epoch, close epoch) is shown only by the open that
 /// started it, while that panel is targeted and before its worker's first scene, which wins.
@@ -1079,6 +1080,11 @@ impl App {
         } else {
             self.panel_ui(UiEvent::Reload);
         }
+        if !open && self.options.app_parked {
+            // B0512: a parked app's prepared panel stays built until it opens; no release timer.
+            println!("PANEL_PREPARE epoch={epoch} timeout_ms=0");
+            return Ok(());
+        }
         if !open {
             self.loop_handle
                 .insert_source(
@@ -1490,6 +1496,9 @@ impl App {
             }
             return;
         }
+        if self.options.app_parked {
+            return; // B0512: a parked app keeps its closed panel built, with nothing armed.
+        }
         let qh = self.qh.clone();
         let epoch = self.panel_epoch;
         if let Err(e) = self.loop_handle.insert_source(
@@ -1788,6 +1797,7 @@ impl App {
             self.panel_runtime.is_some() || self.slots.iter().any(|group| group.alive());
         if should_stop_app_after_panel_release(
             self.options.app.is_some(),
+            self.options.app_parked,
             self.app_pending.is_some(),
             another_panel_open,
             self.app_lifetime_deferred,
@@ -2004,19 +2014,26 @@ mod placement_tests {
     #[test]
     fn app_stops_only_after_the_last_panel_lifetime_ends() {
         assert!(should_stop_app_after_panel_release(
-            true, false, false, false
+            true, false, false, false, false
         ));
         assert!(!should_stop_app_after_panel_release(
-            true, false, true, false
+            true, false, false, true, false
         ));
         assert!(!should_stop_app_after_panel_release(
-            true, false, false, true
+            true, false, false, false, true
         ));
         assert!(!should_stop_app_after_panel_release(
-            true, true, false, false
+            true, false, true, false, false
         ));
         assert!(!should_stop_app_after_panel_release(
-            false, false, false, false
+            false, false, false, false, false
+        ));
+    }
+    /// B0512: a parked app stays resident when its panel is released; only SIGTERM or a window close end it.
+    #[test]
+    fn a_parked_app_never_stops_on_a_panel_release() {
+        assert!(!should_stop_app_after_panel_release(
+            true, true, false, false, false
         ));
     }
 

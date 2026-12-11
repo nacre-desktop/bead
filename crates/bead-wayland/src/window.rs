@@ -550,7 +550,9 @@ impl App {
             }
             return;
         }
-        if let Err(error) = self.request_panel_at(None, info.name.as_deref(), true, None) {
+        // B0512: a parked app only prepares its panel; the first open finds it warm.
+        let open = !self.options.app_parked;
+        if let Err(error) = self.request_panel_at(None, info.name.as_deref(), open, None) {
             self.fail(error);
         }
     }
