@@ -206,6 +206,8 @@ has finished and a later mirror re-read its retained bytes; never while one is i
 
 B0512: a panel app started with `Options::app_parked` prepares its default panel at start (the `bead.panel prepare` path, no surface) and arms no release timer for it, neither the prepare's 2 s release nor the closed panel's 120 s keep-alive, and a panel release never ends the process (`should_stop_app_after_panel_release` with `parked`). Every open, however long after the last close, takes the warm path of a reopen within the keep-alive. Nothing is armed while it sits closed. SIGTERM, SIGINT and `bead.window close` end it (B0512b: in a panel app with no window open, that call quits the process; it used to be a no-op). The host decides which app is parked and stops it when it should go.
 
+B0514: the main loop runs with no dispatch timeout, and a calloop lifecycle hook marks the watchdog idle right before the loop blocks and active right after it wakes, before any handler, so an idle process wakes neither the main thread nor `bead-ui-watchdog` (they woke 1.00 and 0.20 times/s), while a handler still running 6 s after its wake aborts with `WATCHDOG code=main_loop_timeout` as before.
+
 Reopening uses the normal surface path with an acknowledgement barrier before
 showing cached content. Palette and visibility updates precede resume (B0410: the
 accepted palette again returns no scene from `Session::set_runtime_palette`, so it

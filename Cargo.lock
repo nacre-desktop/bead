@@ -342,6 +342,7 @@ dependencies = [
 name = "bead-core"
 version = "0.1.0"
 dependencies = [
+ "calloop",
  "libc",
  "serde",
  "serde_json",

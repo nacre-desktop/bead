@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -292,11 +292,24 @@ impl Drop for Run {
 pub fn stalled(last_ns: u64, now_ns: u64, limit_ns: u64) -> bool {
     now_ns.saturating_sub(last_ns) > limit_ns
 }
+/// Aborts the process when one main-loop wake runs longer than the limit. The loop calls
+/// `idle()` right before it blocks waiting for events and `active()` right after (B0514):
+/// while it waits this thread sleeps with no timeout, so an idle process wakes neither thread.
 pub struct Watchdog {
-    heartbeat: Arc<AtomicU64>,
-    stop: Arc<(Mutex<bool>, Condvar)>,
+    shared: Arc<Shared>,
     origin: Instant,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+#[derive(Default)]
+struct Shared {
+    heartbeat: AtomicU64,
+    idle: AtomicBool,
+    /// The thread waits with no timeout; the next `active()` wakes it.
+    parked: AtomicBool,
+    /// Watchdog thread loop iterations (tests count them).
+    wakes: AtomicU64,
+    stop: Mutex<bool>,
+    wake: Condvar,
 }
 impl Watchdog {
     pub fn start(timeout: Duration) -> std::io::Result<Self> {
@@ -319,60 +332,89 @@ impl Watchdog {
         if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        Self::spawn(timeout, || std::process::abort())
+    }
+    fn spawn(timeout: Duration, abort: impl FnOnce() + Send + 'static) -> std::io::Result<Self> {
         let origin = Instant::now();
-        let heartbeat = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let beat = heartbeat.clone();
-        let stopped = stop.clone();
+        let shared = Arc::new(Shared::default());
+        let s = shared.clone();
         let limit = timeout.as_nanos().min(u64::MAX as u128) as u64;
         let thread = std::thread::Builder::new()
             .name("bead-ui-watchdog".into())
             .spawn(move || {
-                let mut lock = match stopped.0.lock() {
-                    Ok(lock) => lock,
-                    Err(_) => return,
+                let Ok(mut lock) = s.stop.lock() else {
+                    return;
                 };
-                loop {
-                    if *lock {
-                        break;
+                // After a park it watches one limit before it may park again, so a loop that
+                // idles between busy frames wakes it at most once per limit, not every frame.
+                let mut woken = false;
+                while !*lock {
+                    s.wakes.fetch_add(1, Ordering::Relaxed);
+                    let idle = s.idle.load(Ordering::SeqCst);
+                    if idle && !woken {
+                        s.parked.store(true, Ordering::SeqCst);
+                        // Re-read after `parked` is published: an `active()` in between notifies.
+                        if s.idle.load(Ordering::SeqCst) {
+                            let Ok(next) = s.wake.wait(lock) else {
+                                return;
+                            };
+                            lock = next;
+                        }
+                        woken = true;
+                        continue;
                     }
+                    woken = false;
                     let now = origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let last = beat.load(Ordering::Relaxed);
-                    if stalled(last, now, limit) {
+                    let last = s.heartbeat.load(Ordering::Relaxed);
+                    if !idle && stalled(last, now, limit) {
                         eprintln!(
                             "WATCHDOG code=main_loop_timeout stalled_ms={} monotonic_ns={}",
                             now.saturating_sub(last) / 1_000_000,
                             crate::profile::monotonic_ns()
                         );
-                        std::process::abort();
+                        abort();
+                        return;
                     }
                     let wait =
                         Duration::from_nanos(limit.saturating_sub(now.saturating_sub(last)).max(1));
-                    match stopped.1.wait_timeout(lock, wait) {
+                    match s.wake.wait_timeout(lock, wait) {
                         Ok((next, _)) => lock = next,
                         Err(_) => return,
                     }
                 }
             })?;
         Ok(Self {
-            heartbeat,
-            stop,
+            shared,
             origin,
             thread: Some(thread),
         })
     }
     pub fn beat(&self) {
-        self.heartbeat.store(
+        self.shared.heartbeat.store(
             self.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
     }
+    /// The loop is about to block waiting for events: no wait, however long, is a stall.
+    pub fn idle(&self) {
+        self.shared.idle.store(true, Ordering::SeqCst);
+    }
+    /// The loop woke: its handlers must finish within the limit.
+    pub fn active(&self) {
+        self.beat();
+        self.shared.idle.store(false, Ordering::SeqCst);
+        if self.shared.parked.swap(false, Ordering::SeqCst) {
+            // Under the lock, so the notify cannot fall between the thread's re-read and its wait.
+            let _stop = self.shared.stop.lock();
+            self.shared.wake.notify_one();
+        }
+    }
 }
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        if let Ok(mut stopped) = self.stop.0.lock() {
+        if let Ok(mut stopped) = self.shared.stop.lock() {
             *stopped = true;
-            self.stop.1.notify_one();
+            self.shared.wake.notify_one();
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -382,8 +424,145 @@ impl Drop for Watchdog {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bundle, Run, write_json};
+    use super::{Bundle, Run, Watchdog, write_json};
     use std::io::{self, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::*},
+    };
+    use std::time::{Duration, Instant};
+
+    fn watchdog(limit_ms: u64) -> (Watchdog, Arc<AtomicBool>) {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let flag = aborted.clone();
+        let watch = Watchdog::spawn(Duration::from_millis(limit_ms), move || {
+            flag.store(true, SeqCst)
+        });
+        (watch.unwrap(), aborted)
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn watchdog_sleeps_while_the_loop_waits_and_aborts_a_stalled_handler() {
+        let (watch, aborted) = watchdog(100);
+        watch.idle();
+        until("never parked", || watch.shared.parked.load(SeqCst));
+        let wakes = watch.shared.wakes.load(SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(watch.shared.wakes.load(SeqCst), wakes, "woke while idle");
+        assert!(!aborted.load(SeqCst), "aborted while idle");
+        // A handler starts and blocks past the limit.
+        let stalled = Instant::now();
+        watch.active();
+        until("a stalled handler did not abort", || aborted.load(SeqCst));
+        assert!(stalled.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn watchdog_wakes_once_for_a_busy_loop() {
+        let (watch, aborted) = watchdog(2000);
+        watch.idle();
+        until("never parked", || watch.shared.parked.load(SeqCst));
+        let wakes = watch.shared.wakes.load(SeqCst);
+        for _ in 0..1000 {
+            watch.active();
+            watch.idle();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(watch.shared.wakes.load(SeqCst) - wakes <= 1);
+        assert!(!aborted.load(SeqCst));
+    }
+
+    #[test]
+    fn watchdog_hooks_keep_calloop_timers_on_time() {
+        use calloop::{
+            EventLoop, EventSource,
+            timer::{TimeoutAction, Timer},
+        };
+        // The runtime's hook source: idle right before calloop's poll, active right after it.
+        struct Hooks(Arc<Watchdog>);
+        impl EventSource for Hooks {
+            type Event = ();
+            type Metadata = ();
+            type Ret = ();
+            type Error = std::convert::Infallible;
+            const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+            fn process_events<F>(
+                &mut self,
+                _: calloop::Readiness,
+                _: calloop::Token,
+                _: F,
+            ) -> Result<calloop::PostAction, Self::Error>
+            where
+                F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+            {
+                Ok(calloop::PostAction::Continue)
+            }
+            fn register(
+                &mut self,
+                _: &mut calloop::Poll,
+                _: &mut calloop::TokenFactory,
+            ) -> calloop::Result<()> {
+                Ok(())
+            }
+            fn reregister(
+                &mut self,
+                _: &mut calloop::Poll,
+                _: &mut calloop::TokenFactory,
+            ) -> calloop::Result<()> {
+                Ok(())
+            }
+            fn unregister(&mut self, _: &mut calloop::Poll) -> calloop::Result<()> {
+                Ok(())
+            }
+            fn before_sleep(
+                &mut self,
+            ) -> calloop::Result<Option<(calloop::Readiness, calloop::Token)>> {
+                self.0.idle();
+                Ok(None)
+            }
+            fn before_handle_events(&mut self, _: calloop::EventIterator<'_>) {
+                self.0.active();
+            }
+        }
+        let watch = Arc::new(watchdog(1000).0);
+        let mut loop_ = EventLoop::<Option<(Duration, bool)>>::try_new().unwrap();
+        loop_
+            .handle()
+            .insert_source(Hooks(watch.clone()), |_, _, _| {})
+            .unwrap();
+        let start = Instant::now();
+        let seen = watch.clone();
+        loop_
+            .handle()
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(80)),
+                move |_, _, fired| {
+                    *fired = Some((start.elapsed(), seen.shared.idle.load(SeqCst)));
+                    TimeoutAction::Drop
+                },
+            )
+            .unwrap();
+        let mut fired = None;
+        // No dispatch timeout, as in the runtime: calloop's own poll wakes for the timer.
+        loop_.dispatch(None, &mut fired).unwrap();
+        let (at, idle) = fired.expect("the timer fired in the first wake");
+        assert!(
+            at >= Duration::from_millis(80) && at < Duration::from_millis(400),
+            "{at:?}"
+        );
+        assert!(
+            !idle,
+            "the timer's handler ran while the watchdog counted the loop idle"
+        );
+    }
 
     struct CountingWriter {
         writes: usize,

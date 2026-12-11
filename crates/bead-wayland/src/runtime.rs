@@ -754,10 +754,58 @@ pub fn run_runtime(
         }
     }
     let watchdog = bead_core::recovery::Watchdog::start(Duration::from_secs(6))?;
-    // Five seconds stalled plus one dispatch interval of grace: sleeping is not
-    // charged as a stall. No high-frequency heartbeat while idle.
-    let result = loop_.run(Some(Duration::from_secs(1)), &mut app, |app| {
-        watchdog.beat();
+    // B0514: calloop calls these hooks right before its blocking poll and right after it,
+    // before any handler, so the watchdog times only handlers and sleeps while the loop waits.
+    // No dispatch timeout: an idle loop wakes for nothing; calloop's timers bound the poll.
+    struct Watch(bead_core::recovery::Watchdog);
+    impl calloop::EventSource for Watch {
+        type Event = ();
+        type Metadata = ();
+        type Ret = ();
+        type Error = std::convert::Infallible;
+        const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+        fn process_events<F>(
+            &mut self,
+            _: calloop::Readiness,
+            _: calloop::Token,
+            _: F,
+        ) -> Result<calloop::PostAction, Self::Error>
+        where
+            F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+        {
+            Ok(calloop::PostAction::Continue)
+        }
+        fn register(
+            &mut self,
+            _: &mut calloop::Poll,
+            _: &mut calloop::TokenFactory,
+        ) -> calloop::Result<()> {
+            Ok(())
+        }
+        fn reregister(
+            &mut self,
+            _: &mut calloop::Poll,
+            _: &mut calloop::TokenFactory,
+        ) -> calloop::Result<()> {
+            Ok(())
+        }
+        fn unregister(&mut self, _: &mut calloop::Poll) -> calloop::Result<()> {
+            Ok(())
+        }
+        fn before_sleep(
+            &mut self,
+        ) -> calloop::Result<Option<(calloop::Readiness, calloop::Token)>> {
+            self.0.idle();
+            Ok(None)
+        }
+        fn before_handle_events(&mut self, _: calloop::EventIterator<'_>) {
+            self.0.active();
+        }
+    }
+    let watchdog = loop_
+        .handle()
+        .insert_source(Watch(watchdog), |_, _, _| {})?;
+    let result = loop_.run(None, &mut app, |app| {
         bead_core::profile::busy_iteration();
         // A protocol error or a dead socket never recovers, and the Wayland source
         // does not surface every such error: stop once instead of spinning on it.
@@ -768,7 +816,8 @@ pub fn run_runtime(
             app.fail(format!("wayland connection lost: {error}"));
         }
     });
-    drop(watchdog);
+    // Drops the watchdog: the teardown below is not timed.
+    loop_.handle().remove(watchdog);
     if let Some(error) = conn.backend().last_error() {
         // Nothing can be released through a dead connection, and every request
         // would log the error again: skip teardown and let the service manager
