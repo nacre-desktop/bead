@@ -272,8 +272,10 @@ pub(super) type AheadKey = (u64, (u32, u32), u32, RendererKind, (u64, u64));
 /// B0422: a slide pose's clock time and, once prepared ahead, its key, damage and damage state.
 pub(super) type Ahead = (f64, Option<(AheadKey, Vec<Damage>, FrameDamage)>);
 /// B0422: a pose drawn ahead is presented only for what it was drawn for, while mapped and soon.
+/// B0522: and not before its time: a draw more than 2 ms early would show a future pose that the
+/// next live pose then steps back from (a cold launcher open's dip).
 fn ahead_ready(drawn: AheadKey, now: AheadKey, unmapped: bool, age: f64) -> bool {
-    drawn == now && !unmapped && age < 0.1
+    drawn == now && !unmapped && age < 0.1 && age > -0.002
 }
 
 #[cfg(test)]
@@ -300,6 +302,9 @@ mod ahead_tests {
         // An unmapped panel's pose, or a stale one (a panel hidden or suspended since), never shows.
         assert!(!ahead_ready(drawn, drawn, true, 0.004));
         assert!(!ahead_ready(drawn, drawn, false, 0.1));
+        // B0522: an early draw (the pose is 6 ms in the future) paints live instead; jitter within 2 ms is fine.
+        assert!(!ahead_ready(drawn, drawn, false, -0.006));
+        assert!(ahead_ready(drawn, drawn, false, -0.001));
     }
 }
 
