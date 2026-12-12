@@ -311,6 +311,8 @@ pub(super) struct Handover {
     pub(super) moved: Option<bool>,
     /// The last pose carries the tab; the tab has a buffer.
     want: bool,
+    /// B0529: whether this frame's pose (if any) left the lip's rest box visibly.
+    posed: Option<bool>,
     pub(super) shown: bool,
 }
 impl Handover {
@@ -318,16 +320,19 @@ impl Handover {
     pub(super) fn request(&mut self) {
         self.moved = None;
     }
-    /// A draw posed the tab at `progress`. A lip another process draws (`tab_lips`, B0309) has no
-    /// pill here to hold, so its tab shows from the first frame.
-    fn pose(&mut self, progress: f32, foreign: bool) {
-        self.want = tab_shows(progress) || foreign;
+    /// A draw posed the tab; `visible`: it has left the lip's rest box (`tab_left_rest`). A lip
+    /// another process draws (`tab_lips`, B0309) has no pill here to hold, so its tab shows from the
+    /// first frame.
+    fn pose(&mut self, visible: bool, foreign: bool) {
+        self.posed = Some(visible);
+        self.want = visible || foreign;
     }
     /// A panel frame committed at `progress` (None: not posed, a prepared first frame): the tab takes
     /// the pose. True when the lip redraws now: the tab came or went, or the body first moved (which
     /// releases the pill even when no tab ever shows).
     fn commit(&mut self, progress: Option<f32>) -> bool {
-        let moved = progress.is_some_and(tab_shows);
+        let posed = self.posed.take();
+        let moved = progress.is_some_and(|p| posed.unwrap_or(tab_shows(p)));
         let first = moved && self.moved != Some(true);
         self.moved = Some(moved || self.moved == Some(true));
         let flipped = self.want != self.shown;
@@ -514,6 +519,16 @@ fn lip_docked(active: bool, attached: bool, docked_elsewhere: bool) -> bool {
 fn tab_shows(progress: f32) -> bool {
     progress > 0.
 }
+/// B0529: a posed tab (surface coordinates) has visibly left the free lip's rest box (output
+/// coordinates): by half a pixel or more. Below that the body it rides shows no column either (a
+/// curve's first and last sub-pixel frames), so the pill stays and the tab waits.
+fn tab_left_rest(tab: Rect, rest: Rect, origin: (i32, i32)) -> bool {
+    let (dx, dy) = (
+        tab.x - (rest.x - origin.0 as f32),
+        tab.y - (rest.y - origin.1 as f32),
+    );
+    dx.abs().max(dy.abs()) >= 0.5
+}
 /// B0517: the free lip counts as active (no pill) once its panel is open and no longer holds it.
 fn free_active(open: bool, held: bool) -> bool {
     open && !held
@@ -653,7 +668,10 @@ impl EdgeState {
         tab.attach = progress.clamp(0., 1.);
         tab.active = active;
         tab.scale120 = scale120;
-        handover.pose(progress, self.chrome.tab_lips.contains(&tab.lip));
+        handover.pose(
+            tab_shows(progress) && tab_left_rest(rect, tab.rest, origin),
+            self.chrome.tab_lips.contains(&tab.lip),
+        );
     }
     fn draw_tab(&self, slot: &mut Option<LipTab>, art: Option<&EdgeArt>) {
         let Some(tab) = slot.as_ref() else {
@@ -3390,7 +3408,7 @@ mod tests {
                 assert!(pill != h.shown, "request: pill {pill}, tab {}", h.shown);
             }
             if let Some(p) = p {
-                h.pose(p, false);
+                h.pose(tab_shows(p), false);
             }
             if commits && h.commit(p) {
                 pill = lip(&h, open);
@@ -3406,6 +3424,38 @@ mod tests {
         // uncommitted draw; the pill comes back with the close's progress-0 commit.
         assert_eq!(log.iter().position(|pill| !pill), Some(3));
         assert_eq!(log.iter().rposition(|pill| !pill), Some(8));
+    }
+    #[test]
+    fn a_tab_waits_for_the_bodys_first_visible_column() {
+        // B0529: a right-edge lip (rest box at x 1906, 16 x 150) and a panel surface at x 1400.
+        let rest = Rect::new(1906., 465., 16., 150.);
+        let origin = (1400, 0);
+        let tab_at = |w: f32, p: f32| {
+            let body = Rect::new(522. - w, 20., w, 600.);
+            tab_rect(Edge::Right, body, rest, origin, (0., 0.), p)
+        };
+        assert!(
+            !tab_left_rest(tab_at(0., 0.), rest, origin),
+            "closed: at rest"
+        );
+        assert!(
+            !tab_left_rest(tab_at(0.2, 0.0004), rest, origin),
+            "a sub-pixel pose shows no column"
+        );
+        assert!(tab_left_rest(tab_at(1., 0.002), rest, origin));
+        // The handover: a sub-pixel frame keeps the pill; the tab comes with the first column and
+        // goes with the close's last one, before its progress reaches 0.
+        let mut h = Handover::default();
+        h.request();
+        h.pose(false, false);
+        assert!(!h.commit(Some(0.0004)) && h.held() && !h.shown);
+        h.pose(true, false);
+        assert!(h.commit(Some(0.002)) && !h.held() && h.shown);
+        h.pose(false, false);
+        assert!(
+            h.commit(Some(0.0003)) && !h.shown,
+            "the tab goes with the last column"
+        );
     }
     #[test]
     fn a_lip_whose_tab_never_shows_rests_once_its_panel_moved() {
