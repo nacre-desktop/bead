@@ -358,6 +358,8 @@ B0439: `ui.animated(key, ui.pick(ui.bind(name), on, off), duration, curve)` read
 
 (B0535) The `close_panel` trace line prints only for a close that acts (`close_acts`), so a no-op second close no longer logs. With `BEAD_PANEL_FRAMES`, a panel that leaves while still shown (replaced by another view, released without a close motion) prints a last `PANEL_GEOM` line with `progress=0.0000 dir=retired` and `-` geometry, so a trace never ends on an open frame.
 
+(B0536) The B0524 bound fires for a first move drawn more than 1.05 refresh after the clock start (was 1.25), so its first step really is capped at about one refresh: a cross-process view's first move at 1.25 refresh (10.4 ms at 120 Hz) showed 3.4-3.6 px on a 470 px panel. A rebase only ever moves the clock back to exactly one refresh, so frame-time jitter past 1.05 costs at most that overshoot.
+
 (B0511) The B0205 settled paint matches the rest frame by its content key (`Frame.key`, the prepare's content hash) instead of its pointer, so an identical scene installed mid-slide (a hover update that changes nothing, for example) still settles from the opening's background paint instead of repainting the whole panel on the UI thread. A changed scene still paints directly, and there is still one background paint per opening.
 
 (B0517) The 16 ms `PANEL_OPEN` kick (non-retained opens) redraws a panel surface only while this open has committed no frame (`open_kick`: companion and `Handover::fresh`, reset at each open request, so a reused surface still gets it); one that has drawn keeps its pending frame callback instead of recommitting an unchanged frame (B0515). The B0294 handoff timer and the B0420 stand-in still cover a missed callback.

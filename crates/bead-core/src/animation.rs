@@ -455,7 +455,7 @@ impl Animations {
     }
     /// B0524: the first pose past `from` shows at most about one refresh of the curve, however late
     /// it is drawn after the clock started (extra still commits, a late callback): drawn more than
-    /// 1.25 refresh in, before any committed frame posed 0.75 refresh into the motion, the clock moves
+    /// 1.05 refresh in (B0536; was 1.25), before any committed frame posed 0.75 refresh into the motion, the clock moves
     /// to one refresh before `now`.
     pub fn bound_first_move(&mut self, id: &str, now: f64, refresh: f64) {
         if let Some(m) = self.states.get_mut(id).filter(|m| {
@@ -464,7 +464,7 @@ impl Animations {
                 && m.from != m.to
                 && m.duration > INSTANT
                 && now - m.started < m.duration
-        }) && now - m.started > 1.25 * refresh
+        }) && now - m.started > 1.05 * refresh
         {
             m.started = now - refresh;
         }
@@ -546,6 +546,12 @@ mod tests {
             "{late} vs {}",
             expect(refresh)
         );
+        // B0536: 1.15 refresh in (a cross-process first move at ~10 ms) is also capped to one refresh.
+        let mut a = Animations::default();
+        closing(&mut a);
+        a.bound_first_move("panel", 1.000 + 1.15 * refresh, refresh);
+        let near = a.value("panel", 1.000 + 1.15 * refresh).unwrap().0;
+        assert!((near - expect(refresh)).abs() < 1e-5, "{near}");
         // On time (one refresh in): unchanged.
         let mut a = Animations::default();
         closing(&mut a);
