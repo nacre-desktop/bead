@@ -2563,13 +2563,13 @@ impl App {
     /// A press on a dismiss catcher that lies over an open panel's free strip (the catcher's holes
     /// are skipped when the host disallows edge hover): not a button, so it neither closes nor
     /// lets the resting pointer's dwell reopen the panel.
-    pub(super) fn dismiss_press_on_open_strip(&mut self, position: (f64, f64)) -> bool {
-        let Some(dismiss) = self.panel.dismiss.as_ref() else {
-            return false;
-        };
-        let wl_output = dismiss.output.clone();
-        let output = self.output_id(&wl_output);
-        let Some((w, h)) = self.output.info(&wl_output).and_then(|i| i.logical_size) else {
+    pub(super) fn dismiss_press_on_open_strip(
+        &mut self,
+        wl_output: &wl_output::WlOutput,
+        position: (f64, f64),
+    ) -> bool {
+        let output = self.output_id(wl_output);
+        let Some((w, h)) = self.output.info(wl_output).and_then(|i| i.logical_size) else {
             return false;
         };
         let hit = self.edge.chrome.lips.iter().find(|l| {
@@ -2579,7 +2579,7 @@ impl App {
         let Some(lip) = hit.cloned() else {
             return false;
         };
-        if !self.lip_active(&wl_output, &lip) {
+        if !self.lip_active(wl_output, &lip) {
             return false;
         }
         self.edge.gate.dismiss(&key(&output, &lip.id));

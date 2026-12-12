@@ -7,15 +7,27 @@
 //!   commits the modes, each demotion before any promotion; a draw asks for `Exclusive` only for
 //!   that pass's tops.
 //! - BA-3: one catcher per output while an open panel there dismisses on an outside press. Its
-//!   holes are the lips and every open panel's body; a press on it closes all such panels.
+//!   holes are the lips and every open panel's and pearl's body; a press on it closes all such
+//!   panels. Strand (an open overlay panel) stays modal: while it is open the catcher is on the
+//!   Overlay layer, holes only Strand's body and a press on it closes only Strand.
+//! - B0519b: only a panel that takes the keyboard now (or was pressed) tops the focus stack.
 use super::*;
 
 /// BA-2: open panels in the order they were opened or pressed, newest last, each on its output.
-/// Key 0 is the resident (the popout); any other key is an app group's slot id.
+/// Key 0 is the resident (the popout); any other key is an app group's slot id. Only a panel that
+/// takes the keyboard now, or was pressed since it opened, can be an output's top.
 pub(crate) struct FocusStack<O> {
-    order: Vec<(u32, O)>,
+    order: Vec<Entry<O>>,
     /// Outputs where no panel holds the keyboard (`demote_all_docked`) until the next open or press.
     idle: Vec<O>,
+}
+struct Entry<O> {
+    key: u32,
+    output: O,
+    /// It asks for the keyboard and is not pinned (as of the last `sync`).
+    takes: bool,
+    /// A press focused it: a pinned panel takes the keyboard only on a click.
+    pressed: bool,
 }
 impl<O> Default for FocusStack<O> {
     fn default() -> Self {
@@ -28,16 +40,25 @@ impl<O> Default for FocusStack<O> {
 impl<O: PartialEq + Clone> FocusStack<O> {
     /// A panel opened: it goes on top.
     pub(crate) fn push(&mut self, key: u32, output: O) {
-        self.order.retain(|(k, _)| *k != key);
-        self.idle.retain(|o| *o != output);
-        self.order.push((key, output));
+        self.add(key, output, false);
     }
     /// A press in an open panel focuses it; the visual stack stays as it is (no remap).
     pub(crate) fn promote(&mut self, key: u32) {
-        if let Some(at) = self.order.iter().position(|(k, _)| *k == key) {
-            let (key, output) = self.order.remove(at);
-            self.push(key, output);
+        if let Some(at) = self.order.iter().position(|e| e.key == key) {
+            let entry = self.order.remove(at);
+            self.add(entry.key, entry.output, true);
         }
+    }
+    fn add(&mut self, key: u32, output: O, pressed: bool) {
+        self.order.retain(|e| e.key != key);
+        self.idle.retain(|o| *o != output);
+        let takes = true; // until `sync` says otherwise
+        (self.order).push(Entry {
+            key,
+            output,
+            takes,
+            pressed,
+        });
     }
     /// The hook for the window form (BA-4): a window took the keyboard, so every docked panel on
     /// `output` drops to `OnDemand` until the next open or press there.
@@ -51,28 +72,26 @@ impl<O: PartialEq + Clone> FocusStack<O> {
         if self.idle.contains(output) {
             return None;
         }
-        self.order
-            .iter()
-            .rev()
-            .find(|(_, o)| o == output)
-            .map(|e| e.0)
+        let eligible = |e: &&Entry<O>| e.output == *output && (e.takes || e.pressed);
+        self.order.iter().rev().find(eligible).map(|e| e.key)
     }
-    /// Keep only the `open` panels (a closed one hands focus down the order), put any opened by
-    /// another path on top, and return each output's top: the panels that hold the keyboard.
-    pub(crate) fn sync(&mut self, open: &[(u32, O)]) -> Vec<u32> {
-        self.order
-            .retain(|(key, _)| open.iter().any(|(k, _)| k == key));
-        for (key, output) in open {
-            match self.order.iter_mut().find(|(k, _)| k == key) {
-                Some(entry) => entry.1 = output.clone(),
-                None => self.push(*key, output.clone()),
+    /// Keep only the `open` panels (key, output, takes the keyboard now): a closed one hands focus
+    /// down the order. Put any opened by another path on top, and return each output's top: the
+    /// panels that hold the keyboard.
+    pub(crate) fn sync(&mut self, open: &[(u32, O, bool)]) -> Vec<u32> {
+        (self.order).retain(|e| open.iter().any(|(key, ..)| *key == e.key));
+        for (key, output, takes) in open {
+            if !self.order.iter().any(|e| e.key == *key) {
+                self.push(*key, output.clone());
             }
+            let entry = self.order.iter_mut().find(|e| e.key == *key).unwrap();
+            (entry.output, entry.takes) = (output.clone(), *takes);
         }
         let tops = self
             .order
             .iter()
-            .filter(|(key, o)| self.top(o) == Some(*key));
-        tops.map(|e| e.0).collect()
+            .filter(|e| self.top(&e.output) == Some(e.key));
+        tops.map(|e| e.key).collect()
     }
 }
 
@@ -119,18 +138,51 @@ pub(crate) fn dismisses_outside(p: &PanelState) -> bool {
         && (p.runtime.as_ref()).is_none_or(|r| r.outside_dismiss() || !r.alive())
 }
 
-/// The panels a press on `output`'s catcher closes.
+/// It asks for the keyboard (or has a focused text input) and is not pinned, so it can hold
+/// `Exclusive`. A pinned panel takes the keyboard only on a click.
+pub(crate) fn takes_keyboard(p: &PanelState) -> bool {
+    let (Some(spec), source) = (&p.spec, p.runtime.as_ref()) else {
+        return false;
+    };
+    source.is_none_or(|r| r.outside_dismiss())
+        && ((spec.keyboard_focus && !spec.text_focus_only)
+            || source.is_some_and(|r| r.surrounding_text().is_some()))
+}
+
+/// Strand: an open overlay panel. It is modal over the panels it covers on its output: they get
+/// no catcher hole, and an outside press closes only it.
+pub(crate) fn modal(p: &PanelState) -> bool {
+    p.target && matches!(&p.spec, Some(spec) if spec.overlay)
+}
+
+/// The panels a press on `output`'s catcher closes; while Strand is open there, only Strand.
 pub(crate) fn outside_closes<'a>(
     output: &wl_output::WlOutput,
     panels: impl Iterator<Item = (u32, &'a PanelState)>,
 ) -> Vec<u32> {
-    let closes = panels.filter(|(_, p)| dismisses_outside(p) && p.output.as_ref() == Some(output));
+    let on: Vec<_> = panels
+        .filter(|(_, p)| p.output.as_ref() == Some(output))
+        .collect();
+    let strand = on.iter().any(|(_, p)| modal(p));
+    let closes = on.into_iter().filter(|(_, p)| {
+        let here = p.dismiss.as_ref().is_some_and(|d| d.output == *output);
+        here && dismisses_outside(p) && (modal(p) || !strand)
+    });
     closes.map(|(key, _)| key).collect()
 }
 
 /// A press on an open app group closes the popout on its output: the press is outside the popout.
+/// A press on Strand closes nothing it covers.
 pub(crate) fn press_closes_popout(popout: &PanelState, group: &PanelState) -> bool {
-    dismisses_outside(popout) && popout.output == group.output
+    dismisses_outside(popout) && popout.output == group.output && !modal(group)
+}
+
+/// The bodies a catcher leaves holes for, from each panel on its output with its input rects:
+/// every open panel's and pearl's, or only Strand's while it covers the others.
+pub(crate) fn catcher_bodies(panels: &[(&PanelState, Vec<[i32; 4]>)]) -> Vec<[i32; 4]> {
+    let strand = panels.iter().any(|(p, _)| modal(p));
+    let holed = panels.iter().filter(|(p, _)| modal(p) || !strand);
+    holed.flat_map(|(_, rects)| rects.iter().copied()).collect()
 }
 
 /// An open docked panel, as the last pass saw it.
@@ -138,11 +190,14 @@ pub(crate) fn press_closes_popout(popout: &PanelState, group: &PanelState) -> bo
 pub(crate) struct Open {
     key: u32,
     output: wl_output::WlOutput,
-    /// It takes the keyboard (it has a catcher record), so it is in the focus stack.
+    /// It has a catcher record, so it is in the focus stack.
     focus: bool,
+    /// It can top the focus stack now (`takes_keyboard`).
+    takes: bool,
     /// Its output needs a catcher.
     catches: bool,
-    overlay: bool,
+    /// Strand: the catcher goes to the Overlay layer and covers the other panels.
+    modal: bool,
 }
 
 /// BA-3: the one outside-click catcher on an output: a transparent full-output layer with holes.
@@ -171,8 +226,11 @@ pub(crate) struct Desk {
     /// The open panels the catchers were last built for.
     open: Vec<Open>,
     catchers: Vec<Catcher>,
-    /// A lip, an output size or a panel body may have moved: rebuild the catchers' input.
+    /// A lip, an output size or a panel body may have moved, or the last rebuild failed: rebuild
+    /// the catchers' input.
     pub(crate) stale: bool,
+    /// The last rebuild's error, logged once.
+    error: Option<String>,
 }
 impl Desk {
     /// The open panels are now `open`: true when the catchers need a rebuild.
@@ -208,23 +266,29 @@ impl App {
                     key,
                     output: p.output.clone().filter(|_| p.target)?,
                     focus: p.dismiss.is_some(),
+                    takes: p.dismiss.is_some() && takes_keyboard(p),
                     catches: catching && dismisses_outside(p),
-                    overlay: p.spec.as_ref().is_some_and(|spec| spec.overlay),
+                    modal: modal(p),
                 })
             })
             .collect();
         let focus: Vec<_> = (open.iter().filter(|o| o.focus))
-            .map(|o| (o.key, o.output.clone()))
+            .map(|o| (o.key, o.output.clone(), o.takes))
             .collect();
         let held = self.desk.focus.sync(&focus);
         if held != self.desk.held {
             self.desk.held = held;
             self.apply_focus();
         }
-        if self.desk.changed(open)
-            && let Err(error) = self.sync_catchers()
-        {
-            eprintln!("DISMISS_INPUT_ERROR {error}");
+        if self.desk.changed(open) {
+            let error = self.sync_catchers().err();
+            self.desk.stale |= error.is_some(); // retried after the next dispatch
+            if let Some(error) = &error
+                && self.desk.error.as_ref() != Some(error)
+            {
+                eprintln!("DISMISS_INPUT_ERROR {error}");
+            }
+            self.desk.error = error;
         }
     }
     /// Commit the keyboard modes `held` asks for, on panels a draw already gave a mode: only the
@@ -267,30 +331,33 @@ impl App {
         }
     }
     /// One catcher per output with a panel that dismisses on an outside press, on the Overlay layer
-    /// when such a panel is there; each catcher's input follows the lips and the open panels.
+    /// while Strand is open there; each catcher's input follows the lips and the open panels. An
+    /// error on one output leaves the others built; it is the one returned.
     fn sync_catchers(&mut self) -> Result<(), String> {
+        let open = &self.desk.open;
         let mut wanted: Vec<(wl_output::WlOutput, bool)> = Vec::new();
-        for o in self.desk.open.iter().filter(|o| o.catches) {
-            match wanted.iter_mut().find(|(output, _)| *output == o.output) {
-                Some((_, overlay)) => *overlay |= o.overlay,
-                None => wanted.push((o.output.clone(), o.overlay)),
+        for o in open.iter().filter(|o| o.catches) {
+            if !wanted.iter().any(|(output, _)| *output == o.output) {
+                let modal = open.iter().any(|m| m.modal && m.output == o.output);
+                wanted.push((o.output.clone(), modal));
             }
         }
-        (self.desk.catchers).retain(|c| {
-            wanted
-                .iter()
-                .any(|(o, overlay)| *o == c.output && *overlay == c.overlay)
-        });
+        (self.desk.catchers).retain(|c| wanted.contains(&(c.output.clone(), c.overlay)));
+        let mut result = Ok(());
         for (output, overlay) in wanted {
             if !self.desk.catchers.iter().any(|c| c.output == output) {
-                let catcher = self.create_catcher(&output, overlay)?;
-                self.desk.catchers.push(catcher);
+                match self.create_catcher(&output, overlay) {
+                    Ok(catcher) => self.desk.catchers.push(catcher),
+                    Err(error) => result = Err(error),
+                }
             }
         }
         for at in 0..self.desk.catchers.len() {
-            self.set_catcher_input(at)?;
+            if let Err(error) = self.set_catcher_input(at) {
+                result = Err(error);
+            }
         }
-        Ok(())
+        result
     }
     fn set_catcher_input(&mut self, at: usize) -> Result<(), String> {
         let catcher = &self.desk.catchers[at];
@@ -318,18 +385,26 @@ impl App {
             .map(|r| [r.x as i32, r.y as i32, r.w as i32, r.h as i32])
             .collect();
         // Stacking inside one layer is the compositor's choice (sway 1.9 keeps an older catcher
-        // above a newer panel), so every panel body is a hole: the popout's and each group's.
-        let bodies: Vec<_> = (self.keyed_panels())
-            .flat_map(|(_, _, surfaces)| surfaces)
-            .filter(|s| s.companion && s.output == output && s.configured)
-            .filter(|s| s.input_visible == Some(true))
-            .map(|s| {
-                let (x, y) = s.layer.state().origin((s.width, s.height), size);
-                let [dx, dy, w, h] =
-                    (s.input_rect).unwrap_or([0, 0, s.width as i32, s.height as i32]);
-                [x + dx, y + dy, w, h]
+        // above a newer panel), so every panel body is a hole: the popout's, each group's and each
+        // layer pearl's (`catcher_bodies` keeps only Strand's while it is open).
+        let rect = |s: &Surface| {
+            let (x, y) = s.layer.state().origin((s.width, s.height), size);
+            let [dx, dy, w, h] = (s.input_rect).unwrap_or([0, 0, s.width as i32, s.height as i32]);
+            [x + dx, y + dy, w, h]
+        };
+        let pearls = self.slots.iter().filter(|g| g.is_pearl());
+        let panels: Vec<_> = (self.keyed_panels())
+            .map(|(_, p, surfaces)| (p, surfaces))
+            .chain(pearls.map(|g| (&g.panel, &g.surfaces[..])))
+            .filter(|(p, _)| p.output.as_ref() == Some(&output))
+            .map(|(p, surfaces)| {
+                let shown = (surfaces.iter())
+                    .filter(|s| s.companion && s.output == output && s.configured)
+                    .filter(|s| s.input_visible == Some(true) && s.native.is_none());
+                (p, shown.map(rect).collect::<Vec<_>>())
             })
             .collect();
+        let bodies = catcher_bodies(&panels);
         let input = catcher_input(size, self.options.edge, bar, &lips, &bodies);
         let catcher = &mut self.desk.catchers[at];
         if catcher.input.as_ref() == Some(&input) {
@@ -422,14 +497,7 @@ impl App {
     /// BA-3: a press on `output`'s catcher closes every open panel there that dismisses on an
     /// outside press (the popout and the app groups). The press goes no further.
     pub(crate) fn catcher_pressed(&mut self, output: &wl_output::WlOutput, position: (f64, f64)) {
-        // shortcut: edges.rs reads the catcher's output from the panel in place; pass it as an
-        // argument once B0517's lip work there has landed.
-        let own = (self.panel.dismiss).replace(crate::panel::Dismiss {
-            output: output.clone(),
-        });
-        let strip = self.dismiss_press_on_open_strip(position);
-        self.panel.dismiss = own;
-        if strip {
+        if self.dismiss_press_on_open_strip(output, position) {
             return;
         }
         let panels = self.keyed_panels().map(|(key, p, _)| (key, p));
@@ -471,6 +539,195 @@ impl App {
 mod tests {
     use super::*;
     use KeyboardInteractivity::{Exclusive, OnDemand};
+    use wayland_client::Proxy;
+
+    /// One output for every panel: an inert proxy.
+    fn output() -> wl_output::WlOutput {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = wayland_client::Connection::from_socket(client).unwrap();
+        wl_output::WlOutput::inert(connection.backend().downgrade())
+    }
+    fn spec(overlay: bool, keyboard_focus: bool, text_focus_only: bool) -> PanelSpec {
+        PanelSpec {
+            engages_decorations: false,
+            overlay,
+            retain_when_closed: false,
+            passive: false,
+            keyboard_focus,
+            text_focus_only,
+            initial_open: false,
+            factory: std::sync::Arc::new(|_| Err("unused".into())),
+            fallback: Scene::empty(1., 1.),
+            fallback_factory: None,
+            renderer: RendererKind::Cpu,
+            position: None,
+            app: None,
+        }
+    }
+    /// An open panel on `output` that takes the keyboard (with its catcher record), as
+    /// `start_panel` leaves it; `overlay` makes it Strand.
+    fn open_on(output: &wl_output::WlOutput, overlay: bool) -> PanelState {
+        let mut panel = PanelState::empty(0, None, Some(spec(overlay, true, false)));
+        panel.target = true;
+        panel.output = Some(output.clone());
+        let output = output.clone();
+        panel.dismiss = Some(crate::panel::Dismiss { output });
+        panel
+    }
+    /// A source that keeps its panel open on outside presses (a pinned panel).
+    struct Pinned;
+    impl SceneSource for Pinned {
+        fn watch(
+            &mut self,
+            _: Box<dyn Fn(Result<(), String>) + Send>,
+        ) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn stage(&mut self, _: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+            Ok(None)
+        }
+        fn validate(&self) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn state_summary(&self) -> String {
+            String::new()
+        }
+        fn commit(&mut self) -> bool {
+            true
+        }
+        fn error_scene(&mut self, _: String) -> Scene {
+            Scene::empty(1., 1.)
+        }
+        fn outside_dismiss(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn strand_stays_modal_over_the_panels_it_covers() {
+        let output = output();
+        let (popout, group, strand) = (
+            open_on(&output, false),
+            open_on(&output, false),
+            open_on(&output, true),
+        );
+        let mut pearl = PanelState::empty(0, None, None);
+        pearl.output = Some(output.clone());
+        let ([p, g, s, l], lip) = (
+            [
+                [0, 0, 9, 9],
+                [100, 0, 9, 9],
+                [0, 0, 1920, 900],
+                [500, 500, 9, 9],
+            ],
+            [0, 0, 4, 80],
+        );
+        let bodies = |strand_open: bool| {
+            let mut panels = vec![(&popout, vec![p]), (&group, vec![g]), (&pearl, vec![l])];
+            if strand_open {
+                panels.push((&strand, vec![s]));
+            }
+            catcher_bodies(&panels)
+        };
+        assert_eq!(
+            bodies(false),
+            [p, g, l],
+            "the popout, the group and the pearl"
+        );
+        assert_eq!(
+            bodies(true),
+            [s],
+            "only Strand: a press never reaches what it covers"
+        );
+        let (_, holes) = catcher_input(
+            (1920, 1080),
+            bead_core::Edge::Top,
+            30,
+            &[lip],
+            &bodies(true),
+        );
+        assert_eq!(holes, [lip, s], "the lips stay reachable");
+        let panels = [(0, &popout), (1, &group), (2, &strand)];
+        assert_eq!(
+            outside_closes(&output, panels.into_iter()),
+            [2],
+            "a press closes only Strand"
+        );
+        assert_eq!(
+            outside_closes(&output, panels.into_iter().take(2)),
+            [0, 1],
+            "without it, both"
+        );
+        assert!(
+            !press_closes_popout(&popout, &strand),
+            "a press on Strand closes nothing"
+        );
+        assert!(press_closes_popout(&popout, &group));
+    }
+
+    #[test]
+    fn only_a_panel_that_takes_the_keyboard_tops_the_focus_stack() {
+        let output = output();
+        let mut pinned = open_on(&output, false);
+        pinned.runtime = Some(Box::new(Pinned));
+        let mut search = open_on(&output, false);
+        search.spec = Some(spec(false, true, true)); // text_focus_only, no input focused yet
+        assert!(takes_keyboard(&open_on(&output, false)));
+        assert!(
+            !takes_keyboard(&pinned),
+            "a pinned panel takes it only on a click"
+        );
+        assert!(!takes_keyboard(&search), "no focused input: no keyboard");
+        let mut focus = FocusStack::<u8>::default();
+        focus.push(1, 0);
+        focus.push(2, 0);
+        assert_eq!(
+            focus.sync(&[(1, 0, true), (2, 0, false)]),
+            [1],
+            "the pinned 2 opened over 1"
+        );
+        focus.promote(2);
+        assert_eq!(
+            focus.sync(&[(1, 0, true), (2, 0, false)]),
+            [2],
+            "a click on it focuses it"
+        );
+        focus.push(3, 0);
+        let open = |takes| [(1, 0, true), (2, 0, false), (3, 0, takes)];
+        assert_eq!(
+            focus.sync(&open(false)),
+            [2],
+            "the search opened with no input focused"
+        );
+        assert_eq!(focus.sync(&open(true)), [3], "its input took focus");
+        assert_eq!(
+            focus.sync(&[(1, 0, true), (2, 0, false)]),
+            [2],
+            "it closed: back to 2"
+        );
+    }
+
+    #[test]
+    fn the_catchers_rebuild_when_a_panel_opens_or_closes_and_when_marked_stale() {
+        let output = output();
+        let mut desk = Desk::default();
+        let panel = |key| Open {
+            key,
+            output: output.clone(),
+            focus: true,
+            takes: true,
+            catches: true,
+            modal: false,
+        };
+        assert!(!desk.changed(Vec::new()), "nothing open, nothing to build");
+        assert!(desk.changed(vec![panel(0)]), "the popout opened");
+        assert!(!desk.changed(vec![panel(0)]), "the same panels: no rebuild");
+        assert!(desk.changed(vec![panel(0), panel(7)]), "a group opened");
+        desk.stale = true; // a frame moved a body, or the last rebuild failed
+        assert!(desk.changed(vec![panel(0), panel(7)]));
+        assert!(!desk.stale, "the mark is spent");
+        assert!(desk.changed(vec![panel(7)]), "the popout closed");
+    }
 
     #[test]
     fn the_stack_focuses_the_newest_a_press_promotes_and_esc_falls_back_in_focus_order() {
@@ -488,11 +745,11 @@ mod tests {
             "a press outside the stack changes nothing"
         );
         // Esc closes the focused panel each time: focus falls back to the one focused before it.
-        let mut open = vec![(0, 0), (1, 0), (2, 0), (3, 0)];
+        let mut open = vec![(0, 0, true), (1, 0, true), (2, 0, true), (3, 0, true)];
         let mut order = Vec::new();
         while let Some(top) = focus.top(&0) {
             order.push(top);
-            open.retain(|(key, _)| *key != top);
+            open.retain(|(key, ..)| *key != top);
             focus.sync(&open);
         }
         assert_eq!(order, [1, 3, 2, 0]);
@@ -508,15 +765,22 @@ mod tests {
         focus.push(1, 0);
         focus.push(2, 1);
         focus.push(3, 0);
-        assert_eq!(focus.sync(&[(1, 0), (2, 1), (3, 0)]), [2, 3]);
-        assert_eq!(focus.sync(&[(1, 0), (2, 1)]), [1, 2], "3 closed: 1 again");
         assert_eq!(
-            focus.sync(&[(1, 0), (2, 1), (4, 1)]),
+            focus.sync(&[(1, 0, true), (2, 1, true), (3, 0, true)]),
+            [2, 3]
+        );
+        assert_eq!(
+            focus.sync(&[(1, 0, true), (2, 1, true)]),
+            [1, 2],
+            "3 closed: 1 again"
+        );
+        assert_eq!(
+            focus.sync(&[(1, 0, true), (2, 1, true), (4, 1, true)]),
             [1, 4],
             "4 opened elsewhere: on top"
         );
         assert_eq!(
-            focus.sync(&[(1, 0), (2, 0), (4, 1)]),
+            focus.sync(&[(1, 0, true), (2, 0, true), (4, 1, true)]),
             [2, 4],
             "2 moved to output 0"
         );
@@ -525,8 +789,8 @@ mod tests {
     #[test]
     fn demote_all_docked_frees_the_keyboard_until_the_next_open_or_press_there() {
         let mut focus = FocusStack::<u8>::default();
-        let open = [(1, 0), (2, 0), (3, 1)];
-        for (key, output) in open {
+        let open = [(1, 0, true), (2, 0, true), (3, 1, true)];
+        for (key, output, _) in open {
             focus.push(key, output);
         }
         focus.demote_all_docked(0);
@@ -546,7 +810,7 @@ mod tests {
         focus.demote_all_docked(0);
         focus.push(4, 0);
         assert_eq!(
-            focus.sync(&[(1, 0), (4, 0), (3, 1)]),
+            focus.sync(&[(1, 0, true), (4, 0, true), (3, 1, true)]),
             [3, 4],
             "so does an open"
         );
@@ -590,7 +854,7 @@ mod tests {
             self.check("draw");
         }
         fn pass(&mut self) {
-            let open: Vec<_> = self.open.iter().map(|key| (*key, 0)).collect();
+            let open: Vec<_> = self.open.iter().map(|key| (*key, 0, true)).collect();
             self.held = self.focus.sync(&open);
             let modes: Vec<_> = (self.modes.iter())
                 .map(|(key, now)| {
