@@ -17,6 +17,11 @@ fn panel_surface_missing_for_open(
 /// B0517 (B0515): the 16 ms open kick redraws a panel surface only while this open has committed no
 /// frame (`fresh`). One that has keeps its pending frame callback: the recommit dropped it for a
 /// frame with no change.
+/// B0528/B0535: whether a close does anything: a live panel that parks (a window, a lifted group), a
+/// pearl, or a docked panel still open. A second close of a closing docked panel is a no-op.
+fn close_acts(live: bool, parks: bool, detached: bool, target: bool) -> bool {
+    live && (parks || detached || target)
+}
 fn open_kick(companion: bool, fresh: bool, callbacks: &mut policy::Callbacks) -> bool {
     let kick = companion && fresh;
     if kick {
@@ -1474,25 +1479,25 @@ impl App {
     }
     pub(super) fn close_panel(&mut self) {
         let _busy = bead_core::profile::Busy::new("close_panel");
+        // B0521: a window or a lifted group parks warm, like a docked close.
+        let parks = self.panel.windowed() || self.panel.lifted();
+        // B0528: closing a docked panel that is already closing (or was never opened) is a no-op. A
+        // second close (the view's own close after the host's, a pointer leave) re-sent its visibility,
+        // so the panel redrew out of pace one frame into its close and the first move landed a refresh
+        // late. Only a close that acts is traced (B0535).
+        let (live, detached) = (self.panel.runtime.is_some(), self.panel.detached());
+        if !close_acts(live, parks, detached, self.panel.target) {
+            return;
+        }
         bead_core::profile::trace("close_panel", || {
             format!("name={}", self.panel.name.as_deref().unwrap_or("-"))
         });
-        if self.panel.runtime.is_none() {
-            return;
-        }
-        // B0521: a window or a lifted group parks warm, like a docked close.
-        if self.panel.windowed() || self.panel.lifted() {
+        if parks {
             return self.park_here();
         }
         // A pearl has no edge to slide back to: it simply goes.
         if self.panel.detached() {
             self.release_panel();
-            return;
-        }
-        // B0528: closing a panel that is already closing (or was never opened) is a no-op. A second
-        // close (the view's own close after the host's, a pointer leave) re-sent its visibility, so the
-        // panel redrew out of pace one frame into its close and the first move landed a refresh late.
-        if !self.panel.target {
             return;
         }
         // Prepared native targets are created only when a docked drag starts;
@@ -1709,6 +1714,22 @@ impl App {
         }
     }
     fn release_panel_body(&mut self, check_app_lifetime: bool) {
+        if bead_core::profile::panel_frames() {
+            // B0535: a panel that leaves while still shown (replaced by another view, a hide) has no
+            // close motion; its last `PANEL_GEOM` would read open. Mark the end.
+            let id = (self.panel.companion.as_ref())
+                .and_then(|(scene, _, _)| scene.motion.as_ref().map(|m| m.id.clone()))
+                .or_else(|| self.panel.name.clone())
+                .unwrap_or_else(|| "-".into());
+            for s in (self.surfaces.iter()).filter(|s| s.companion && s.shows_buffer()) {
+                println!(
+                    "PANEL_GEOM monotonic_ns={} surface={}/{id} kind=companion rect=- buffer=0x0 clip=- radius=- offset=- content=- progress=0.0000 dir=retired tab=- serial={} opacity=0.000 layer_motion=false origin=-",
+                    monotonic_ns(),
+                    s.output_name,
+                    s.ui_serial
+                );
+            }
+        }
         let closed = !self.panel.target;
         self.clear_promotion_pending();
         self.panel.cover = None;
@@ -2023,6 +2044,20 @@ mod placement_tests {
         assert!(panel_surface_missing_for_open(true, [].into_iter()));
         assert!(!panel_surface_missing_for_open(true, [true].into_iter()));
         assert!(!panel_surface_missing_for_open(false, [false].into_iter()));
+    }
+    #[test]
+    fn a_second_close_of_a_closing_docked_panel_does_nothing() {
+        assert!(
+            close_acts(true, false, false, true),
+            "an open docked panel closes"
+        );
+        assert!(
+            !close_acts(true, false, false, false),
+            "the second close is a no-op"
+        );
+        assert!(close_acts(true, true, false, false), "a window parks");
+        assert!(close_acts(true, false, true, false), "a pearl goes");
+        assert!(!close_acts(false, true, true, true), "no live panel");
     }
     #[test]
     fn the_open_kick_skips_a_panel_that_already_drew_this_open() {
