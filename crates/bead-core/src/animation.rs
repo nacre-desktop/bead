@@ -181,6 +181,8 @@ struct Motion {
     curve: Curve,
     /// Waits at `from` until the first frame showing it is committed; that frame starts the clock.
     held: bool,
+    /// B0524: a committed frame has shown a pose past `from`.
+    moved: bool,
     /// When it was requested, and its committed frames (count, last, longest gap) for `Slide`.
     requested: f64,
     frames: u32,
@@ -300,6 +302,7 @@ impl Animations {
                     duration: 0.001,
                     curve,
                     held: false,
+                    moved: false,
                     requested: now,
                     frames: 0,
                     last_frame: now,
@@ -348,6 +351,7 @@ impl Animations {
             motion.started = now;
         }
         let motion = self.states.get_mut(id)?;
+        motion.moved |= drawn > motion.started;
         if motion.from == motion.to || motion.frames == u32::MAX {
             return None;
         }
@@ -435,6 +439,7 @@ impl Animations {
                 duration,
                 curve,
                 held: hold && !reduced && current != target,
+                moved: false,
                 requested: now,
                 frames: 0,
                 last_frame: now,
@@ -445,6 +450,21 @@ impl Animations {
                 builds: 0,
             },
         );
+    }
+    /// B0524: the first pose past `from` shows at most about one refresh of the curve, however late
+    /// it is drawn after the clock started (extra still commits, a late callback): drawn more than
+    /// 1.25 refresh in, before any moved frame, the clock moves to one refresh before `now`.
+    pub fn bound_first_move(&mut self, id: &str, now: f64, refresh: f64) {
+        if let Some(m) = self.states.get_mut(id).filter(|m| {
+            !m.held
+                && !m.moved
+                && m.from != m.to
+                && m.duration > INSTANT
+                && now - m.started < m.duration
+        }) && now - m.started > 1.25 * refresh
+        {
+            m.started = now - refresh;
+        }
     }
     pub fn value(&self, id: &str, now: f64) -> Option<(f32, bool)> {
         let motion = self.states.get(id)?;
@@ -498,6 +518,48 @@ mod tests {
             Some((1., false)),
             "running keeps .24 s"
         );
+    }
+    /// B0524: an Esc close's first move came 14 ms after its clock started (extra still commits at
+    /// `from`), so its first step showed 1.7 refreshes of the curve. It now shows one refresh.
+    #[test]
+    fn a_late_first_move_shows_one_refresh_of_the_curve() {
+        let refresh = 1. / 120.;
+        let closing = |a: &mut Animations| {
+            a.open_to("panel", true, 0., 0.36, Curve::Standard);
+            a.committed("panel", 0., 0.);
+            a.committed("panel", 0.5, 0.5);
+            a.open_to("panel", false, 0.99, 0.36, Curve::Standard);
+            a.committed("panel", 0.99, 1.000); // the first commit, at `from`, starts the clock
+            a.committed("panel", 1.000, 1.005); // an extra still commit
+        };
+        let expect = |t: f64| 1. - Curve::Standard.ease((t / 0.36) as f32);
+        // Late: drawn 14.3 ms in, it poses one refresh in.
+        let mut a = Animations::default();
+        closing(&mut a);
+        a.bound_first_move("panel", 1.0143, refresh);
+        let late = a.value("panel", 1.0143).unwrap().0;
+        assert!(
+            (late - expect(refresh)).abs() < 1e-5,
+            "{late} vs {}",
+            expect(refresh)
+        );
+        // On time (one refresh in): unchanged.
+        let mut a = Animations::default();
+        closing(&mut a);
+        a.bound_first_move("panel", 1.000 + refresh, refresh);
+        let on_time = a.value("panel", 1.000 + refresh).unwrap().0;
+        assert!((on_time - expect(refresh)).abs() < 1e-5);
+        // Once a moved frame is committed, a later gap keeps the clock.
+        let mut a = Animations::default();
+        closing(&mut a);
+        a.bound_first_move("panel", 1.0143, refresh);
+        a.committed("panel", 1.0143, 1.0143);
+        a.bound_first_move("panel", 1.05, refresh);
+        let after = a.value("panel", 1.05).unwrap().0;
+        assert!((after - expect(1.05 - (1.0143 - refresh))).abs() < 1e-5);
+        // A motion that already ended (reduced motion starts finished) is never rebased.
+        a.bound_first_move("panel", 9., refresh);
+        assert_eq!(a.value("panel", 9.), Some((0., false)));
     }
     #[test]
     fn a_held_motion_starts_at_its_first_committed_frame() {

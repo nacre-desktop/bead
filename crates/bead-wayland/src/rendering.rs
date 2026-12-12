@@ -2692,6 +2692,9 @@ impl App {
                     },
                     curve,
                 );
+                // B0524: a late first move (an Esc close's extra still commits) shows one refresh of the curve.
+                let refresh = crate::scroll::tick().as_secs_f64();
+                self.animations.bound_first_move(&motion.id, now, refresh);
                 let (progress, active) = self.animations.value(&motion.id, now).unwrap();
                 layer_motion_opening = Some(open);
                 layer_motion_active = active;
