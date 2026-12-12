@@ -160,6 +160,7 @@ pub(crate) fn closes_with_output(panel: &PanelState, on_output: bool) -> bool {
 }
 /// B0520: with a slot in place the resident and the other slots are out of sight, so whether the
 /// shared GL or GPU device can shut down is decided at the top level, never from inside one.
+#[cfg(any(feature = "native-gl", feature = "wgpu", test))]
 pub(crate) fn hides_other_panels(panel: &PanelState) -> bool {
     panel.pearl.is_some()
 }
