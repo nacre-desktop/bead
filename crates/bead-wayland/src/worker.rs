@@ -185,6 +185,7 @@ enum Job {
     ReleasePrepared(Vec<Weak<bead_render::tree::Frame>>),
     RestoreImagePolicy,
     PanelCenter(Option<f32>),
+    PanelForm(bool),
     InitialModel(std::collections::BTreeMap<String, bead_core::Value>),
     PanelAnchor(Option<PanelAnchor>),
     Presented(u64),
@@ -508,6 +509,8 @@ pub struct Source {
     accepted: bool,
     frame_pending: bool,
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// B0534: every counted job ever sent; with `pending` it gives the answered count.
+    sent: std::sync::atomic::AtomicU64,
     poisoned: bool,
     reported: Option<String>,
     /// Resource jobs sent: parking waits for a mirror read after the worker finished them all.
@@ -534,6 +537,7 @@ impl Source {
             accepted: false,
             frame_pending: false,
             pending: Default::default(),
+            sent: Default::default(),
             poisoned: false,
             reported: None,
             resource_jobs: 0,
@@ -578,6 +582,7 @@ impl Source {
     fn send_counted(&self, job: Job) -> Result<Option<Scene>, Box<dyn Error>> {
         self.pending
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Err(error) = self.send(job) {
             complete_pending(&self.pending);
             return Err(error);
@@ -994,6 +999,7 @@ impl SceneSource for Source {
                         }
                         Job::RestoreImagePolicy => cache.set_image_policy(image_policy),
                         Job::PanelCenter(center) => source.panel_center(center),
+                        Job::PanelForm(window) => source.panel_form(window),
                         Job::InitialModel(values) => {
                             if let Err(error) = source.initial_model(values) {
                                 wakeup(UiEvent::WatchError(error.to_string()));
@@ -1391,6 +1397,17 @@ impl SceneSource for Source {
     }
     fn panel_center(&mut self, center: Option<f32>) {
         let _ = self.send(Job::PanelCenter(center));
+    }
+    fn panel_form(&mut self, window: bool) {
+        let _ = self.send(Job::PanelForm(window));
+    }
+    fn transactions(&self) -> Option<(u64, usize)> {
+        let order = std::sync::atomic::Ordering::Acquire;
+        let pending = self.pending.load(order);
+        Some((
+            self.sent.load(order).saturating_sub(pending as u64),
+            pending,
+        ))
     }
     fn restore_image_policy(&mut self) {
         if self.image_policy != bead_render::tree::ImagePolicy::Dense {

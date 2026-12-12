@@ -69,6 +69,9 @@ pub(super) struct PanelState {
     pub(super) exit: bead_core::edge_hover::EdgeHover,
     /// The pointer is on this panel's body.
     pub(super) body_hovered: bool,
+    /// B0534: a window draws again once its source has answered this many transactions: the
+    /// one that carries its new size and every one staged before it (`groups::gate_target`).
+    pub(super) window_gate: Option<u64>,
 }
 
 impl PanelState {
@@ -145,6 +148,7 @@ impl PanelState {
             hover_opened: None,
             exit: Default::default(),
             body_hovered: false,
+            window_gate: None,
         }
     }
 }

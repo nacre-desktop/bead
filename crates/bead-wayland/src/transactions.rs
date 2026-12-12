@@ -476,7 +476,8 @@ impl App {
                         eprintln!("COMPANION_ERROR {error}");
                     }
                 }
-                _ if !app.panel.docked() && app.panel.name.as_deref() != Some(view.as_str()) => {}
+                // B0534: any form of the app's group hears it, a window as the docked group does.
+                _ if !pearls::groups::hears_view(&app.panel, &view) => {}
                 UiEvent::CompanionVisibility(false) => {
                     if app.panel.target {
                         app.close_panel();

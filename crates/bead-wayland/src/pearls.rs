@@ -1217,14 +1217,15 @@ impl App {
     pub(super) fn sync_native_pearl_scene(&mut self) -> bool {
         if self.panel.windowed() {
             // B0521: a window lays out at its configured size, not its content's, and has no
-            // reveal. A scene that was on its way at the first configure was laid out for the
-            // dock: the gate (`window_configure`) opens on the one after it.
+            // reveal. B0534: its gate (`window_configure`) opens with the scene of the
+            // transaction that carried its size, not with one that was already on its way.
             self.settle_motion();
-            if let Some((serial, _)) = &mut self.panel.cover
-                && *serial == u64::MAX
-                && (self.surfaces.iter()).any(|s| s.companion && s.configured)
+            let answered = (self.panel.runtime.as_ref()).and_then(|s| Some(s.transactions()?.0));
+            if let (Some(target), Some(answered)) = (self.panel.window_gate, answered)
+                && groups::gate_open(target, answered)
             {
-                *serial = self.panel.ui_serial.wrapping_add(1);
+                self.panel.window_gate = None;
+                self.panel.cover = None;
             }
             return false;
         }
@@ -3235,6 +3236,7 @@ impl App {
         let window = self.panel.pearl.map_or(0, |info| info.id);
         let close = self.retire_layer(style);
         let mut next = groups::successor(&mut self.panel, Kind::Window, rect);
+        next.window_gate = Some(u64::MAX); // its first configure finds the dock layout
         // As a cold start has it: the fallback on the CPU until the first scene, GL when ready.
         next.option_companion = Some((spec.fallback.clone(), spec.renderer));
         next.lazy_gl = true;
@@ -3417,11 +3419,7 @@ impl App {
         else {
             return;
         };
-        let body = self
-            .panel
-            .pearl
-            .map_or((0., 0.), |info| (info.rect.w, info.rect.h));
-        let preferred = (body.0 as u32, body.1 as u32);
+        let preferred = groups::window_size(&self.panel).unwrap_or(form.min);
         let (size, bounds) = (configure.new_size, configure.suggested_bounds);
         let size = window::configured_size(size, bounds, preferred, form.min);
         let s = &mut self.surfaces[i];
@@ -3439,16 +3437,25 @@ impl App {
         }
         let source = self.panel.runtime.as_mut();
         let relayout = source.is_some_and(|source| source.viewport(size.0, size.1));
-        if !first && !relayout {
+        // A detached source still shows its dock layout (`detach_here` marks it); one opened as
+        // a window was told its form and size before its first transaction (B0534).
+        let dock_layout = self.panel.window_gate.take().is_some();
+        if first && !dock_layout {
+            self.panel_ui(UiEvent::PanelDetached(true)); // for a source that only listens here
+        }
+        if !relayout && !dock_layout {
             return self.draw_companions();
         }
-        // No frame of the old layout at the new size: the next accepted scene is drawn. A first
-        // scene still on its way was laid out for the dock, so then the one after it
-        // (`sync_native_pearl_scene`).
-        let pending = first && (self.panel.resuming || !self.panel.ready);
-        let serial = match pending {
-            true => u64::MAX,
-            false => self.panel.ui_serial.wrapping_add(1),
+        // No frame of the old layout at the new size. A source that works off-thread may have a
+        // scene of the old layout on its way: the window draws again with the answer to what is
+        // sent now. Any other source answers at once, so with its next scene.
+        let source = self.panel.runtime.as_ref();
+        self.panel.window_gate = source
+            .and_then(|s| s.transactions())
+            .map(groups::gate_target);
+        let serial = match self.panel.window_gate {
+            Some(_) => u64::MAX,
+            None => self.panel.ui_serial.wrapping_add(1),
         };
         self.panel.cover = Some((serial, Vec::new()));
         let epoch = self.panel.epoch;
@@ -3457,7 +3464,7 @@ impl App {
             app.with_epoch(epoch, |app| {
                 let held = |(_, kept): &(u64, Vec<Surface>)| kept.is_empty();
                 if app.panel.windowed() && app.panel.cover.as_ref().is_some_and(held) {
-                    app.panel.cover = None;
+                    (app.panel.cover, app.panel.window_gate) = (None, None);
                     app.draw_companions();
                 }
             });
@@ -3466,7 +3473,7 @@ impl App {
         if let Err(error) = armed {
             self.fail(error);
         }
-        if first {
+        if dock_layout {
             // The view learns its form together with its size.
             self.panel_ui(UiEvent::PanelDetached(true));
         }
@@ -3867,6 +3874,7 @@ mod swap_tests {
         p.hover_opened = Some(n.to_string());
         p.handover.moved = Some(odd);
         p.body_hovered = odd;
+        p.window_gate = Some(n);
         if odd {
             let curve = bead_core::animation::Curve::EaseOut;
             p.animations.target("mark", 1., 0., 0., curve);
@@ -3931,6 +3939,7 @@ mod swap_tests {
             handover,
             exit,
             body_hovered,
+            window_gate,
         } = p;
         let open = open.as_ref().map(|o| (o.epoch, o.cold, &o.name, o.content));
         #[allow(unused_mut)]
@@ -3973,6 +3982,7 @@ mod swap_tests {
             format!("{handover:?}"),
             format!("{}", exit.deadline().is_some()),
             format!("{body_hovered}"),
+            format!("{window_gate:?}"),
         ];
         #[cfg(feature = "native-gl")]
         fields.extend([format!("{cpu_cached}"), format!("{gl_prewarm_error:?}")]);

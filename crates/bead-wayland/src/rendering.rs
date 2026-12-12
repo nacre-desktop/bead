@@ -2204,7 +2204,9 @@ impl App {
         } else {
             "draw"
         });
-        if self.hidden {
+        // B0534: a window form stays open while the shell is hidden, so it keeps drawing.
+        let companion = self.surfaces[index].companion;
+        if pearls::groups::hidden_skips(self.hidden, self.panel.windowed() && companion) {
             return;
         }
         if self.surfaces[index].companion

@@ -720,6 +720,15 @@ pub trait SceneSource {
     }
     /// Invocation coordinate along the panel's edge, in output logical pixels.
     fn panel_center(&mut self, _center: Option<f32>) {}
+    /// B0534: the panel opens as a window (true) or docked, told before its first transaction of
+    /// that open so its first layout is the right one. `PanelDetached` still follows a window's
+    /// first configure, for a source that only listens there.
+    fn panel_form(&mut self, _window: bool) {}
+    /// B0534: transactions (answered, still in flight), for a source that works off-thread; a
+    /// window draws again only once the one that carries its new size has been answered.
+    fn transactions(&self) -> Option<(u64, usize)> {
+        None
+    }
     fn set_idle(&mut self, _idle: bool) {}
     /// Content viewports; other wheel targets keep their original single gesture event.
     fn scroll_regions(&self) -> Vec<Rect> {

@@ -923,9 +923,11 @@ impl App {
             bead_core::profile::mark("reveal_admitted");
         }
         self.edges_panel_changed(false);
+        let window = self.panel.windowed();
         if let Some(source) = &mut self.panel.runtime {
             source.panel_center(self.panel.center);
             source.panel_anchor(self.panel.anchor);
+            source.panel_form(window); // B0534
         }
         if open {
             self.primary_idle(&output, false);
@@ -980,11 +982,10 @@ impl App {
                 if let Some((width, height)) =
                     self.output.info(&output).and_then(|info| info.logical_size)
                 {
-                    self.panel
-                        .runtime
-                        .as_mut()
-                        .unwrap()
-                        .viewport(width.max(1) as u32, height.max(1) as u32);
+                    // B0534: a window lays out for its own size from its first transaction.
+                    let size = (width.max(1) as u32, height.max(1) as u32);
+                    let (width, height) = pearls::groups::open_viewport(&self.panel, size);
+                    self.panel.runtime.as_mut().unwrap().viewport(width, height);
                 }
             }
             // A prepared panel opened before its worker's first scene shows its fallback first.
@@ -1093,6 +1094,7 @@ impl App {
         source.frame_interval(self.output_frame_interval(&output));
         source.panel_center(self.panel.center);
         source.panel_anchor(self.panel.anchor);
+        source.panel_form(self.panel.windowed()); // B0534
         source
             .watch(Box::new(move |result| {
                 let event = match result {
@@ -1121,6 +1123,7 @@ impl App {
                 spec.fallback.bounds.w.ceil() as u32,
                 height.ceil().max(1.) as u32,
             ));
+        let viewport = pearls::groups::open_viewport(&self.panel, viewport); // B0534
         source.viewport(viewport.0, viewport.1);
         self.panel.ui_serial = 0;
         self.panel.runtime = Some(source);

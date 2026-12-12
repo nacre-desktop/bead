@@ -175,6 +175,38 @@ pub(crate) fn hover_allowed<'a>(
     }
     open.all(allowed)
 }
+/// B0534: a hidden shell draws none of its layers, but a window form stays open and draws.
+pub(crate) fn hidden_skips(hidden: bool, window: bool) -> bool {
+    hidden && !window
+}
+/// B0534: a host transaction for `view` is heard by its app's group in any form (a window as the
+/// docked group), and by any other panel only while it shows the view.
+pub(crate) fn hears_view(panel: &PanelState, view: &str) -> bool {
+    panel.docked() || panel.grouped() || panel.name.as_deref() == Some(view)
+}
+/// B0534: the size a window is laid out at before the compositor says one: the docked body it
+/// came from, at least the form's minimum.
+pub(crate) fn window_size(panel: &PanelState) -> Option<(u32, u32)> {
+    let min = panel.spec.as_ref()?.window.as_ref()?.min;
+    let body = panel
+        .pearl
+        .map_or((0., 0.), |info| (info.rect.w, info.rect.h));
+    Some(((body.0 as u32).max(min.0), (body.1 as u32).max(min.1)))
+}
+/// B0534: the viewport an open starts with: a window's own size, so its first layout is the
+/// window's; the output's for a docked panel.
+pub(crate) fn open_viewport(panel: &PanelState, output: (u32, u32)) -> (u32, u32) {
+    let window = window_size(panel).filter(|_| panel.windowed());
+    window.unwrap_or(output)
+}
+/// B0534: a resized or detached window draws again with the answer to the transaction sent at
+/// its configure: every one in flight then was laid out for the old size or form.
+pub(crate) fn gate_target((answered, in_flight): (u64, usize)) -> u64 {
+    answered + in_flight as u64 + 1
+}
+pub(crate) fn gate_open(target: u64, answered: u64) -> bool {
+    answered >= target
+}
 /// B0521: a slot goes with its output, except a window: the compositor moves a toplevel to
 /// another output, and its source and stores stay.
 pub(crate) fn goes_with_output(panel: &PanelState, on_output: bool) -> bool {
@@ -419,7 +451,9 @@ mod tests {
         }
         fn state_summary(&self) -> String {
             let look = if self.detached { "window" } else { "dock" };
-            format!("{} look={look} {:?}", self.store, self.laid_out.last())
+            let layouts = self.laid_out.len();
+            let last = self.laid_out.last();
+            format!("{} look={look} layouts={layouts} {last:?}", self.store)
         }
         fn commit(&mut self) -> bool {
             true
@@ -619,6 +653,12 @@ mod tests {
                 FormMove::Open => {
                     here.pearl.as_mut().unwrap().kind = Kind::Window;
                     self.open_here(view);
+                    // start_panel: the form and the window's viewport, then the first transaction.
+                    let (w, h) = open_viewport(&self.resident, (2560, 1440));
+                    let source = self.resident.runtime.as_mut().unwrap();
+                    source.viewport(w, h);
+                    source.stage(UiEvent::PanelDetached(true)).unwrap();
+                    source.stage(UiEvent::Relayout).unwrap();
                 }
                 FormMove::Detach => self.detach_here(style),
                 FormMove::Dock => {
@@ -1243,6 +1283,72 @@ mod tests {
         );
         let none_only = |open: Option<&str>| open.is_none();
         assert!(!hover_allowed([Some("calendar")].into_iter(), none_only));
+    }
+
+    /// B0534: a window keeps drawing under a hidden shell; the shell's own layers do not.
+    #[test]
+    fn a_window_draws_while_the_shell_is_hidden() {
+        assert!(hidden_skips(true, false), "a bar, a docked panel, a lip");
+        assert!(!hidden_skips(true, true), "a window form");
+        assert!(!hidden_skips(false, false) && !hidden_skips(false, true));
+    }
+
+    /// B0534: a scene already on its way at the configure does not open the window's gate.
+    #[test]
+    fn a_window_gate_opens_with_the_answer_to_its_own_configure() {
+        // Two transactions answered, one (a dock-layout model tick) in flight at the detach.
+        let target = gate_target((2, 1));
+        assert!(!gate_open(target, 2));
+        assert!(
+            !gate_open(target, 3),
+            "the scene that was on its way: the old layout"
+        );
+        assert!(
+            gate_open(target, 4),
+            "the answer to the form and size sent at the configure"
+        );
+        assert!(gate_open(target, 5), "and anything after it");
+        assert!(
+            gate_open(gate_target((7, 0)), 8),
+            "nothing in flight: the next answer"
+        );
+    }
+
+    /// B0534: a group opened straight as a window lays out once, for the window.
+    #[test]
+    fn a_window_opened_from_closed_lays_out_once_at_its_own_size() {
+        let mut desk = Desk::new();
+        desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+        let first = format!("look=window layouts=1 Some({MIN:?})");
+        assert!(
+            desk.summary("dashboard").ends_with(&first),
+            "its first layout"
+        );
+        // The compositor configures that size: nothing more is asked of the source.
+        desk.configure("dashboard", MIN.0, MIN.1);
+        assert!(desk.summary("dashboard").ends_with(&first), "one layout");
+        // A docked open keeps the output's viewport.
+        let docked = PanelState::empty(0, None, Some(spec("control")));
+        assert_eq!(open_viewport(&docked, (2560, 1440)), (2560, 1440));
+    }
+
+    /// B0534: a host transaction for another view of an app reaches its group in either form.
+    #[test]
+    fn a_window_hears_a_host_transaction_for_another_view_of_its_app() {
+        let mut desk = Desk::new();
+        desk.open("control");
+        desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+        let (docked, window) = (
+            desk.panel("control").unwrap(),
+            desk.panel("dashboard").unwrap(),
+        );
+        assert!(
+            hears_view(docked, "control-other"),
+            "the docked group always did"
+        );
+        assert!(hears_view(window, "dashboard-media"), "the window does now");
+        let popout = PanelState::empty(0, Some(POPOUT.into()), Some(spec(POPOUT)));
+        assert!(hears_view(&popout, POPOUT) && !hears_view(&popout, "dashboard-media"));
     }
 
     /// Review 4: a window stays when the output it was docked on goes.
