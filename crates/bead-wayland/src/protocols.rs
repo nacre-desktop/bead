@@ -1532,7 +1532,15 @@ impl App {
                 if self.options.trace_state {
                     println!("DISMISS_INPUT press=true");
                 }
+                self.desk.pressed = Some(output.clone());
                 self.catcher_pressed(&output, event.position);
+            } else if matches!(
+                event.kind,
+                PointerEventKind::Release { button: 0x110, .. } | PointerEventKind::Leave { .. }
+            ) && self.desk.pressed.take().is_some()
+            {
+                // B0531: the press's release came to its catcher: the catchers may change now.
+                self.desk.stale = true;
             }
             return;
         }

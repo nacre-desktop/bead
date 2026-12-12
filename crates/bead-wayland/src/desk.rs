@@ -241,6 +241,27 @@ pub(crate) struct Open {
     modal: bool,
 }
 
+/// The outputs that keep a catcher, each with whether it is Strand's Overlay one: every output with
+/// an open panel that catches (or Strand), and (B0531) a catcher that took a press, on its layer,
+/// until the release.
+fn catcher_outputs(
+    open: &[Open],
+    held: Option<(&wl_output::WlOutput, bool)>,
+) -> Vec<(wl_output::WlOutput, bool)> {
+    let mut wanted: Vec<(wl_output::WlOutput, bool)> = Vec::new();
+    for o in open.iter().filter(|o| o.catches || o.modal) {
+        if !wanted.iter().any(|(output, _)| *output == o.output) {
+            let modal = open.iter().any(|m| m.modal && m.output == o.output);
+            wanted.push((o.output.clone(), modal));
+        }
+    }
+    if let Some((output, overlay)) = held
+        && !wanted.iter().any(|(o, _)| o == output)
+    {
+        wanted.push((output.clone(), overlay));
+    }
+    wanted
+}
 /// BA-3: the one outside-click catcher on an output: a transparent full-output layer with holes.
 pub(crate) struct Catcher {
     output: wl_output::WlOutput,
@@ -269,6 +290,9 @@ pub(crate) struct Desk {
     catchers: Vec<Catcher>,
     /// A lip, an output size or a panel body may have moved: rebuild the catchers' input.
     pub(crate) stale: bool,
+    /// B0531: the output whose catcher took a press: it keeps that catcher until the press's
+    /// release (or a pointer leave), so the release never reaches the window below.
+    pub(crate) pressed: Option<wl_output::WlOutput>,
     /// The last rebuild's error, logged once.
     error: Option<String>,
 }
@@ -379,14 +403,10 @@ impl App {
     /// is open. Each catcher's input follows the lips and the open panels. An error on one output
     /// leaves the others built; it is the one returned.
     fn sync_catchers(&mut self) -> Result<(), String> {
-        let open = &self.desk.open;
-        let mut wanted: Vec<(wl_output::WlOutput, bool)> = Vec::new();
-        for o in open.iter().filter(|o| o.catches || o.modal) {
-            if !wanted.iter().any(|(output, _)| *output == o.output) {
-                let modal = open.iter().any(|m| m.modal && m.output == o.output);
-                wanted.push((o.output.clone(), modal));
-            }
-        }
+        let held = (self.desk.pressed.as_ref())
+            .and_then(|p| self.desk.catchers.iter().find(|c| c.output == *p))
+            .map(|c| (&c.output, c.overlay));
+        let wanted = catcher_outputs(&self.desk.open, held);
         let mut result = Ok(());
         for (output, overlay) in &wanted {
             let built =
@@ -772,6 +792,29 @@ mod tests {
         assert_eq!(focus.sync(&open(No)), [1], "its input blurred: back to 1");
     }
 
+    #[test]
+    fn a_catcher_that_took_a_press_stays_until_its_release() {
+        let o = output();
+        let open = |catches| Open {
+            key: 0,
+            output: o.clone(),
+            focus: true,
+            takes: Takes::Now,
+            catches,
+            modal: false,
+        };
+        assert_eq!(catcher_outputs(&[open(true)], None).len(), 1);
+        // The press closed the panel: nothing open, but the pressed catcher stays for the release.
+        assert!(catcher_outputs(&[], None).is_empty());
+        let kept = catcher_outputs(&[], Some((&o, false)));
+        assert_eq!(kept.len(), 1, "kept until the release");
+        assert!(!kept[0].1, "on the layer it has");
+        assert_eq!(
+            catcher_outputs(&[open(true)], Some((&o, false))).len(),
+            1,
+            "never twice"
+        );
+    }
     #[test]
     fn the_catchers_rebuild_when_a_panel_opens_or_closes_and_when_marked_stale() {
         let output = output();
