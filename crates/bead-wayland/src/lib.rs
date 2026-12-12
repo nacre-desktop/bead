@@ -356,6 +356,12 @@ pub enum UiEvent {
     PanelClosed {
         view: String,
     },
+    /// B0521: an app's group moved to its window form (`window`) or back to the dock. A group that
+    /// opens straight as a window sends it before its `PanelOpened`; a closed group has no form.
+    PanelForm {
+        view: String,
+        window: bool,
+    },
     /// B0518: a host `CompanionModel`, `CompanionVisibility`, `CompanionAction` or
     /// `CompanionMotionAction` for the panel that serves `view`: its app's group, or the resident
     /// while it shows `view`. A visibility opens or closes that view; the rest of an app with no
@@ -867,6 +873,31 @@ pub struct PanelSpec {
     /// B0518: the app this view belongs to. Every view of one app opens in that app's docked group,
     /// beside other apps' groups; `None` keeps the view in the one resident panel (a popout).
     pub app: Option<String>,
+    /// B0521: the view's window form. With it, `bead.panel window <view>` moves the app's live
+    /// group into an xdg toplevel and `dock` moves it back; `None`: the view only docks.
+    pub window: Option<WindowForm>,
+}
+/// B0521: the xdg toplevel an app group lives in while it is a window. The compositor places and
+/// sizes it; `min` and `max` are hints (a `0` axis of `max` is unbounded) and the view always lays
+/// out at the configured size, also below `min`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowForm {
+    pub app_id: String,
+    pub title: String,
+    pub min: (u32, u32),
+    pub max: Option<(u32, u32)>,
+}
+/// B0521: how the docked layer leaves on a detach, and how the dock returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FormStyle {
+    /// Any compositor: the layer runs its close motion while the compositor opens the window;
+    /// docking back, the panel opens with its own motion.
+    #[default]
+    Slide,
+    /// A compositor that floats the window at the docked rectangle: the layer stays on top,
+    /// unchanged, until `settle` after the window's first presented frame, then goes at once;
+    /// docking back, the layer maps at its open pose without a motion.
+    Lift { settle: std::time::Duration },
 }
 /// Stacking policy for a named, input-empty or selectively interactive canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -967,6 +998,8 @@ pub struct Options {
     pub window: Option<WindowSpec>,
     /// Detachable panels; none: panels cannot detach.
     pub pearls: Option<PearlOptions>,
+    /// B0521: the default style of a window-form detach and dock-back (IPC may name another).
+    pub form_style: FormStyle,
     /// On-demand app process (ADR 0005): `Some(args)` opens the window (or the default
     /// panel) with those arguments at start, creates no primary surface, and ends the
     /// process when that window or panel closes.
@@ -1041,6 +1074,7 @@ impl Default for Options {
             palette_feed: None,
             window: None,
             pearls: None,
+            form_style: FormStyle::Slide,
             app: None,
             app_as_pearl: false,
             app_parked: false,

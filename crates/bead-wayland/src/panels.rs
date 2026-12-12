@@ -431,6 +431,7 @@ mod tests {
             fallback_factory: None,
             renderer: bead_render::RendererKind::Cpu,
             app: None,
+            window: None,
         }
     }
     #[test]

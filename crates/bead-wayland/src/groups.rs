@@ -6,6 +6,11 @@
 //! A group is a slot that is not detached: it keeps the docked behaviours (reveal, lip tab, outside
 //! dismissal, keep-alive and warm park) and none of a pearl's (float, place, detach events). Its
 //! timers find it by its epoch (`with_epoch`), and its host hears `PanelOpened`/`PanelClosed`.
+//!
+//! B0521: a group has one form at a time: closed (parked or cold), docked (`Kind::Docked`, a
+//! layer) or window (`Kind::Window`, an xdg toplevel). A switch moves the live source, so the
+//! factory runs once per cold start. On a detach the old state leaves in a slot of its own
+//! (`Kind::Retiring`) with its layer.
 use super::*;
 
 /// Where a request for a view runs.
@@ -50,10 +55,84 @@ pub(crate) fn group_events(
     events
 }
 
+/// B0521: what `bead.panel window|dock|form-toggle` does to a view's group. `form`: `None` while
+/// no live source shows the view (closed), else whether it is a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FormMove {
+    Stay,
+    /// Closed: open as a window, warm from the park if it can.
+    Open,
+    Detach,
+    Dock,
+}
+pub(crate) fn form_move(method: &str, form: Option<bool>) -> Result<FormMove, String> {
+    match (method, form) {
+        ("window", Some(true)) | ("dock", Some(false)) => Ok(FormMove::Stay),
+        ("window" | "form-toggle", None) => Ok(FormMove::Open),
+        ("window" | "form-toggle", Some(false)) => Ok(FormMove::Detach),
+        ("dock" | "form-toggle", Some(true)) => Ok(FormMove::Dock),
+        ("dock", None) => Err(NOT_A_WINDOW.into()),
+        _ => Err("unknown panel method".into()),
+    }
+}
+pub(crate) const NOT_A_WINDOW: &str = "panel is not a window";
+/// The form `bead.panel state` reports for a live group.
+pub(crate) fn form_name(panel: &PanelState) -> &'static str {
+    if panel.windowed() { "window" } else { "dock" }
+}
+/// B0521: a detach MOVES the live source: the group's next state takes it with its epoch (so
+/// its worker's events find it), its view and its output. `old` keeps the scene, renderer and
+/// surfaces it leaves on; `rect` is the docked body, the window's preferred size.
+pub(crate) fn successor(old: &mut PanelState, kind: Kind, rect: pearl::Rect) -> PanelState {
+    let mut next = PanelState::empty(old.epoch, old.name.clone(), old.spec.clone());
+    next.runtime = old.runtime.take();
+    next.pearl = old.pearl.map(|info| Info { kind, rect, ..info });
+    next.output = old.output.clone();
+    next.scale = old.scale.clone();
+    next.center = old.center;
+    next.canvas_owner = old.canvas_owner;
+    next
+}
+/// B0521: a window's close request parks its group as a closed docked panel parks.
+pub(crate) fn park(panel: &mut PanelState) {
+    panel.target = false;
+    panel.open = None;
+    if let Some(info) = &mut panel.pearl {
+        info.kind = Kind::Docked;
+    }
+}
+/// How often a Lift looks for the window's first presented frame, and when it stops waiting.
+const LIFT_POLL: Duration = Duration::from_millis(8);
+const LIFT_GIVE_UP: Duration = Duration::from_secs(2);
+/// B0521: when the layer a detach left behind goes: `None` now, else look again after that long.
+/// Slide: once its close motion (`close`) has run. Lift: `settle` after the window's first
+/// presented frame, never before it; at once when the window is gone or never shows.
+/// `presented`: `None` no window, `Some(None)` not presented yet, else how long ago it first was.
+pub(crate) fn retire_after(
+    style: FormStyle,
+    close: Duration,
+    presented: Option<Option<Duration>>,
+    waited: Duration,
+) -> Option<Duration> {
+    let left = |total: Duration, spent: Duration| total.checked_sub(spent).filter(|d| !d.is_zero());
+    match (style, presented) {
+        (FormStyle::Slide, _) => left(close, waited),
+        (FormStyle::Lift { .. }, None) => None,
+        (FormStyle::Lift { .. }, Some(None)) => (waited < LIFT_GIVE_UP).then_some(LIFT_POLL),
+        (FormStyle::Lift { settle }, Some(Some(ago))) => left(settle, ago),
+    }
+}
+/// B0521: an app has one live group, so it is never docked and a window at once.
+pub(crate) fn forms_exclusive(slots: &[Group]) -> bool {
+    let apps: Vec<_> = slots.iter().filter_map(Group::app).collect();
+    (1..apps.len()).all(|i| !apps[..i].contains(&apps[i]))
+}
+
 impl Group {
-    /// The app a docked group serves (`None` for a pearl or a guide).
+    /// The app a live group serves, in any form (`None` for a pearl, a guide or a layer on its
+    /// way out).
     pub(crate) fn app(&self) -> Option<&str> {
-        let spec = self.panel.spec.as_ref().filter(|_| self.panel.docked());
+        let spec = self.panel.spec.as_ref().filter(|_| self.panel.grouped());
         spec.and_then(|spec| spec.app.as_deref())
     }
 }
@@ -65,10 +144,10 @@ impl App {
         spec.app.clone()
     }
     fn serve_view(&self, view: Option<&str>) -> Serve {
-        if self.panel.detached() {
+        if self.panel.detached() && !self.panel.grouped() {
             return Serve::Here; // a pearl or guide keeps its requests in place, as before
         }
-        let here = self.panel.spec.as_ref().filter(|_| self.panel.docked());
+        let here = self.panel.spec.as_ref().filter(|_| self.panel.grouped());
         let app = self.view_app(view);
         serve(
             here.and_then(|s| s.app.as_deref()),
@@ -153,16 +232,17 @@ impl App {
     pub(crate) fn docked_epoch_output(&self, epoch: u64) -> Option<Option<String>> {
         let g = self.slots.iter().find(|g| g.panel.epoch == epoch)?;
         g.panel
-            .docked()
+            .grouped()
             .then(|| g.panel.output.as_ref().map(|o| self.output_id(o)))
     }
     /// Every app group, for `bead.panel state`.
     pub(crate) fn group_listing(&self) -> Vec<serde_json::Value> {
-        let groups = self.slots.iter().filter(|g| g.panel.docked());
+        let groups = self.slots.iter().filter(|g| g.panel.grouped());
         groups
             .map(|g| {
                 serde_json::json!({
                     "app": g.app(), "view": g.panel.name, "target_open": g.panel.target,
+                    "form": form_name(&g.panel),
                     "output": g.panel.output.as_ref().map(|o| self.output_id(o)),
                 })
             })
@@ -194,6 +274,11 @@ mod tests {
     use bead_core::animation::Curve;
     use wayland_client::Proxy;
 
+    /// A configure's size: 0 is an axis the compositor leaves to the client.
+    fn size_of((w, h): (u32, u32)) -> (Option<std::num::NonZeroU32>, Option<std::num::NonZeroU32>) {
+        (std::num::NonZeroU32::new(w), std::num::NonZeroU32::new(h))
+    }
+
     /// Three apps (one with two views) and a popout.
     fn app_of(view: &str) -> Option<&'static str> {
         match view {
@@ -206,9 +291,21 @@ mod tests {
     const POPOUT: &str = "calendar";
     const APPS: [&str; 3] = ["dashboard", "control", "launcher"];
     const REVEAL: &str = "reveal";
+    const MIN: (u32, u32) = (984, 650);
+    const CLOSE: Duration = Duration::from_millis(860);
+    const LIFT: FormStyle = FormStyle::Lift {
+        settle: Duration::from_millis(150),
+    };
 
-    /// `.0`: an outside press closes it (false: pinned).
-    struct Source(bool);
+    /// A view with one store (set by `Restore`), laid out at its viewport on every `Relayout`.
+    /// `pinned`: an outside press does not close it.
+    #[derive(Default)]
+    struct Source {
+        pinned: bool,
+        store: String,
+        viewport: (u32, u32),
+        laid_out: Vec<(u32, u32)>,
+    }
     impl SceneSource for Source {
         fn watch(
             &mut self,
@@ -216,14 +313,22 @@ mod tests {
         ) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-        fn stage(&mut self, _: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+        fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+            match event {
+                UiEvent::Restore(value) => self.store = value.to_string(),
+                UiEvent::Relayout => self.laid_out.push(self.viewport),
+                _ => {}
+            }
             Ok(None)
+        }
+        fn viewport(&mut self, width: u32, height: u32) -> bool {
+            std::mem::replace(&mut self.viewport, (width, height)) != (width, height)
         }
         fn validate(&self) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         fn state_summary(&self) -> String {
-            String::new()
+            format!("{} {:?}", self.store, self.laid_out.last())
         }
         fn commit(&mut self) -> bool {
             true
@@ -235,7 +340,7 @@ mod tests {
             Some(1024)
         }
         fn outside_dismiss(&self) -> bool {
-            self.0
+            !self.pinned
         }
     }
     fn spec(view: &str) -> PanelSpec {
@@ -253,6 +358,12 @@ mod tests {
             renderer: RendererKind::Cpu,
             position: None,
             app: app_of(view).map(str::to_owned),
+            window: app_of(view).map(|app| WindowForm {
+                app_id: format!("example.{app}"),
+                title: app.into(),
+                min: MIN,
+                max: None,
+            }),
         }
     }
 
@@ -349,7 +460,7 @@ mod tests {
                 self.resident.epoch = self.epochs;
                 let warm = self.warm.take(false, view);
                 self.factories += usize::from(warm.is_none());
-                let cold = || Box::new(Source(true)) as Box<dyn SceneSource>;
+                let cold = || Box::<Source>::default() as Box<dyn SceneSource>;
                 self.resident.runtime = Some(warm.map_or_else(cold, |entry| entry.source));
             }
             self.resident.target = true;
@@ -399,6 +510,116 @@ mod tests {
         }
         fn open(&mut self, view: &str) {
             self.in_view(view, true, |desk| desk.open_here(view));
+        }
+        /// IPC `window|dock|form-toggle <view>`: `App::move_form` in miniature.
+        fn form(&mut self, method: &str, view: &str, style: FormStyle) -> Result<(), String> {
+            let mut result = Err(NOT_A_WINDOW.to_owned());
+            self.in_view(view, method != "dock", |desk| {
+                result = desk.form_here(method, view, style)
+            });
+            assert!(forms_exclusive(&self.slots), "never two forms of one app");
+            result
+        }
+        fn form_here(&mut self, method: &str, view: &str, style: FormStyle) -> Result<(), String> {
+            let here = &mut self.resident;
+            let live = here.runtime.is_some() && here.name.as_deref() == Some(view);
+            match form_move(method, live.then(|| here.windowed()))? {
+                FormMove::Stay => {}
+                FormMove::Open => {
+                    here.pearl.as_mut().unwrap().kind = Kind::Window;
+                    self.open_here(view);
+                }
+                FormMove::Detach => self.detach_here(style),
+                FormMove::Dock => {
+                    // dock_here: the same state docks, and its reveal runs from closed.
+                    here.pearl.as_mut().unwrap().kind = Kind::Docked;
+                    here.animations = Default::default();
+                    let now = self.now;
+                    let reveal = &mut self.resident.animations;
+                    reveal.open_to(REVEAL, true, now, 0.36, Curve::Standard);
+                }
+            }
+            Ok(())
+        }
+        /// detach_here: `retire_layer`, `successor`, the old state in a slot of its own, then
+        /// `attach_here`, which starts no source: the one that moved is all the window has.
+        fn detach_here(&mut self, style: FormStyle) {
+            let now = self.now;
+            match style {
+                FormStyle::Lift { .. } => self.resident.cover = Some((u64::MAX, Vec::new())),
+                FormStyle::Slide => {
+                    self.resident.target = false;
+                    let reveal = &mut self.resident.animations;
+                    reveal.open_to(REVEAL, false, now, 0.36, Curve::Standard);
+                }
+            }
+            let next = successor(&mut self.resident, Kind::Window, Default::default());
+            let mut retiring = Group {
+                panel: std::mem::replace(&mut self.resident, next),
+                surfaces: Vec::new(),
+            };
+            self.seq += 1;
+            self.epochs += 1;
+            retiring.panel.epoch = self.epochs;
+            retiring.panel.pearl = Some(Info {
+                id: self.seq,
+                kind: Kind::Retiring,
+                rect: Default::default(),
+            });
+            self.slots.push(retiring);
+            self.resident.target = true;
+        }
+        /// The retire timer: the layer a detach left behind goes when `retire_after` says so.
+        fn retire(&mut self, style: FormStyle, presented: Option<Duration>, waited: Duration) {
+            let window = self.slots.iter().any(|g| g.panel.windowed());
+            if retire_after(style, CLOSE, window.then_some(presented), waited).is_none() {
+                self.slots.retain(|g| g.panel.grouped());
+            }
+        }
+        fn retiring(&self) -> Option<&PanelState> {
+            let left = |g: &&Group| g.panel.docked() && !g.panel.grouped();
+            self.slots.iter().find(left).map(|g| &g.panel)
+        }
+        /// A window's close request: `park_here`.
+        fn close_window(&mut self, view: &str) {
+            self.in_view(view, false, |desk| {
+                park(&mut desk.resident);
+                desk.release_here();
+            });
+        }
+        /// window_configure: the source lays out at the configured size.
+        fn configure(&mut self, view: &str, width: u32, height: u32) {
+            let size = (width, height);
+            self.in_view(view, false, |desk| {
+                let min = desk
+                    .resident
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .window
+                    .as_ref()
+                    .unwrap()
+                    .min;
+                let (w, h) = crate::window::configured_size(size_of(size), None, (0, 0), min);
+                let source = desk.resident.runtime.as_mut().unwrap();
+                if source.viewport(w, h) {
+                    source.stage(UiEvent::Relayout).unwrap();
+                }
+            });
+        }
+        fn stage(&mut self, view: &str, event: UiEvent) {
+            self.in_view(view, false, |desk| {
+                let source = desk.resident.runtime.as_mut().unwrap();
+                source.stage(event).unwrap();
+            });
+        }
+        fn summary(&self, view: &str) -> String {
+            let source = self.panel(view).and_then(|p| p.runtime.as_ref());
+            source.map_or_else(String::new, |source| source.state_summary())
+        }
+        fn form_of(&self, view: &str) -> Option<&'static str> {
+            let live = self.panel(view).filter(|p| p.runtime.is_some());
+            live.map(form_name)
         }
         fn close(&mut self, view: &str) {
             self.in_view(view, false, |desk| desk.close_here());
@@ -630,13 +851,179 @@ mod tests {
         assert_eq!(desk.warm.stats().0, 0, "its source left the cache");
     }
 
+    /// B0521: a form switch moves the live source.
+    #[test]
+    fn a_store_and_the_factory_count_survive_detach_dock_close_and_reopen() {
+        for style in [FormStyle::Slide, LIFT] {
+            let mut desk = Desk::new();
+            desk.open("launcher");
+            desk.stage("launcher", UiEvent::Restore(serde_json::json!("query")));
+            desk.form("window", "launcher", style).unwrap();
+            assert_eq!(desk.form_of("launcher"), Some("window"));
+            assert!(
+                desk.summary("launcher").starts_with("\"query\""),
+                "after detach"
+            );
+            desk.form("dock", "launcher", style).unwrap();
+            assert_eq!(desk.form_of("launcher"), Some("dock"));
+            assert!(
+                desk.summary("launcher").starts_with("\"query\""),
+                "after dock"
+            );
+            assert_eq!(desk.factories, 1, "{style:?}: the source moved, twice");
+            desk.close("launcher");
+            desk.with_epoch(desk.epoch("launcher"), Desk::release_here);
+            desk.form("window", "launcher", style).unwrap();
+            assert_eq!(desk.form_of("launcher"), Some("window"));
+            assert_eq!(desk.factories, 1, "{style:?}: closed and reopened warm");
+        }
+    }
+
+    #[test]
+    fn a_window_lays_out_at_every_configured_size_also_below_its_minimum() {
+        let mut desk = Desk::new();
+        desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+        desk.configure("dashboard", 1200, 800);
+        assert!(desk.summary("dashboard").ends_with("Some((1200, 800))"));
+        desk.configure("dashboard", 1200, 800);
+        let laid_out = |desk: &Desk| desk.summary("dashboard");
+        let once = laid_out(&desk);
+        desk.configure("dashboard", 600, 500);
+        assert_ne!(laid_out(&desk), once, "a resize lays out again");
+        assert!(
+            laid_out(&desk).ends_with("Some((600, 500))"),
+            "below {MIN:?}: the minimum is a hint, the configure is the size"
+        );
+        // An axis the compositor leaves free takes the minimum, never less.
+        desk.configure("dashboard", 0, 0);
+        assert!(laid_out(&desk).ends_with(&format!("Some({MIN:?})")));
+    }
+
+    #[test]
+    fn a_window_close_request_parks_the_group_and_the_next_open_is_warm() {
+        for reopen in ["window", "open"] {
+            let mut desk = Desk::new();
+            desk.form("window", "control", FormStyle::Slide).unwrap();
+            desk.close_window("control");
+            assert!(desk.panel("control").is_none(), "the group left its slot");
+            assert_eq!(desk.warm.stats().0, 1, "its source waits parked");
+            assert!(
+                desk.heard
+                    .join(" ")
+                    .ends_with(r#"PanelClosed { view: "control" }"#)
+            );
+            match reopen {
+                "window" => desk.form("window", "control", FormStyle::Slide).unwrap(),
+                _ => desk.open("control"),
+            }
+            let form = if reopen == "window" { "window" } else { "dock" };
+            assert_eq!(desk.form_of("control"), Some(form));
+            assert_eq!(desk.factories, 1, "{reopen}: warm");
+        }
+    }
+
+    #[test]
+    fn form_requests_move_between_closed_docked_and_window() {
+        let (closed, docked, window) = (None, Some(false), Some(true));
+        let moves = |method| [closed, docked, window].map(|form| form_move(method, form));
+        use FormMove::{Detach, Dock, Open, Stay};
+        assert_eq!(moves("window"), [Ok(Open), Ok(Detach), Ok(Stay)]);
+        assert_eq!(
+            moves("dock"),
+            [Err(NOT_A_WINDOW.into()), Ok(Stay), Ok(Dock)]
+        );
+        assert_eq!(moves("form-toggle"), [Ok(Open), Ok(Detach), Ok(Dock)]);
+
+        let mut desk = Desk::new();
+        let slide = FormStyle::Slide;
+        assert_eq!(
+            desk.form("dock", "dashboard", slide),
+            Err(NOT_A_WINDOW.into())
+        );
+        assert!(desk.slots.is_empty(), "and no group made for it");
+        desk.form("window", "dashboard", slide).unwrap(); // closed -> window
+        assert_eq!(desk.form_of("dashboard"), Some("window"));
+        desk.open("control");
+        desk.form("window", "control", slide).unwrap(); // docked -> window
+        assert_eq!(desk.form_of("control"), Some("window"));
+        desk.form("window", "control", slide).unwrap(); // already one
+        desk.form("dock", "control", slide).unwrap(); // window -> docked
+        assert_eq!(desk.form_of("control"), Some("dock"));
+        assert_eq!(desk.form_of("dashboard"), Some("window"), "untouched");
+        for form in ["window", "dock", "window"] {
+            desk.form("form-toggle", "control", slide).unwrap();
+            assert_eq!(desk.form_of("control"), Some(form));
+        }
+        // The docked key on a window: the same group answers, no second one.
+        desk.open("dashboard");
+        assert_eq!(desk.slots.iter().filter(|g| g.panel.grouped()).count(), 2);
+        assert_eq!(desk.factories, 2, "one cold start per app");
+        let heard = desk.heard.join(" ");
+        assert_eq!(heard.matches("PanelClosed").count(), 0, "{heard}");
+    }
+
+    #[test]
+    fn a_lift_keeps_the_layer_until_the_window_has_presented_and_settled() {
+        let mut desk = Desk::new();
+        desk.open("control");
+        desk.commit("control");
+        desk.now = 1.;
+        desk.form("window", "control", LIFT).unwrap();
+        let layer = desk.retiring().expect("the layer stays mapped");
+        assert!(layer.runtime.is_none(), "its source moved to the window");
+        assert!(layer.target, "no close: it stays as it was");
+        assert_eq!(layer.cover.as_ref().map(|c| c.0), Some(u64::MAX), "pinned");
+        assert!(!layer.animations.active(1.1), "no close motion starts");
+        let ms = Duration::from_millis;
+        // Not presented yet: it waits, however long the map takes.
+        desk.retire(LIFT, None, ms(900));
+        assert!(desk.retiring().is_some());
+        // Presented: the settle delay counts from that frame.
+        assert_eq!(
+            retire_after(LIFT, CLOSE, Some(Some(ms(0))), ms(900)),
+            Some(ms(150))
+        );
+        desk.retire(LIFT, Some(ms(149)), ms(1049));
+        assert!(desk.retiring().is_some(), "1 ms early");
+        desk.retire(LIFT, Some(ms(150)), ms(1050));
+        assert!(desk.retiring().is_none(), "gone at once");
+        assert_eq!(desk.form_of("control"), Some("window"));
+        // A window that went away, or never shows, does not keep the layer.
+        assert_eq!(retire_after(LIFT, CLOSE, None, ms(1)), None);
+        assert_eq!(retire_after(LIFT, CLOSE, Some(None), ms(2000)), None);
+    }
+
+    #[test]
+    fn a_slide_closes_the_layer_on_its_motion_while_the_window_opens() {
+        let mut desk = Desk::new();
+        desk.open("control");
+        desk.commit("control");
+        desk.now = 1.;
+        desk.form("window", "control", FormStyle::Slide).unwrap();
+        let layer = desk.retiring().expect("the layer leaves on its own");
+        assert!(!layer.target && layer.cover.is_none(), "closing, drawn");
+        assert!(layer.animations.active(1.), "its close motion runs");
+        assert!(desk.shows("control"), "the window is open");
+        assert_eq!(desk.form_of("control"), Some("window"));
+        desk.retire(FormStyle::Slide, None, CLOSE - Duration::from_millis(1));
+        assert!(desk.retiring().is_some(), "until the motion has run");
+        desk.retire(FormStyle::Slide, None, CLOSE);
+        assert!(desk.retiring().is_none());
+    }
+
     #[test]
     fn a_catcher_press_closes_every_outside_dismissing_panel_and_a_pinned_one_stays() {
         let mut desk = Desk::new();
         for view in APPS {
             desk.open(view);
         }
-        let pin = |desk: &mut Desk| desk.resident.runtime = Some(Box::new(Source(false)));
+        let pin = |desk: &mut Desk| {
+            let pinned = Source {
+                pinned: true,
+                ..Default::default()
+            };
+            desk.resident.runtime = Some(Box::new(pinned));
+        };
         assert!(desk.in_view("control", false, pin));
         desk.open(POPOUT);
         desk.catcher_press();

@@ -599,6 +599,7 @@ mod tests {
             renderer: RendererKind::Cpu,
             position: None,
             app: None,
+            window: None,
         }
     }
     /// An open panel on `output` that takes the keyboard (with its catcher record), as

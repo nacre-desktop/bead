@@ -433,6 +433,7 @@ impl App {
                         },
                     )),
                     app: None,
+                    window: None,
                 };
                 (name.clone(), spec)
             })

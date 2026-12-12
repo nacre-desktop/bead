@@ -12,6 +12,7 @@ use bead_core::pearl::{self, Drag, Insets, Monitor, Outcome, Point, Source, Tuni
 pub(crate) mod desk;
 #[path = "groups.rs"]
 pub(crate) mod groups;
+use groups::FormMove;
 
 /// Reserved edge space of an output (bar, frame) by output name and logical size.
 pub type FrameInsets = std::sync::Arc<dyn Fn(&str, (i32, i32)) -> Insets + Send + Sync>;
@@ -204,6 +205,10 @@ pub(crate) enum Kind {
     Guide,
     /// B0518: an app's docked group (see `groups`).
     Docked,
+    /// B0521: an app's group in its window form, an xdg toplevel.
+    Window,
+    /// B0521: the layer a detach left behind, until it has gone. Not the app's group any more.
+    Retiring,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Info {
@@ -274,7 +279,10 @@ impl Group {
     }
     pub(crate) fn alive(&self) -> bool {
         // B0518: a docked group lives as long as its source, so a prepared one waits unmapped.
-        self.panel.runtime.is_some() && (!self.surfaces.is_empty() || self.panel.docked())
+        // B0521: the layer a detach left behind has no source and lives until its surfaces go.
+        let retiring = (self.panel.pearl).is_some_and(|i| i.kind == Kind::Retiring);
+        (self.panel.runtime.is_some() || retiring)
+            && (!self.surfaces.is_empty() || self.panel.grouped())
     }
 }
 
@@ -454,11 +462,24 @@ impl App {
         let previous_output = g.panel.output.clone();
         let lifetime_was_deferred = self.app_lifetime_deferred;
         self.app_lifetime_deferred = true;
-        let docked = g.panel.docked();
-        let shown = docked.then(|| (g.panel.target, g.panel.name.clone()));
+        let docked = g.panel.docked() || g.panel.grouped();
+        let kind = g.panel.pearl.map(|i| i.kind);
+        let shown = (g.panel.grouped()).then(|| (g.panel.target, g.panel.name.clone()));
         self.swap_group(&mut g);
         let result = f(self);
-        let changed = shown.is_some_and(|shown| self.group_shown(shown));
+        // B0521: a window whose source restarted in place (another view of its app, a rejected
+        // resume) got a layer surface from that start: it becomes its toplevel again.
+        if self.panel.windowed()
+            && self.panel.runtime.is_some()
+            && (self.surfaces.iter()).any(|s| s.companion && s.native.is_none())
+            && let Err(error) = self.become_window()
+        {
+            eprintln!("PANEL_WINDOW_ERROR {error}");
+            self.park_here();
+        }
+        let shown = shown.is_some_and(|shown| self.group_shown(shown));
+        // A form switch frees or takes the lip and the frame join, like an open or a close.
+        let changed = shown || kind != self.panel.pearl.map(|i| i.kind);
         self.swap_group(&mut g);
         if g.alive() {
             self.slots.insert(at.min(self.slots.len()), g);
@@ -487,6 +508,7 @@ impl App {
         if changed {
             self.groups_changed();
         }
+        debug_assert!(groups::forms_exclusive(&self.slots), "one group per app");
         self.app_lifetime_deferred = lifetime_was_deferred;
         if !lifetime_was_deferred {
             self.stop_app_if_idle();
@@ -1186,6 +1208,19 @@ impl App {
     /// A restored pearl can map before its worker replaces the placeholder scene.
     /// Keep native buffer size and window geometry in step with accepted content.
     pub(super) fn sync_native_pearl_scene(&mut self) -> bool {
+        if self.panel.windowed() {
+            // B0521: a window lays out at its configured size, not its content's, and has no
+            // reveal. A scene that was on its way at the first configure was laid out for the
+            // dock: the gate (`window_configure`) opens on the one after it.
+            self.settle_motion();
+            if let Some((serial, _)) = &mut self.panel.cover
+                && *serial == u64::MAX
+                && (self.surfaces.iter()).any(|s| s.companion && s.configured)
+            {
+                *serial = self.panel.ui_serial.wrapping_add(1);
+            }
+            return false;
+        }
         if !self.surfaces.iter().any(|surface| {
             surface.companion && (surface.native.is_some() || surface.prepared_native.is_some())
         }) {
@@ -1474,6 +1509,9 @@ impl App {
         else {
             return;
         };
+        if self.panel.windowed() {
+            return self.window_configure(i, configure);
+        }
         let first = !self.surfaces[i].configured;
         let configured_width = configure
             .new_size
@@ -2348,8 +2386,12 @@ impl App {
             self.gesture = None;
             self.end_guides();
         }
-        self.in_slot(id, |app| app.release_panel())
-            .ok_or("no such pearl")?;
+        // B0521: a window's close request parks its group; a pearl simply goes.
+        let close = |app: &mut App| match app.panel.windowed() {
+            true => app.park_here(),
+            false => app.release_panel(),
+        };
+        self.in_slot(id, close).ok_or("no such pearl")?;
         // Opening a panel wakes the primary view; `release_panel` leaves that to the
         // last panel out, which for a pearl can only be known here.
         self.save_pearls();
@@ -2939,6 +2981,447 @@ impl App {
     }
 }
 
+// ---- B0521: the window form ------------------------------------------------------
+
+/// A window whose gate never opened (a view that ignores its size and form) draws after this.
+const WINDOW_GATE: Duration = Duration::from_millis(400);
+
+impl App {
+    fn set_kind(&mut self, kind: Kind) {
+        if let Some(info) = &mut self.panel.pearl {
+            info.kind = kind;
+        }
+    }
+    fn companions(&self) -> Vec<usize> {
+        let companions = self
+            .surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.companion);
+        companions.map(|(i, _)| i).collect()
+    }
+    fn draw_companions(&mut self) {
+        let qh = self.qh.clone();
+        for i in self.companions() {
+            self.draw(i, &qh);
+        }
+    }
+    /// The visible body of the swapped-in panel's layer in global coordinates, from the placement
+    /// it asked for.
+    fn docked_body(&self) -> Option<pearl::Rect> {
+        let s = (self.surfaces.iter()).find(|s| s.companion && s.native.is_none())?;
+        let (scene, _, _) = self.panel.companion.as_ref()?;
+        let body = rendering::content_input_rect(scene)?;
+        let state = s.layer.state();
+        let output = self.output.info(&s.output)?.logical_size?;
+        let size = (s.width, s.height);
+        let (x, y) = crate::edges::surface_origin(state.anchor, state.margin, size, output);
+        let (ox, oy) = self.output_origin(&s.output);
+        Some(pearl::Rect::new(
+            ox + f64::from(x + body[0]),
+            oy + f64::from(y + body[1]),
+            f64::from(body[2]),
+            f64::from(body[3]),
+        ))
+    }
+    /// The swapped-in panel's reveal sits at its open pose: a window has no reveal, and a Lift
+    /// dock-back maps open.
+    fn settle_motion(&mut self) {
+        let now = self.started.elapsed().as_secs_f64();
+        let fallback = self.panel.spec.as_ref().map(|spec| &spec.fallback);
+        let shown = self.panel.companion.as_ref().map(|(scene, _, _)| scene);
+        let motions = fallback.into_iter().chain(shown);
+        let ids: Vec<_> = motions
+            .filter_map(|scene| Some(scene.motion.as_ref()?.id.clone()))
+            .collect();
+        for id in ids {
+            let curve = bead_core::animation::Curve::Linear;
+            self.panel.animations.target(&id, 1., now, 0., curve);
+        }
+    }
+    /// The host hears the form; `PANEL_FORM` is the trace line.
+    fn form_changed(&mut self, window: bool) {
+        let view = self.panel.name.clone().unwrap_or_default();
+        println!(
+            "PANEL_FORM view={view} form={}",
+            groups::form_name(&self.panel)
+        );
+        self.notify_panel_owner(UiEvent::PanelForm { view, window });
+    }
+    /// `bead.panel window|dock|form-toggle <view>`, with the view's group in place.
+    pub(super) fn move_form(
+        &mut self,
+        method: &str,
+        view: Option<&str>,
+        output: Option<&str>,
+        style: FormStyle,
+    ) -> Result<(), String> {
+        let live = self.panel.runtime.is_some() && !self.requested_panel_differs(view)?;
+        match groups::form_move(method, live.then(|| self.panel.windowed()))? {
+            FormMove::Stay => Ok(()),
+            FormMove::Detach => self.detach_here(style),
+            FormMove::Dock => self.dock_here(style),
+            FormMove::Open => {
+                let panels = self.options.panels.as_ref();
+                let (name, spec) = panels
+                    .ok_or("named panels are not configured")?
+                    .resolve(view)?;
+                let (name, mut spec) = (name.to_owned(), spec.clone());
+                if spec.window.is_none() {
+                    return Err(NO_WINDOW_FORM.into());
+                }
+                // Another view of the app is live here: it parks as a closed panel does.
+                if self.panel.runtime.is_some() {
+                    self.park_here();
+                }
+                // Selected here, so the request below starts it without the resident's
+                // `PanelSelected`; it still takes the view's parked source.
+                spec.initial_open = false;
+                (self.panel.name, self.panel.spec) = (Some(name), Some(spec));
+                self.set_kind(Kind::Window);
+                let opened = self
+                    .request_panel_at(view, output, true, None)
+                    .and_then(|()| self.become_window());
+                match opened {
+                    Ok(()) => self.form_changed(true),
+                    Err(_) => self.park_here(),
+                }
+                opened
+            }
+        }
+    }
+    /// Docked to window. The live source moves to a new state that opens as a toplevel; the old
+    /// state, with its layer, scene and renderer, leaves in a slot of its own (`retire_layer`).
+    fn detach_here(&mut self, style: FormStyle) -> Result<(), String> {
+        let spec = self.panel.spec.clone().filter(|spec| spec.window.is_some());
+        let spec = spec.ok_or(NO_WINDOW_FORM)?;
+        if self.xdg.is_none() {
+            return Err("the window form requires xdg-shell".into());
+        }
+        let renderer = bead_render::renderer(RendererKind::Cpu).map_err(|e| e.to_string())?;
+        let rect = self.docked_body().unwrap_or_default();
+        let window = self.panel.pearl.map_or(0, |info| info.id);
+        let close = self.retire_layer(style);
+        let mut next = groups::successor(&mut self.panel, Kind::Window, rect);
+        // As a cold start has it: the fallback on the CPU until the first scene, GL when ready.
+        next.option_companion = Some((spec.fallback.clone(), spec.renderer));
+        next.lazy_gl = true;
+        next.companion = Some((spec.fallback.clone(), renderer, RendererKind::Cpu));
+        let (mine, kept) = self.surfaces.drain(..).partition(|s| s.companion);
+        self.surfaces = kept;
+        let mut retiring = Group {
+            panel: std::mem::replace(&mut self.panel, next),
+            surfaces: mine,
+        };
+        self.pearl_seq += 1;
+        let id = self.pearl_seq;
+        retiring.panel.epoch = self.next_epoch();
+        retiring.panel.pearl = Some(Info {
+            id,
+            kind: Kind::Retiring,
+            rect,
+        });
+        self.slots.push(retiring);
+        self.arm_retire(id, window, style, close);
+        let opened = self.attach_here().and_then(|()| self.become_window());
+        match opened {
+            Ok(()) => self.form_changed(true),
+            Err(_) => self.park_here(),
+        }
+        opened
+    }
+    /// With a docked group in place: its layer starts leaving, and gives up the keyboard and the
+    /// pointer at once. Slide: the close motion of the scene it shows, without its source.
+    /// Lift: it stays as it is, never drawn again. Returns how long the close motion runs.
+    fn retire_layer(&mut self, style: FormStyle) -> Duration {
+        drop(self.panel.dismiss.take());
+        self.panel.hover_opened = None;
+        self.panel.exit = Default::default();
+        self.panel.body_hovered = false;
+        self.panel.open = None;
+        for surface in self.surfaces.iter_mut().filter(|s| s.companion) {
+            let none = KeyboardInteractivity::None;
+            surface.layer.set_keyboard_interactivity(none);
+            surface.keyboard_visible = Some(none);
+            if let Ok(empty) = Region::new(&self.compositor) {
+                let input = Some(empty.wl_region());
+                surface.wl_surface().set_input_region(input);
+                surface.input_visible = Some(false);
+            }
+            surface.input_rect = None;
+            surface.commit();
+        }
+        let motion =
+            (self.panel.companion.as_mut()).and_then(|(scene, _, _)| scene.motion.as_mut());
+        let close = motion.as_ref().map_or(0., |m| m.transition(false).0);
+        let close = Duration::from_secs_f64(close.max(0.)) + Duration::from_millis(500);
+        if !self.panel.target {
+            return close; // already closing: it finishes that
+        }
+        if matches!(style, FormStyle::Lift { .. }) {
+            // Pinned: no draw passes this fence, so the layer shows its last frame, unchanged.
+            self.panel.cover = Some((u64::MAX, Vec::new()));
+            return close;
+        }
+        if let Some(motion) = motion {
+            motion.open = false;
+        }
+        self.panel.target = false;
+        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        self.draw_companions();
+        close
+    }
+    /// The layer `retiring` goes when `groups::retire_after` says so.
+    fn arm_retire(&mut self, retiring: u32, window: u32, style: FormStyle, close: Duration) {
+        let started = Instant::now();
+        let mut first_presented = None;
+        let first = match style {
+            FormStyle::Slide => close,
+            FormStyle::Lift { .. } => Duration::ZERO,
+        };
+        let timer = Timer::from_duration(first);
+        let armed = self.loop_handle.insert_source(timer, move |_, _, app| {
+            let toplevel = |g: &&Group| g.id() == Some(window) && g.panel.windowed();
+            let feedback = app.presentation.is_some();
+            let presented = app.slots.iter().find(toplevel).map(|g| {
+                let shown = |s: &Surface| match feedback {
+                    true => s.last_presented.is_some(),
+                    false => s.ready,
+                };
+                (g.surfaces.iter()).any(|s| s.native.is_some() && shown(s))
+            });
+            if presented == Some(true) {
+                first_presented.get_or_insert_with(Instant::now);
+            }
+            let presented = presented.map(|_| first_presented.map(|at: Instant| at.elapsed()));
+            match groups::retire_after(style, close, presented, started.elapsed()) {
+                Some(wait) => TimeoutAction::ToDuration(wait),
+                None => {
+                    app.in_slot(retiring, |app| app.release_panel());
+                    app.groups_changed();
+                    TimeoutAction::Drop
+                }
+            }
+        });
+        if let Err(error) = armed {
+            self.fail(error);
+        }
+    }
+    /// With a window group's fresh layer surface in place: an xdg toplevel takes it over. The
+    /// compositor places and sizes it; the layer role stays unmapped.
+    fn become_window(&mut self) -> Result<(), String> {
+        let form = self
+            .panel
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.window.clone());
+        let form = form.ok_or(NO_WINDOW_FORM)?;
+        let xdg = self
+            .xdg
+            .as_ref()
+            .ok_or("the window form requires xdg-shell")?;
+        let qh = self.qh.clone();
+        let pending: Vec<_> = self.companions();
+        let pending: Vec<_> = pending
+            .into_iter()
+            .filter(|i| self.surfaces[*i].native.is_none())
+            .collect();
+        if pending.is_empty() {
+            return Err("the window form has no surface".into());
+        }
+        for i in pending {
+            let surface = self.compositor.create_surface(&qh);
+            let fractional = self.viewporter.as_ref().and(self.fractional.as_ref());
+            let fractional =
+                fractional.map(|m| m.get_fractional_scale(&surface, &qh, surface.clone()));
+            let viewport = self.viewporter.as_ref().filter(|_| fractional.is_some());
+            let viewport = viewport.map(|m| m.get_viewport(&surface, &qh, ()));
+            let server =
+                smithay_client_toolkit::shell::xdg::window::WindowDecorations::RequestServer;
+            let window = xdg.create_window(surface, server, &qh);
+            window.set_title(form.title.clone());
+            window.set_app_id(form.app_id.clone());
+            // Before the first commit, so a compositor that honours it sizes the first configure.
+            window.set_min_size(Some(form.min));
+            window.set_max_size(form.max);
+            window.commit();
+            let s = &mut self.surfaces[i];
+            if let Some(f) = std::mem::replace(&mut s.fractional, fractional) {
+                f.destroy();
+            }
+            if let Some(v) = std::mem::replace(&mut s.viewport, viewport) {
+                v.destroy();
+            }
+            s.native = Some(window);
+            s.native_configure_size = None;
+            s.configured = false;
+            s.redraw = true;
+            s.callbacks.invalidate();
+        }
+        drop(self.panel.dismiss.take());
+        self.panel.hover_opened = None;
+        self.panel.exit = Default::default();
+        self.panel.body_hovered = false;
+        self.settle_motion();
+        // B0519: the window takes the keyboard, so no docked panel on its output keeps it
+        // `Exclusive` (until the next open or press there).
+        if let Some(output) = self.panel.output.clone() {
+            self.desk.focus.demote_all_docked(output);
+        }
+        Ok(())
+    }
+    /// A configure of a window form: the view lays out at the configured size, also below the
+    /// form's minimum (a hint only), so no buffer is ever larger than a tiled configure.
+    fn window_configure(
+        &mut self,
+        i: usize,
+        configure: smithay_client_toolkit::shell::xdg::window::WindowConfigure,
+    ) {
+        let Some(form) = self
+            .panel
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.window.clone())
+        else {
+            return;
+        };
+        let body = self
+            .panel
+            .pearl
+            .map_or((0., 0.), |info| (info.rect.w, info.rect.h));
+        let preferred = (body.0 as u32, body.1 as u32);
+        let (size, bounds) = (configure.new_size, configure.suggested_bounds);
+        let size = window::configured_size(size, bounds, preferred, form.min);
+        let s = &mut self.surfaces[i];
+        let first = s.native_configure_size.is_none();
+        if s.native_configure_size == Some(size) {
+            return;
+        }
+        s.native_configure_size = Some(size);
+        (s.width, s.height) = size;
+        s.configured = true;
+        s.redraw = true;
+        s.callbacks.invalidate();
+        if let Some(viewport) = &s.viewport {
+            viewport.set_destination(size.0 as i32, size.1 as i32);
+        }
+        let source = self.panel.runtime.as_mut();
+        let relayout = source.is_some_and(|source| source.viewport(size.0, size.1));
+        if !first && !relayout {
+            return self.draw_companions();
+        }
+        // No frame of the old layout at the new size: the next accepted scene is drawn. A first
+        // scene still on its way was laid out for the dock, so then the one after it
+        // (`sync_native_pearl_scene`).
+        let pending = first && (self.panel.resuming || !self.panel.ready);
+        let serial = match pending {
+            true => u64::MAX,
+            false => self.panel.ui_serial.wrapping_add(1),
+        };
+        self.panel.cover = Some((serial, Vec::new()));
+        let epoch = self.panel.epoch;
+        let timer = Timer::from_duration(WINDOW_GATE);
+        let armed = self.loop_handle.insert_source(timer, move |_, _, app| {
+            app.with_epoch(epoch, |app| {
+                let held = |(_, kept): &(u64, Vec<Surface>)| kept.is_empty();
+                if app.panel.windowed() && app.panel.cover.as_ref().is_some_and(held) {
+                    app.panel.cover = None;
+                    app.draw_companions();
+                }
+            });
+            TimeoutAction::Drop
+        });
+        if let Err(error) = armed {
+            self.fail(error);
+        }
+        if first {
+            // The view learns its form together with its size.
+            self.panel_ui(UiEvent::PanelDetached(true));
+        }
+        self.panel_ui(UiEvent::Relayout);
+    }
+    /// With a live source in place and no surface: a panel surface on its output, as an open
+    /// makes one. The source hears nothing: it is open already, and a visibility or a resume
+    /// would show what a fresh open shows instead of what it shows now.
+    fn attach_here(&mut self) -> Result<(), String> {
+        let output = self.panel.output.clone();
+        let output = output.ok_or("panel output not available")?;
+        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        self.panel.target = true;
+        self.panel.frame_until = None;
+        self.panel.slide_reported = None;
+        if !self.panel.detached() {
+            self.restore_dismiss();
+        }
+        let qh = self.qh.clone();
+        self.add_output(&qh, output.clone());
+        self.edges_panel_changed(false);
+        self.primary_idle(&output, false);
+        self.sync_all_decorations()?;
+        Ok(())
+    }
+    /// The docked panel in place is in the focus stack and under the shared catcher again.
+    fn restore_dismiss(&mut self) {
+        let focus = (self.panel.spec.as_ref()).is_some_and(|spec| spec.keyboard_focus);
+        if let Some(output) = self.panel.output.clone().filter(|_| focus) {
+            self.create_dismiss(&output);
+        }
+    }
+    /// Window to docked. The same state docks: its toplevel stays until the layer's first frame
+    /// is committed (the pearl dock's cover), then goes in that flush.
+    fn dock_here(&mut self, style: FormStyle) -> Result<(), String> {
+        self.set_kind(Kind::Docked);
+        let (cover, kept) = self.surfaces.drain(..).partition(|s| s.companion);
+        self.surfaces = kept;
+        self.panel.cover = Some((self.panel.ui_serial.wrapping_add(1), cover));
+        // The window's reveal was held open and its extent was the window's: a Slide dock
+        // reveals from closed, at the docked content's size.
+        self.panel.animations = Default::default();
+        self.panel.open_extent = None;
+        if let Err(error) = self.attach_here() {
+            self.park_here();
+            return Err(error);
+        }
+        // Its size, then its form: the next scene, the first one drawn, is the docked one.
+        let size = self
+            .panel
+            .output
+            .as_ref()
+            .and_then(|o| self.output.info(o)?.logical_size);
+        if let Some((w, h)) = size
+            && let Some(source) = self.panel.runtime.as_mut()
+        {
+            source.viewport(w.max(1) as u32, h.max(1) as u32);
+        }
+        self.panel_ui(UiEvent::PanelDetached(false));
+        self.panel_ui(UiEvent::Relayout);
+        if matches!(style, FormStyle::Lift { .. }) {
+            // At its open pose at once, drawn here: no compositor timeline either.
+            self.settle_motion();
+            for surface in self.surfaces.iter_mut().filter(|s| s.companion) {
+                drop(surface.layer_motion.take());
+            }
+        }
+        self.form_changed(false);
+        Ok(())
+    }
+    /// B0519: a window form gained the keyboard, so the docked panels on its output give it up.
+    pub(super) fn window_focused(&mut self, surface: &wl_surface::WlSurface) {
+        let window = |g: &&Group| g.panel.windowed() && g.owns(surface);
+        if let Some(output) = (self.slots.iter().find(window)).and_then(|g| g.panel.output.clone())
+        {
+            self.desk.focus.demote_all_docked(output);
+        }
+    }
+    /// A window's close request, Ctrl+W or `bead.panel close`: the group parks warm, as a closed
+    /// docked panel does. It never ends the process.
+    pub(super) fn park_here(&mut self) {
+        groups::park(&mut self.panel);
+        self.release_panel();
+    }
+}
+pub(crate) const NO_WINDOW_FORM: &str = "view has no window form";
+
 impl Group {
     pub(crate) fn is_pearl(&self) -> bool {
         self.panel.pearl.is_some_and(|i| i.kind == Kind::Pearl)
@@ -3117,6 +3600,7 @@ mod swap_tests {
             renderer: RendererKind::Cpu,
             position: None,
             app: None,
+            window: None,
         };
         let at = Rect::new(n as f32, 0., 1., 1.);
         let mut p = PanelState::empty(n, Some(n.to_string()), Some(spec));

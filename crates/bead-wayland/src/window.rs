@@ -981,7 +981,7 @@ impl App {
 /// preferred size, clamped to xdg-shell's configure_bounds (the work area), so a window never
 /// opens past the screen (B0385). A zero bound is unknown. min_size wins over both. An axis the
 /// compositor sizes (a tiled column) is taken as is, even below min_size (B0399).
-fn configured_size(
+pub(super) fn configured_size(
     new_size: (Option<std::num::NonZeroU32>, Option<std::num::NonZeroU32>),
     bounds: Option<(u32, u32)>,
     preferred: (u32, u32),

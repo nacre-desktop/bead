@@ -1798,6 +1798,7 @@ impl KeyboardHandler for App {
             println!("INPUT_ENTER surface={}", surface.id().protocol_id());
         }
         self.keyboard_surface = Some(surface.clone());
+        self.window_focused(surface); // B0521
         if let Some(bridge) = &mut self.accessibility {
             bridge.adapter.update_window_focus_state(true);
         }

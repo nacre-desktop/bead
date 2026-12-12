@@ -300,6 +300,9 @@ impl App {
                     self.in_view(name, true, |app| {
                         app.requested_panel_differs(name).and_then(|changed| {
                             panels::validate_center(center)?;
+                            if app.panel.windowed() && !changed {
+                                return Ok(()); // B0521: the app is a window; its host focuses it
+                            }
                             if method == "toggle" && app.panel.target && !changed {
                                 app.validate_panel_output(output)?;
                                 app.close_panel();
@@ -357,6 +360,35 @@ impl App {
                 view.ok_or_else(|| "pearl view needs a string".to_string())
                     .and_then(|view| self.open_pearl(view, output, None))
                     .map(|id| serde_json::json!(id))
+            }
+            // B0521: an app group's window form: `window|dock|form-toggle <view> [slide|lift [ms]]`.
+            "window" | "form-toggle" | "dock"
+                if call.method != "dock" || call.args.first().is_some_and(|v| v.is_string()) =>
+            {
+                self.set_hidden(false);
+                let view = call.args.first().and_then(serde_json::Value::as_str);
+                let view = view.filter(|view| self.view_app(Some(view)).is_some());
+                let settle = call.args.get(2).and_then(serde_json::Value::as_u64);
+                let style = match call.args.get(1).and_then(serde_json::Value::as_str) {
+                    None => Ok(self.options.form_style),
+                    Some("slide") => Ok(FormStyle::Slide),
+                    Some("lift") => Ok(FormStyle::Lift {
+                        settle: Duration::from_millis(settle.unwrap_or(150)),
+                    }),
+                    Some(_) => Err("form style is slide or lift".to_string()),
+                };
+                let output = self.invocation_output(call.output.as_deref());
+                let (method, create) = (call.method.as_str(), call.method != "dock");
+                match (view, style) {
+                    (None, _) => Err("panel view has no app".into()),
+                    (_, Err(error)) => Err(error),
+                    (Some(view), Ok(style)) => self
+                        .in_view(Some(view), create, |app| {
+                            app.move_form(method, Some(view), output.as_deref(), style)
+                        })
+                        .unwrap_or_else(|| Err(pearls::groups::NOT_A_WINDOW.into()))
+                        .map(|()| serde_json::Value::Null),
+                }
             }
             "dock" | "pearl-close" => {
                 let id = call
@@ -1441,6 +1473,9 @@ impl App {
         });
         if self.panel.runtime.is_none() {
             return;
+        }
+        if self.panel.windowed() {
+            return self.park_here(); // B0521: a window parks warm, like a docked close
         }
         // A pearl has no edge to slide back to: it simply goes.
         if self.panel.detached() {
