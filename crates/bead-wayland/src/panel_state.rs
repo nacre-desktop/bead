@@ -72,8 +72,8 @@ pub(super) struct PanelState {
 }
 
 impl PanelState {
-    /// B0518: a pearl, a guide or (B0521) a window: off the frame. The resident and docked groups
-    /// are not.
+    /// B0518: a pearl, a guide, a lifted card or (B0521) a window: off the frame. The resident and
+    /// docked groups are not.
     pub(super) fn detached(&self) -> bool {
         self.pearl.is_some() && !self.docked()
     }
@@ -88,8 +88,8 @@ impl PanelState {
     }
     /// B0521: an app's live group, in any form (a layer on its way out is not one).
     pub(super) fn grouped(&self) -> bool {
-        use pearls::Kind::{Docked, Window};
-        (self.pearl).is_some_and(|info| matches!(info.kind, Docked | Window))
+        use pearls::Kind::{Docked, Lifted, Window};
+        (self.pearl).is_some_and(|info| matches!(info.kind, Docked | Window | Lifted))
     }
     /// No panel: the state the resident starts with, and a new slot before its panel starts.
     pub(super) fn empty(epoch: u64, name: Option<String>, spec: Option<PanelSpec>) -> Self {

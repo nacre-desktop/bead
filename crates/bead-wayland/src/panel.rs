@@ -703,7 +703,7 @@ impl App {
                 self.notify_panel_origin(scene, x, y, tracks_origin);
             }
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])
-        } else if let Some(info) = self.panel.pearl.filter(|i| i.kind == pearls::Kind::Pearl) {
+        } else if let Some(info) = self.panel.pearl.filter(|i| i.kind.floats()) {
             let (x, y) = self.pearl_margins(output, scene, info.rect);
             self.notify_panel_origin(scene, x, y, tracks_origin);
             (Anchor::TOP | Anchor::LEFT, [y, 0, 0, x])

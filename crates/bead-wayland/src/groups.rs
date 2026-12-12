@@ -10,7 +10,7 @@
 //! B0521: a group has one form at a time: closed (parked or cold), docked (`Kind::Docked`, a
 //! layer) or window (`Kind::Window`, an xdg toplevel). A switch moves the live source, so the
 //! factory runs once per cold start. On a detach the old state leaves in a slot of its own
-//! (`Kind::Retiring`) with its layer.
+//! (`Kind::Retiring`) with its layer; a Super-drag lifts a docked group first (`Kind::Lifted`).
 use super::*;
 
 /// Where a request for a view runs.
@@ -121,6 +121,14 @@ pub(crate) fn retire_after(
         (FormStyle::Lift { .. }, Some(None)) => (waited < LIFT_GIVE_UP).then_some(LIFT_POLL),
         (FormStyle::Lift { settle }, Some(Some(ago))) => left(settle, ago),
     }
+}
+/// B0521: a Super-drag of a docked group ends in its window form when it is released away from
+/// an edge; released at its own edge (or another output's) it docks back.
+pub(crate) fn drag_detaches(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::Detach { dock: None, .. } | Outcome::Moved { .. }
+    )
 }
 /// B0521: an app has one live group, so it is never docked and a window at once.
 pub(crate) fn forms_exclusive(slots: &[Group]) -> bool {
@@ -1009,6 +1017,46 @@ mod tests {
         assert!(desk.retiring().is_some(), "until the motion has run");
         desk.retire(FormStyle::Slide, None, CLOSE);
         assert!(desk.retiring().is_none());
+    }
+
+    #[test]
+    fn a_super_drag_released_away_from_the_edge_detaches_and_near_it_cancels() {
+        let monitors = [Monitor {
+            name: "A".into(),
+            rect: pearl::Rect::new(0., 0., 1920., 1200.),
+            frame: Default::default(),
+        }];
+        let t = Tuning::default();
+        let body = pearl::Rect::new(1520., 300., 400., 580.); // docked at the right edge
+        let at = |x, y| Point { x, y };
+        let edge = bead_core::Edge::Right;
+        let mut drag = Drag::begin(
+            pearl::Source::Docked,
+            edge,
+            "A",
+            body,
+            at(1700., 500.),
+            &monitors,
+            &t,
+        );
+        assert!(!drag_detaches(&drag.release()), "a press alone");
+        drag.update(at(1700. - t.threshold / 2., 500.), &monitors, &t);
+        assert!(
+            !drag.ready && !drag_detaches(&drag.release()),
+            "under the threshold"
+        );
+        drag.update(at(900., 500.), &monitors, &t);
+        assert!(
+            drag.ready && drag_detaches(&drag.release()),
+            "pulled off its edge"
+        );
+        drag.update(at(1700., 620.), &monitors, &t);
+        assert!(drag.ready, "past the threshold, along the edge");
+        assert_eq!(drag.release(), Outcome::Return);
+        assert!(
+            !drag_detaches(&drag.release()),
+            "released at its edge: it docks back"
+        );
     }
 
     #[test]

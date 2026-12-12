@@ -207,8 +207,16 @@ pub(crate) enum Kind {
     Docked,
     /// B0521: an app's group in its window form, an xdg toplevel.
     Window,
+    /// B0521: a docked group a Super-drag lifted: it follows the pointer until the release.
+    Lifted,
     /// B0521: the layer a detach left behind, until it has gone. Not the app's group any more.
     Retiring,
+}
+impl Kind {
+    /// Placed at its `Info::rect` instead of at the edge.
+    pub(crate) fn floats(self) -> bool {
+        matches!(self, Kind::Pearl | Kind::Lifted)
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Info {
@@ -613,7 +621,7 @@ impl App {
             .companion
             .as_ref()
             .map(|(scene, _, _)| {
-                if let Some(info) = &self.panel.pearl {
+                if let Some(info) = self.panel.pearl.filter(|i| i.kind.floats()) {
                     self.pearl_margins(&surface.output, scene, info.rect)
                 } else {
                     self.panel
@@ -1450,7 +1458,8 @@ impl App {
             if let Some(info) = &mut app.panel.pearl {
                 info.rect = rect;
             }
-            if app.compositor_promotion_enabled() {
+            // B0521: a lifted group is never promoted: its layer follows the drag itself.
+            if app.compositor_promotion_enabled() && !app.panel.grouped() {
                 return;
             }
             app.reposition_companions(false);
@@ -2655,14 +2664,33 @@ impl App {
         Point,
         Option<u32>,
     )> {
-        // B0518: a docked group neither floats nor detaches yet.
-        if self.panel.pearl.is_some_and(|i| i.kind != Kind::Pearl) {
-            return None;
-        }
         let s = self
             .surfaces
             .iter()
             .find(|s| s.wl_surface() == surface && s.companion)?;
+        // B0521: an open docked group with a window form lifts. A window (the compositor moves
+        // it), a guide and a layer on its way out do not.
+        if let Some(info) = self.panel.pearl.filter(|i| i.kind != Kind::Pearl) {
+            let has_form = (self.panel.spec.as_ref()).is_some_and(|s| s.window.is_some());
+            if info.kind != Kind::Docked || !self.panel.target || !has_form {
+                return None;
+            }
+            let (gx, gy) = self.layer_origin(s)?;
+            let point = Point {
+                x: gx + local.0,
+                y: gy + local.1,
+            };
+            let screen = s.output_name.clone();
+            let edge = self.resident_edge();
+            return Some((
+                self.docked_body()?,
+                Source::Docked,
+                edge,
+                screen,
+                point,
+                None,
+            ));
+        }
         let (gx, gy) = self.surface_origin_global(s);
         let point = Point {
             x: gx + local.0,
@@ -2779,7 +2807,17 @@ impl App {
             // Pulled past the threshold: the panel itself comes along as a pearl.
             let body = gesture.drag.body;
             let promoted = self.compositor_promotion_enabled();
-            match self.detach_resident_with_role(body, false) {
+            // B0521: an app's docked group lifts as it is; only the resident turns into a pearl.
+            let group = self.slot_of_surface(&gesture.surface);
+            let lifted = match group {
+                Some(id) => {
+                    self.in_slot(id, |app| app.lift_here(body));
+                    Ok(id)
+                }
+                None => self.detach_resident_with_role(body, false),
+            };
+            match lifted {
+                Ok(id) if group.is_some() => gesture.lifted = Some(id),
                 Ok(id) => {
                     gesture.lifted = Some(id);
                     if promoted {
@@ -2851,6 +2889,16 @@ impl App {
             });
         }
         let outcome = gesture.drag.release();
+        // B0521: a lifted app group docks back or becomes its window; it never floats.
+        let group = |g: &Group| g.id() == gesture.lifted && g.panel.grouped();
+        if let Some(id) = gesture.lifted.filter(|_| self.slots.iter().any(group)) {
+            let detach = groups::drag_detaches(&outcome);
+            if let Some(Err(error)) = self.in_slot(id, |app| app.drop_lifted(detach)) {
+                eprintln!("PANEL_WINDOW_ERROR {error}");
+            }
+            self.end_guides();
+            return;
+        }
         match (outcome, gesture.lifted) {
             (Outcome::Return, Some(id)) => {
                 if let Err(error) = self.dock_pearl(id, Some(&gesture.drag.screen)) {
@@ -3006,20 +3054,24 @@ impl App {
             self.draw(i, &qh);
         }
     }
-    /// The visible body of the swapped-in panel's layer in global coordinates, from the placement
-    /// it asked for.
-    fn docked_body(&self) -> Option<pearl::Rect> {
-        let s = (self.surfaces.iter()).find(|s| s.companion && s.native.is_none())?;
-        let (scene, _, _) = self.panel.companion.as_ref()?;
-        let body = rendering::content_input_rect(scene)?;
+    /// The global origin of a layer surface, from the placement it asked for.
+    fn layer_origin(&self, s: &Surface) -> Option<(f64, f64)> {
         let state = s.layer.state();
         let output = self.output.info(&s.output)?.logical_size?;
         let size = (s.width, s.height);
         let (x, y) = crate::edges::surface_origin(state.anchor, state.margin, size, output);
         let (ox, oy) = self.output_origin(&s.output);
+        Some((ox + f64::from(x), oy + f64::from(y)))
+    }
+    /// The visible body of the swapped-in panel's layer in global coordinates.
+    fn docked_body(&self) -> Option<pearl::Rect> {
+        let s = (self.surfaces.iter()).find(|s| s.companion && s.native.is_none())?;
+        let (scene, _, _) = self.panel.companion.as_ref()?;
+        let body = rendering::content_input_rect(scene)?;
+        let (gx, gy) = self.layer_origin(s)?;
         Some(pearl::Rect::new(
-            ox + f64::from(x + body[0]),
-            oy + f64::from(y + body[1]),
+            gx + f64::from(body[0]),
+            gy + f64::from(body[1]),
             f64::from(body[2]),
             f64::from(body[3]),
         ))
@@ -3418,6 +3470,40 @@ impl App {
     pub(super) fn park_here(&mut self) {
         groups::park(&mut self.panel);
         self.release_panel();
+    }
+    /// With a docked group in place, pulled past the drag threshold: it leaves its edge as a
+    /// card that follows the pointer. It keeps its look; its source hears nothing yet.
+    fn lift_here(&mut self, body: pearl::Rect) {
+        if let Some(info) = &mut self.panel.pearl {
+            (info.kind, info.rect) = (Kind::Lifted, body);
+        }
+        drop(self.panel.dismiss.take());
+        self.panel.hover_opened = None;
+        self.panel.exit = Default::default();
+        self.panel.body_hovered = false;
+        self.reposition_companions(true);
+    }
+    /// The lifted group in place was released: away from an edge it becomes its window, else it
+    /// glides home as a docked pearl does.
+    fn drop_lifted(&mut self, detach: bool) -> Result<(), String> {
+        let Some(info) = self.panel.pearl else {
+            return Ok(());
+        };
+        self.set_kind(Kind::Docked);
+        if detach {
+            // The card is not where the window opens: it stays until the window shows.
+            let settle = Duration::ZERO;
+            return self.detach_here(FormStyle::Lift { settle });
+        }
+        self.panel.dock_transition = Some(DockTransition {
+            from: info.rect,
+            animation_id: format!("bead.panel.return.{}", info.id),
+            started: false,
+        });
+        self.restore_dismiss();
+        self.reposition_companions(true);
+        self.draw_companions();
+        Ok(())
     }
 }
 pub(crate) const NO_WINDOW_FORM: &str = "view has no window form";
