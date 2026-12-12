@@ -141,27 +141,13 @@ impl App {
             .filter(|g| g.panel.docked() && f(&g.panel));
         groups.filter_map(Group::id).collect()
     }
-    /// The open app groups on `output` (for BA-2/BA-3: the per-output open set).
-    fn open_slots_on<'a>(
-        &'a self,
-        output: &'a wl_output::WlOutput,
-    ) -> impl Iterator<Item = &'a Group> {
-        self.slots.iter().filter(move |g| {
-            g.panel.docked() && g.panel.target && g.panel.output.as_ref() == Some(output)
-        })
-    }
+    /// The open app groups on `output`.
     pub(crate) fn open_groups_on<'a>(
         &'a self,
         output: &'a wl_output::WlOutput,
     ) -> impl Iterator<Item = &'a PanelState> {
-        self.open_slots_on(output).map(|g| &g.panel)
-    }
-    /// The open groups' panel surfaces on `output`: an outside-click catcher leaves them a hole.
-    pub(crate) fn open_group_surfaces<'a>(
-        &'a self,
-        output: &'a wl_output::WlOutput,
-    ) -> impl Iterator<Item = &'a Surface> {
-        self.open_slots_on(output).flat_map(|g| g.surfaces.iter())
+        let groups = self.slots.iter().map(|g| &g.panel);
+        groups.filter(move |p| p.docked() && p.target && p.output.as_ref() == Some(output))
     }
     /// The output of the docked group a worker epoch belongs to, if it is one.
     pub(crate) fn docked_epoch_output(&self, epoch: u64) -> Option<Option<String>> {
@@ -203,8 +189,10 @@ pub(crate) fn docked_mut<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pearls::desk::{FocusStack, outside_closes, press_closes_popout};
     use crate::pearls::swap_tests::fingerprint;
     use bead_core::animation::Curve;
+    use wayland_client::Proxy;
 
     /// Three apps (one with two views) and a popout.
     fn app_of(view: &str) -> Option<&'static str> {
@@ -219,7 +207,8 @@ mod tests {
     const APPS: [&str; 3] = ["dashboard", "control", "launcher"];
     const REVEAL: &str = "reveal";
 
-    struct Source;
+    /// `.0`: an outside press closes it (false: pinned).
+    struct Source(bool);
     impl SceneSource for Source {
         fn watch(
             &mut self,
@@ -245,6 +234,9 @@ mod tests {
         fn warm_retained_bytes(&self) -> Option<usize> {
             Some(1024)
         }
+        fn outside_dismiss(&self) -> bool {
+            self.0
+        }
     }
     fn spec(view: &str) -> PanelSpec {
         PanelSpec {
@@ -266,8 +258,11 @@ mod tests {
 
     /// `App`'s dispatch in miniature: `in_view` (`serve`, then `swap_panel` around the request,
     /// `group_events` on the way out) and `with_epoch`, with the panel-state effects of
-    /// `select_panel`, `start_panel`, `close_panel` and a keep-alive or park release.
+    /// `select_panel`, `start_panel`, `close_panel` and a keep-alive or park release. Every panel
+    /// is on one output, an inert proxy.
     struct Desk {
+        output: wl_output::WlOutput,
+        focus: FocusStack<()>,
         resident: PanelState,
         surfaces: Vec<Surface>,
         slots: Vec<Group>,
@@ -280,7 +275,11 @@ mod tests {
     }
     impl Desk {
         fn new() -> Self {
+            let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let connection = wayland_client::Connection::from_socket(client).unwrap();
             Self {
+                output: wl_output::WlOutput::inert(connection.backend().downgrade()),
+                focus: FocusStack::default(),
                 resident: PanelState::empty(0, None, None),
                 surfaces: Vec::new(),
                 slots: Vec::new(),
@@ -350,11 +349,17 @@ mod tests {
                 self.resident.epoch = self.epochs;
                 let warm = self.warm.take(false, view);
                 self.factories += usize::from(warm.is_none());
-                let cold = || Box::new(Source) as Box<dyn SceneSource>;
+                let cold = || Box::new(Source(true)) as Box<dyn SceneSource>;
                 self.resident.runtime = Some(warm.map_or_else(cold, |entry| entry.source));
             }
             self.resident.target = true;
             self.resident.close_heard = false;
+            // A panel that takes the keyboard: its catcher record, and on top of the focus stack.
+            self.resident.output = Some(self.output.clone());
+            let output = self.output.clone();
+            self.resident.dismiss = Some(crate::panel::Dismiss { output });
+            self.focus
+                .push(self.resident.pearl.map_or(0, |info| info.id), ());
             self.resident.open = Some(protocols::PanelOpen {
                 epoch: self.resident.epoch,
                 requested: std::time::Instant::now(),
@@ -370,6 +375,7 @@ mod tests {
         }
         fn close_here(&mut self) {
             let now = self.now;
+            self.resident.dismiss = None;
             self.resident.target = false;
             self.resident.open = None;
             self.resident.close_heard = true;
@@ -416,6 +422,32 @@ mod tests {
                     open.first_frame_seen = true;
                 }
             });
+        }
+        /// `App::catcher_pressed`, past the lip strip.
+        fn catcher_press(&mut self) {
+            let groups = self.slots.iter().filter_map(|g| Some((g.id()?, &g.panel)));
+            let panels = std::iter::once((0, &self.resident)).chain(groups);
+            for key in outside_closes(&self.output, panels) {
+                if key == 0 {
+                    self.close_here();
+                } else {
+                    self.swapped(key, Desk::close_here);
+                }
+            }
+        }
+        /// `App::panel_pressed` on `view`'s panel.
+        fn press(&mut self, view: &str) {
+            let key = match serve(None, app_of(view), &self.slots) {
+                Serve::Group(id) => {
+                    let g = self.slots.iter().find(|g| g.id() == Some(id)).unwrap();
+                    if press_closes_popout(&self.resident, &g.panel) {
+                        self.close_here();
+                    }
+                    id
+                }
+                _ => 0,
+            };
+            self.focus.promote(key);
         }
         fn panel(&self, view: &str) -> Option<&PanelState> {
             match serve(None, app_of(view), &self.slots) {
@@ -596,6 +628,60 @@ mod tests {
         assert!(desk.shows("launcher"));
         assert_eq!(desk.factories, 1, "the reopen is warm");
         assert_eq!(desk.warm.stats().0, 0, "its source left the cache");
+    }
+
+    #[test]
+    fn a_catcher_press_closes_every_outside_dismissing_panel_and_a_pinned_one_stays() {
+        let mut desk = Desk::new();
+        for view in APPS {
+            desk.open(view);
+        }
+        let pin = |desk: &mut Desk| desk.resident.runtime = Some(Box::new(Source(false)));
+        assert!(desk.in_view("control", false, pin));
+        desk.open(POPOUT);
+        desk.catcher_press();
+        assert!(!desk.shows(POPOUT), "the popout closes");
+        assert!(
+            !desk.shows("dashboard") && !desk.shows("launcher"),
+            "both groups close"
+        );
+        assert!(desk.shows("control"), "the pinned group stays");
+        let heard = desk.heard.join(" ");
+        for view in ["dashboard", "launcher"] {
+            assert!(
+                heard.contains(&format!("PanelClosed {{ view: {view:?} }}")),
+                "{heard}"
+            );
+        }
+        assert!(
+            !heard.contains(r#"PanelClosed { view: "control" }"#),
+            "{heard}"
+        );
+    }
+
+    #[test]
+    fn a_press_on_a_group_closes_only_the_popout_and_focuses_that_group() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.open("control");
+        desk.open(POPOUT);
+        assert_eq!(
+            desk.focus.top(&()),
+            Some(0),
+            "the popout opened last and is focused"
+        );
+        desk.press("dashboard");
+        assert!(!desk.shows(POPOUT), "the press is outside the popout");
+        assert!(
+            desk.shows("dashboard") && desk.shows("control"),
+            "no group closes"
+        );
+        let dashboard = desk.slots.iter().find(|g| g.app() == Some("dashboard"));
+        assert_eq!(desk.focus.top(&()), dashboard.and_then(Group::id));
+        desk.open(POPOUT);
+        desk.press(POPOUT);
+        assert!(desk.shows(POPOUT), "a press in the popout closes nothing");
+        assert_eq!(desk.focus.top(&()), Some(0));
     }
 
     #[test]

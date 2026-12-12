@@ -1117,8 +1117,7 @@ impl App {
                     // Drawing owns interactivity, including its cached protocol
                     // state. A warm worker can commit while its panel is closed;
                     // a model publication must never reacquire keyboard focus.
-                    // Keep the catcher below the panel when pinning, then restore its input.
-                    // Recreating it on unpin would map a newer surface above the panel.
+                    // A text input makes an open panel outside-dismissable too.
                     if runtime.outside_dismiss()
                         && self.panel.dismiss.is_none()
                         && self.panel.target
@@ -1127,14 +1126,8 @@ impl App {
                             spec.keyboard_focus || runtime.surrounding_text().is_some()
                         })
                         && let Some(output) = self.panel.output.clone()
-                        && let Err(error) = self.create_dismiss(&output)
                     {
-                        self.fail(error);
-                    }
-                    if let Err(error) =
-                        self.set_dismiss_enabled(self.panel.target && runtime.outside_dismiss())
-                    {
-                        self.fail(error);
+                        self.create_dismiss(&output);
                     }
                 }
                 if let Some(bridge) = &mut self.accessibility

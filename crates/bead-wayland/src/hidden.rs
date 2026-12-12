@@ -33,7 +33,7 @@ impl App {
     }
     /// Destroy every layer surface and recreate those the current state allows.
     fn rebuild_surfaces(&mut self) {
-        // The dismiss catcher would otherwise keep swallowing clicks.
+        // The resident's catcher record goes with its surfaces (a hidden shell has no catcher).
         drop(self.panel.dismiss.take());
         self.surfaces.clear();
         // Edge surfaces are recreated after the bars: later surfaces stack above earlier
@@ -48,11 +48,8 @@ impl App {
                 .spec
                 .as_ref()
                 .is_some_and(|spec| spec.keyboard_focus);
-        if keyboard_dismiss
-            && let Some(output) = self.panel.output.clone()
-            && let Err(error) = self.create_dismiss(&output)
-        {
-            self.fail(error);
+        if keyboard_dismiss && let Some(output) = self.panel.output.clone() {
+            self.create_dismiss(&output);
         }
         let qh = self.qh.clone();
         let outputs: Vec<_> = self.output.outputs().collect();
@@ -96,15 +93,7 @@ impl App {
             }
         }
         self.sync_edges();
-        let dismiss = self.panel.target
-            && self
-                .panel
-                .runtime
-                .as_ref()
-                .is_some_and(|r| r.outside_dismiss());
-        if let Err(error) = self.set_dismiss_enabled(dismiss) {
-            eprintln!("DISMISS_INPUT_ERROR {error}");
-        }
+        self.desk.stale = true; // the lips the catchers leave holes for may have moved
         self.sync_decoration_variant();
     }
     /// Re-rasters the decoration tiles when the control's variant moved (B0362). Inside a palette

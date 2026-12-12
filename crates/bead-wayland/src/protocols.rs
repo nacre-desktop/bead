@@ -1063,35 +1063,7 @@ impl LayerShellHandler for App {
             }
             return;
         }
-        if self
-            .panel
-            .dismiss
-            .as_ref()
-            .is_some_and(|d| d.layer == *layer)
-        {
-            let dismiss = self.panel.dismiss.as_mut().unwrap();
-            let size = (
-                config.new_size.0.max(1) as i32,
-                config.new_size.1.max(1) as i32,
-            );
-            let enabled = dismiss.enabled;
-            dismiss.size = Some(size);
-            dismiss.viewport.set_destination(size.0, size.1);
-            layer.wl_surface().damage_buffer(0, 0, 1, 1);
-            // Reuse the attached transparent pixel; update the same input mask
-            // used for open/close and preference changes.
-            if !dismiss.attached {
-                if let Err(error) = dismiss.buffer.attach_to(layer.wl_surface()) {
-                    self.fail(error);
-                    return;
-                }
-                dismiss.attached = true;
-            }
-            if let Err(error) = self.set_dismiss_enabled(enabled) {
-                self.fail(error);
-                return;
-            }
-            layer.commit();
+        if self.catcher_configure(layer, config.new_size) {
             return;
         }
         if let Some(i) = self.surfaces.iter().position(|s| s.layer == *layer) {
@@ -1494,6 +1466,9 @@ impl PointerHandler for App {
                 self.pointer_pressed = false;
                 continue;
             }
+            if matches!(event.kind, PointerEventKind::Press { .. }) {
+                self.panel_pressed(&event.surface);
+            }
             if let Some(id) = self.slot_of_surface(&event.surface) {
                 self.in_slot(id, |app| app.pointer_event(event));
             } else {
@@ -1549,12 +1524,7 @@ impl App {
             self.canvas_pointer(event);
             return;
         }
-        if self
-            .panel
-            .dismiss
-            .as_ref()
-            .is_some_and(|d| d.layer.wl_surface() == &event.surface)
-        {
+        if let Some(output) = self.catcher_output(&event.surface) {
             if matches!(event.kind, PointerEventKind::Enter { .. }) {
                 self.view_event(true, UiEvent::PointerRegion(false));
             }
@@ -1562,17 +1532,7 @@ impl App {
                 if self.options.trace_state {
                     println!("DISMISS_INPUT press=true");
                 }
-                if self.dismiss_press_on_open_strip(event.position) {
-                    return;
-                }
-                if self
-                    .panel
-                    .runtime
-                    .as_ref()
-                    .is_none_or(|r| r.outside_dismiss() || !r.alive())
-                {
-                    self.close_panel();
-                }
+                self.catcher_pressed(&output, event.position);
             }
             return;
         }

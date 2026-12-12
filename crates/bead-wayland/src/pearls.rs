@@ -8,6 +8,8 @@
 //! supplied by the application through [`PearlOptions`]; nothing here names a view.
 use super::*;
 use bead_core::pearl::{self, Drag, Insets, Monitor, Outcome, Point, Source, Tuning};
+#[path = "desk.rs"]
+pub(crate) mod desk;
 #[path = "groups.rs"]
 pub(crate) mod groups;
 
@@ -266,8 +268,6 @@ impl Group {
     }
     pub(crate) fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
         self.surfaces.iter().any(|s| s.owns_surface(surface))
-            // B0518: a docked group's outside-click catcher.
-            || (self.panel.dismiss.as_ref()).is_some_and(|d| d.layer.wl_surface() == surface)
     }
     pub(crate) fn key_repeat(&self) -> Option<bead_render::KeyRepeat> {
         self.panel.companion.as_ref()?.0.key_repeat
@@ -2284,13 +2284,13 @@ impl App {
             self.panel.cover = Some((self.panel.ui_serial.wrapping_add(1), cover));
             self.panel.output = Some(target.clone());
             if spec.keyboard_focus {
-                self.create_dismiss(&target)?;
+                self.create_dismiss(&target);
             }
             let qh = self.qh.clone();
             self.add_output(&qh, target.clone());
         }
         if preserve_surface && spec.keyboard_focus && self.panel.dismiss.is_none() {
-            self.create_dismiss(&target)?;
+            self.create_dismiss(&target);
         }
         if preserve_surface {
             self.panel.output = Some(target.clone());
@@ -2327,14 +2327,6 @@ impl App {
         {
             self.panel_ui(UiEvent::Relayout);
         }
-        self.set_dismiss_enabled(
-            self.panel.ready
-                && self
-                    .panel
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|source| source.outside_dismiss()),
-        )?;
         self.reposition_companions(true);
         self.sync_all_decorations()?;
         self.save_pearls();
@@ -2971,11 +2963,7 @@ impl App {
         }
         self.slots
             .iter()
-            .find(|g| {
-                g.surfaces.iter().any(|s| s.layer == *layer)
-                    // B0518: a docked group's outside-click catcher is configured in its group.
-                    || (g.panel.dismiss.as_ref()).is_some_and(|d| d.layer == *layer)
-            })
+            .find(|g| g.surfaces.iter().any(|s| s.layer == *layer))
             .and_then(|g| g.id())
     }
 }

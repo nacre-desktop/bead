@@ -2470,7 +2470,9 @@ impl App {
         let mut main_builds = 0;
         let mut slide_start = None;
         let mut buffer_px = (0, 0); // B0497: this frame's buffer, for PANEL_GEOM
-        let detached = self.panel.detached(); // read before the companion is borrowed
+        // Read before the companion is borrowed: a pearl, or a panel below its output's focus top
+        // (B0519), takes the keyboard on a click only.
+        let click_focus = self.panel.detached() || !self.focus_held();
         let result = (|| -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "native-gl")]
             if self.surfaces[index].companion
@@ -3057,7 +3059,7 @@ impl App {
                 let interactivity = panel_keyboard_mode(
                     focus_visible,
                     s.companion
-                        && (detached
+                        && (click_focus
                             || self
                                 .panel
                                 .runtime
@@ -4309,12 +4311,8 @@ impl App {
             // Reverse handoff: native resources retire only after the attached
             // destination has committed accepted content, never on dock request.
             self.panel.cover = None;
-            // The panel's input rect or position may have changed: move the catcher's hole.
-            if let Some(enabled) = self.panel.dismiss.as_ref().map(|d| d.enabled)
-                && let Err(error) = self.set_dismiss_enabled(enabled)
-            {
-                self.fail(error);
-            }
+            // The panel's input rect or position may have changed: move the catchers' holes.
+            self.desk.stale = true;
         }
         let no_motion = motion_clock.is_none();
         if no_motion

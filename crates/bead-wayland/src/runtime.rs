@@ -138,6 +138,8 @@ pub(super) struct App {
     pub(super) renderer: Box<dyn Renderer>,
     pub(super) animations: bead_core::animation::Animations,
     pub(super) slots: Vec<pearls::Group>,
+    /// B0519: the open panels' keyboard focus stack and outside-click catchers, per output.
+    pub(super) desk: pearls::desk::Desk,
     pub(super) pearl_seq: u32,
     pub(super) epoch_seq: u64,
     pub(super) gesture: Option<pearls::Gesture>,
@@ -474,6 +476,7 @@ pub fn run_runtime(
         renderer,
         animations: Default::default(),
         slots: Vec::new(),
+        desk: Default::default(),
         pearl_seq: 0,
         epoch_seq: 0,
         gesture: None,
@@ -728,6 +731,7 @@ pub fn run_runtime(
         .insert_source(Watch(watchdog), |_, _, _| {})?;
     let result = loop_.run(None, &mut app, |app| {
         bead_core::profile::busy_iteration();
+        app.sync_desk();
         // A protocol error or a dead socket never recovers, and the Wayland source
         // does not surface every such error: stop once instead of spinning on it.
         if app.failure.is_none()
@@ -2540,6 +2544,7 @@ impl App {
             } else if !self.options.test_passive
                 && ((companion
                     && !self.panel.detached()
+                    && self.focus_held()
                     && self
                         .panel
                         .runtime
@@ -2556,6 +2561,7 @@ impl App {
             } else if (self.options.interactive && self.options.keyboard_focus && !companion)
                 || (companion
                     && (self.panel.detached()
+                        || !self.focus_held()
                         || self
                             .panel
                             .runtime

@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: MIT
+//! B0519: the open docked panels of an output (the resident popout and every app group) share one
+//! keyboard focus stack and one outside-click catcher.
+//! - BA-2: each output's stack top holds `Exclusive` keyboard focus; every other open panel is
+//!   `OnDemand`. Opening a panel puts it on top, a press in an older one focuses it without a raise,
+//!   and a closed one hands focus back to the one focused before it. A pass after every dispatch
+//!   commits the modes, each demotion before any promotion; a draw asks for `Exclusive` only for
+//!   that pass's tops.
+//! - BA-3: one catcher per output while an open panel there dismisses on an outside press. Its
+//!   holes are the lips and every open panel's body; a press on it closes all such panels.
+use super::*;
+
+/// BA-2: open panels in the order they were opened or pressed, newest last, each on its output.
+/// Key 0 is the resident (the popout); any other key is an app group's slot id.
+pub(crate) struct FocusStack<O> {
+    order: Vec<(u32, O)>,
+    /// Outputs where no panel holds the keyboard (`demote_all_docked`) until the next open or press.
+    idle: Vec<O>,
+}
+impl<O> Default for FocusStack<O> {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            idle: Vec::new(),
+        }
+    }
+}
+impl<O: PartialEq + Clone> FocusStack<O> {
+    /// A panel opened: it goes on top.
+    pub(crate) fn push(&mut self, key: u32, output: O) {
+        self.order.retain(|(k, _)| *k != key);
+        self.idle.retain(|o| *o != output);
+        self.order.push((key, output));
+    }
+    /// A press in an open panel focuses it; the visual stack stays as it is (no remap).
+    pub(crate) fn promote(&mut self, key: u32) {
+        if let Some(at) = self.order.iter().position(|(k, _)| *k == key) {
+            let (key, output) = self.order.remove(at);
+            self.push(key, output);
+        }
+    }
+    /// The hook for the window form (BA-4): a window took the keyboard, so every docked panel on
+    /// `output` drops to `OnDemand` until the next open or press there.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn demote_all_docked(&mut self, output: O) {
+        if !self.idle.contains(&output) {
+            self.idle.push(output);
+        }
+    }
+    pub(crate) fn top(&self, output: &O) -> Option<u32> {
+        if self.idle.contains(output) {
+            return None;
+        }
+        self.order
+            .iter()
+            .rev()
+            .find(|(_, o)| o == output)
+            .map(|e| e.0)
+    }
+    /// Keep only the `open` panels (a closed one hands focus down the order), put any opened by
+    /// another path on top, and return each output's top: the panels that hold the keyboard.
+    pub(crate) fn sync(&mut self, open: &[(u32, O)]) -> Vec<u32> {
+        self.order
+            .retain(|(key, _)| open.iter().any(|(k, _)| k == key));
+        for (key, output) in open {
+            match self.order.iter_mut().find(|(k, _)| k == key) {
+                Some(entry) => entry.1 = output.clone(),
+                None => self.push(*key, output.clone()),
+            }
+        }
+        let tops = self
+            .order
+            .iter()
+            .filter(|(key, o)| self.top(o) == Some(*key));
+        tops.map(|e| e.0).collect()
+    }
+}
+
+/// The commits that take each panel's keyboard mode from `now` to `want`, every demotion first: two
+/// `Exclusive` layers never coexist, not even between two commits.
+pub(crate) fn focus_commits(
+    panels: &[(u32, KeyboardInteractivity, KeyboardInteractivity)],
+) -> Vec<(u32, KeyboardInteractivity)> {
+    let mut commits: Vec<_> = panels
+        .iter()
+        .filter(|(_, now, want)| now != want)
+        .map(|&(key, _, want)| (key, want))
+        .collect();
+    commits.sort_by_key(|&(_, want)| want == KeyboardInteractivity::Exclusive);
+    commits
+}
+
+/// BA-3: a catcher's input on an output of `size`: all of it but the bar strip (`bar` deep at
+/// `edge`), less a hole for each lip and each open panel's body.
+pub(crate) fn catcher_input(
+    (width, height): (i32, i32),
+    edge: bead_core::Edge,
+    bar: i32,
+    lips: &[[i32; 4]],
+    bodies: &[[i32; 4]],
+) -> ([i32; 4], Vec<[i32; 4]>) {
+    use bead_core::Edge;
+    let across = matches!(edge, Edge::Top | Edge::Bottom);
+    let bar = bar.clamp(0, if across { height } else { width });
+    let bounds = match edge {
+        Edge::Top => [0, bar, width, height - bar],
+        Edge::Bottom => [0, 0, width, height - bar],
+        Edge::Left => [bar, 0, width - bar, height],
+        Edge::Right => [0, 0, width - bar, height],
+    };
+    (bounds, lips.iter().chain(bodies).copied().collect())
+}
+
+/// An open panel that has a catcher record and whose source closes on an outside press (a dead
+/// source too). A pinned panel's source keeps it open.
+pub(crate) fn dismisses_outside(p: &PanelState) -> bool {
+    p.target
+        && p.dismiss.is_some()
+        && (p.runtime.as_ref()).is_none_or(|r| r.outside_dismiss() || !r.alive())
+}
+
+/// The panels a press on `output`'s catcher closes.
+pub(crate) fn outside_closes<'a>(
+    output: &wl_output::WlOutput,
+    panels: impl Iterator<Item = (u32, &'a PanelState)>,
+) -> Vec<u32> {
+    let closes = panels.filter(|(_, p)| dismisses_outside(p) && p.output.as_ref() == Some(output));
+    closes.map(|(key, _)| key).collect()
+}
+
+/// A press on an open app group closes the popout on its output: the press is outside the popout.
+pub(crate) fn press_closes_popout(popout: &PanelState, group: &PanelState) -> bool {
+    dismisses_outside(popout) && popout.output == group.output
+}
+
+/// An open docked panel, as the last pass saw it.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Open {
+    key: u32,
+    output: wl_output::WlOutput,
+    /// It takes the keyboard (it has a catcher record), so it is in the focus stack.
+    focus: bool,
+    /// Its output needs a catcher.
+    catches: bool,
+    overlay: bool,
+}
+
+/// BA-3: the one outside-click catcher on an output: a transparent full-output layer with holes.
+pub(crate) struct Catcher {
+    output: wl_output::WlOutput,
+    overlay: bool,
+    size: Option<(i32, i32)>,
+    input: Option<([i32; 4], Vec<[i32; 4]>)>,
+    layer: LayerSurface,
+    viewport: WpViewport,
+    buffer: smithay_client_toolkit::shm::slot::Buffer,
+    attached: bool,
+    _pool: SlotPool,
+}
+impl Drop for Catcher {
+    fn drop(&mut self) {
+        self.viewport.destroy();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Desk {
+    pub(crate) focus: FocusStack<wl_output::WlOutput>,
+    /// The panels the last pass gave the keyboard: a draw asks for `Exclusive` only for these.
+    held: Vec<u32>,
+    /// The open panels the catchers were last built for.
+    open: Vec<Open>,
+    catchers: Vec<Catcher>,
+    /// A lip, an output size or a panel body may have moved: rebuild the catchers' input.
+    pub(crate) stale: bool,
+}
+impl Desk {
+    /// The open panels are now `open`: true when the catchers need a rebuild.
+    fn changed(&mut self, open: Vec<Open>) -> bool {
+        let stale = std::mem::take(&mut self.stale) || open != self.open;
+        self.open = open;
+        stale
+    }
+}
+
+impl App {
+    /// The resident and every app group, each with its companion surfaces (the resident's
+    /// `surfaces` also hold the bar's).
+    fn keyed_panels(&self) -> impl Iterator<Item = (u32, &PanelState, &[Surface])> {
+        let groups = self.slots.iter().filter(|g| g.panel.docked());
+        std::iter::once((0, &self.panel, &self.surfaces[..]))
+            .chain(groups.filter_map(|g| Some((g.id()?, &g.panel, &g.surfaces[..]))))
+    }
+    /// The panel in place's key in the focus stack.
+    pub(crate) fn focus_key(&self) -> u32 {
+        self.panel.pearl.map_or(0, |info| info.id)
+    }
+    /// The panel in place held the keyboard at the last pass, so a draw may ask for `Exclusive`.
+    pub(crate) fn focus_held(&self) -> bool {
+        self.desk.held.contains(&self.focus_key())
+    }
+    /// After every dispatch: one keyboard owner per output, then the catchers.
+    pub(crate) fn sync_desk(&mut self) {
+        let catching = !self.hidden && !self.options.test_passive;
+        let open: Vec<Open> = (self.keyed_panels())
+            .filter_map(|(key, p, _)| {
+                Some(Open {
+                    key,
+                    output: p.output.clone().filter(|_| p.target)?,
+                    focus: p.dismiss.is_some(),
+                    catches: catching && dismisses_outside(p),
+                    overlay: p.spec.as_ref().is_some_and(|spec| spec.overlay),
+                })
+            })
+            .collect();
+        let focus: Vec<_> = (open.iter().filter(|o| o.focus))
+            .map(|o| (o.key, o.output.clone()))
+            .collect();
+        let held = self.desk.focus.sync(&focus);
+        if held != self.desk.held {
+            self.desk.held = held;
+            self.apply_focus();
+        }
+        if self.desk.changed(open)
+            && let Err(error) = self.sync_catchers()
+        {
+            eprintln!("DISMISS_INPUT_ERROR {error}");
+        }
+    }
+    /// Commit the keyboard modes `held` asks for, on panels a draw already gave a mode: only the
+    /// layer state, no buffer.
+    fn apply_focus(&mut self) {
+        let modes: Vec<_> = (self.keyed_panels())
+            .filter_map(|(key, p, surfaces)| {
+                let now = (surfaces.iter().filter(|s| s.companion)).find_map(|s| {
+                    s.keyboard_visible
+                        .filter(|m| *m != KeyboardInteractivity::None)
+                })?;
+                let exclusive = self.desk.held.contains(&key)
+                    && (p.runtime.as_ref()).is_none_or(|r| r.outside_dismiss());
+                let want = if exclusive {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::OnDemand
+                };
+                Some((key, now, want))
+            })
+            .collect();
+        for (key, mode) in focus_commits(&modes) {
+            let surfaces = if key == 0 {
+                &mut self.surfaces
+            } else if let Some(g) = self.slots.iter_mut().find(|g| g.id() == Some(key)) {
+                &mut g.surfaces
+            } else {
+                continue;
+            };
+            for s in surfaces.iter_mut().filter(|s| {
+                s.companion
+                    && s.keyboard_visible
+                        .is_some_and(|m| m != KeyboardInteractivity::None)
+            }) {
+                s.layer.set_keyboard_interactivity(mode);
+                s.keyboard_visible = Some(mode);
+                s.commit();
+            }
+            bead_core::vprintln!("PANEL_FOCUS key={key} mode={mode:?}");
+        }
+    }
+    /// One catcher per output with a panel that dismisses on an outside press, on the Overlay layer
+    /// when such a panel is there; each catcher's input follows the lips and the open panels.
+    fn sync_catchers(&mut self) -> Result<(), String> {
+        let mut wanted: Vec<(wl_output::WlOutput, bool)> = Vec::new();
+        for o in self.desk.open.iter().filter(|o| o.catches) {
+            match wanted.iter_mut().find(|(output, _)| *output == o.output) {
+                Some((_, overlay)) => *overlay |= o.overlay,
+                None => wanted.push((o.output.clone(), o.overlay)),
+            }
+        }
+        (self.desk.catchers).retain(|c| {
+            wanted
+                .iter()
+                .any(|(o, overlay)| *o == c.output && *overlay == c.overlay)
+        });
+        for (output, overlay) in wanted {
+            if !self.desk.catchers.iter().any(|c| c.output == output) {
+                let catcher = self.create_catcher(&output, overlay)?;
+                self.desk.catchers.push(catcher);
+            }
+        }
+        for at in 0..self.desk.catchers.len() {
+            self.set_catcher_input(at)?;
+        }
+        Ok(())
+    }
+    fn set_catcher_input(&mut self, at: usize) -> Result<(), String> {
+        let catcher = &self.desk.catchers[at];
+        let output = catcher.output.clone();
+        let Some(size) =
+            (catcher.size).or_else(|| self.output.info(&output).and_then(|info| info.logical_size))
+        else {
+            return Ok(());
+        };
+        // After dispatch `options.bar` is the bar's own (panel events run with it cleared).
+        let bar = (self.surfaces.iter())
+            .find(|s| self.options.bar && !s.companion && s.output == output)
+            .map_or(0, |s| match self.options.edge {
+                bead_core::Edge::Top | bead_core::Edge::Bottom => s.height as i32,
+                bead_core::Edge::Left | bead_core::Edge::Right => s.width as i32,
+            });
+        let control = self.options.control.as_ref();
+        let hover = (self.keyed_panels())
+            .filter(|(_, p, _)| p.target && p.output.as_ref() == Some(&output))
+            .all(|(_, p, _)| control.is_some_and(|c| c.edge_hover_allowed(p.name.as_deref())));
+        let lips = (control.filter(|_| hover))
+            .map(|c| c.edge_input_regions(size))
+            .unwrap_or_default();
+        let lips: Vec<_> = (lips.iter())
+            .map(|r| [r.x as i32, r.y as i32, r.w as i32, r.h as i32])
+            .collect();
+        // Stacking inside one layer is the compositor's choice (sway 1.9 keeps an older catcher
+        // above a newer panel), so every panel body is a hole: the popout's and each group's.
+        let bodies: Vec<_> = (self.keyed_panels())
+            .flat_map(|(_, _, surfaces)| surfaces)
+            .filter(|s| s.companion && s.output == output && s.configured)
+            .filter(|s| s.input_visible == Some(true))
+            .map(|s| {
+                let (x, y) = s.layer.state().origin((s.width, s.height), size);
+                let [dx, dy, w, h] =
+                    (s.input_rect).unwrap_or([0, 0, s.width as i32, s.height as i32]);
+                [x + dx, y + dy, w, h]
+            })
+            .collect();
+        let input = catcher_input(size, self.options.edge, bar, &lips, &bodies);
+        let catcher = &mut self.desk.catchers[at];
+        if catcher.input.as_ref() == Some(&input) {
+            return Ok(());
+        }
+        let region = Region::new(&self.compositor).map_err(|e| e.to_string())?;
+        let ([x, y, w, h], holes) = &input;
+        if *w > 0 && *h > 0 {
+            region.add(*x, *y, *w, *h);
+        }
+        for [x, y, w, h] in holes {
+            region.wl_region().subtract(*x, *y, *w, *h);
+        }
+        let surface = catcher.layer.wl_surface();
+        surface.set_input_region(Some(region.wl_region()));
+        catcher.layer.commit();
+        catcher.input = Some(input);
+        Ok(())
+    }
+    fn create_catcher(
+        &self,
+        output: &wl_output::WlOutput,
+        overlay: bool,
+    ) -> Result<Catcher, String> {
+        let manager = (self.viewporter.as_ref()).ok_or("dismissal requires viewporter")?;
+        let surface = self.compositor.create_surface(&self.qh);
+        let viewport = manager.get_viewport(&surface, &self.qh, ());
+        let layer = self.layers.create_layer_surface(
+            &self.qh,
+            surface,
+            if overlay { Layer::Overlay } else { Layer::Top },
+            Some("bead-panel-dismiss"),
+            Some(output),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_size(0, 0);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        let empty = Region::new(&self.compositor).map_err(|e| e.to_string())?;
+        layer.wl_surface().set_input_region(Some(empty.wl_region()));
+        let mut pool = SlotPool::new(4096, &self.shm).map_err(|e| e.to_string())?;
+        let (buffer, bytes) = pool
+            .create_buffer(1, 1, 4, wl_shm::Format::Argb8888)
+            .map_err(|e| e.to_string())?;
+        bytes.fill(0);
+        layer.commit();
+        Ok(Catcher {
+            output: output.clone(),
+            overlay,
+            size: None,
+            input: None,
+            layer,
+            viewport,
+            buffer,
+            attached: false,
+            _pool: pool,
+        })
+    }
+    /// A catcher's configure: its one transparent pixel spans the output. False: not a catcher.
+    pub(crate) fn catcher_configure(&mut self, layer: &LayerSurface, (w, h): (u32, u32)) -> bool {
+        let Some(catcher) = self.desk.catchers.iter_mut().find(|c| c.layer == *layer) else {
+            return false;
+        };
+        let size = (w.max(1) as i32, h.max(1) as i32);
+        catcher.size = Some(size);
+        catcher.viewport.set_destination(size.0, size.1);
+        layer.wl_surface().damage_buffer(0, 0, 1, 1);
+        if !catcher.attached {
+            if let Err(error) = catcher.buffer.attach_to(layer.wl_surface()) {
+                self.fail(error);
+                return true;
+            }
+            catcher.attached = true;
+        }
+        layer.commit();
+        self.desk.stale = true;
+        true
+    }
+    pub(crate) fn catcher_output(
+        &self,
+        surface: &wl_surface::WlSurface,
+    ) -> Option<wl_output::WlOutput> {
+        let catcher = self
+            .desk
+            .catchers
+            .iter()
+            .find(|c| c.layer.wl_surface() == surface);
+        catcher.map(|c| c.output.clone())
+    }
+    /// BA-3: a press on `output`'s catcher closes every open panel there that dismisses on an
+    /// outside press (the popout and the app groups). The press goes no further.
+    pub(crate) fn catcher_pressed(&mut self, output: &wl_output::WlOutput, position: (f64, f64)) {
+        // shortcut: edges.rs reads the catcher's output from the panel in place; pass it as an
+        // argument once B0517's lip work there has landed.
+        let own = (self.panel.dismiss).replace(crate::panel::Dismiss {
+            output: output.clone(),
+        });
+        let strip = self.dismiss_press_on_open_strip(position);
+        self.panel.dismiss = own;
+        if strip {
+            return;
+        }
+        let panels = self.keyed_panels().map(|(key, p, _)| (key, p));
+        for key in outside_closes(output, panels) {
+            if key == 0 {
+                self.close_panel();
+            } else {
+                self.in_slot(key, |app| app.close_panel());
+            }
+        }
+    }
+    /// A press on an open docked panel focuses it without a raise (BA-2). On an app group it first
+    /// closes the popout on that output (BA-3); the press then reaches the group.
+    pub(crate) fn panel_pressed(&mut self, surface: &wl_surface::WlSurface) {
+        let group = self
+            .slots
+            .iter()
+            .find(|g| g.panel.docked() && g.owns(surface));
+        let key = if let Some(g) = group {
+            if press_closes_popout(&self.panel, &g.panel) {
+                let id = g.id();
+                self.close_panel();
+                id
+            } else {
+                g.id()
+            }
+        } else if (self.surfaces.iter()).any(|s| s.companion && s.owns_surface(surface)) {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            self.desk.focus.promote(key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KeyboardInteractivity::{Exclusive, OnDemand};
+
+    #[test]
+    fn the_stack_focuses_the_newest_a_press_promotes_and_esc_falls_back_in_focus_order() {
+        let mut focus = FocusStack::<u8>::default();
+        for key in [0, 1, 2, 3] {
+            focus.push(key, 0);
+        }
+        assert_eq!(focus.top(&0), Some(3), "the newest opened is focused");
+        focus.promote(1);
+        assert_eq!(focus.top(&0), Some(1), "a press focuses an older panel");
+        focus.promote(9);
+        assert_eq!(
+            focus.top(&0),
+            Some(1),
+            "a press outside the stack changes nothing"
+        );
+        // Esc closes the focused panel each time: focus falls back to the one focused before it.
+        let mut open = vec![(0, 0), (1, 0), (2, 0), (3, 0)];
+        let mut order = Vec::new();
+        while let Some(top) = focus.top(&0) {
+            order.push(top);
+            open.retain(|(key, _)| *key != top);
+            focus.sync(&open);
+        }
+        assert_eq!(order, [1, 3, 2, 0]);
+        assert!(
+            focus.sync(&[]).is_empty(),
+            "none open: nobody holds the keyboard"
+        );
+    }
+
+    #[test]
+    fn each_output_has_its_own_top_and_a_closed_panel_leaves_the_order() {
+        let mut focus = FocusStack::<u8>::default();
+        focus.push(1, 0);
+        focus.push(2, 1);
+        focus.push(3, 0);
+        assert_eq!(focus.sync(&[(1, 0), (2, 1), (3, 0)]), [2, 3]);
+        assert_eq!(focus.sync(&[(1, 0), (2, 1)]), [1, 2], "3 closed: 1 again");
+        assert_eq!(
+            focus.sync(&[(1, 0), (2, 1), (4, 1)]),
+            [1, 4],
+            "4 opened elsewhere: on top"
+        );
+        assert_eq!(
+            focus.sync(&[(1, 0), (2, 0), (4, 1)]),
+            [2, 4],
+            "2 moved to output 0"
+        );
+    }
+
+    #[test]
+    fn demote_all_docked_frees_the_keyboard_until_the_next_open_or_press_there() {
+        let mut focus = FocusStack::<u8>::default();
+        let open = [(1, 0), (2, 0), (3, 1)];
+        for (key, output) in open {
+            focus.push(key, output);
+        }
+        focus.demote_all_docked(0);
+        assert_eq!(
+            focus.sync(&open),
+            [3],
+            "no panel on 0 holds the keyboard; 1 is untouched"
+        );
+        let modes = [(1, OnDemand, OnDemand), (2, Exclusive, OnDemand)];
+        assert_eq!(
+            focus_commits(&modes),
+            [(2, OnDemand)],
+            "the old top drops to OnDemand"
+        );
+        focus.promote(1);
+        assert_eq!(focus.sync(&open), [3, 1], "a press focuses one again");
+        focus.demote_all_docked(0);
+        focus.push(4, 0);
+        assert_eq!(
+            focus.sync(&[(1, 0), (4, 0), (3, 1)]),
+            [3, 4],
+            "so does an open"
+        );
+    }
+
+    /// `App`'s keyboard path for panels 0 (the popout) to 3 on one output: an open's first frame
+    /// is drawn before or after the pass, the pass commits `focus_commits` one at a time, and a
+    /// close drops the keyboard at once. After each commit no two panels are `Exclusive`.
+    struct Seat {
+        focus: FocusStack<u8>,
+        open: Vec<u32>,
+        modes: std::collections::BTreeMap<u32, KeyboardInteractivity>,
+        held: Vec<u32>,
+        draw_first: bool,
+    }
+    impl Seat {
+        fn new(draw_first: bool) -> Self {
+            Self {
+                focus: FocusStack::default(),
+                open: Vec::new(),
+                modes: Default::default(),
+                held: Vec::new(),
+                draw_first,
+            }
+        }
+        fn check(&self, step: &str) {
+            let exclusive = self.modes.values().filter(|m| **m == Exclusive).count();
+            assert!(
+                exclusive <= 1,
+                "{step}: {exclusive} Exclusive in {:?}",
+                self.modes
+            );
+        }
+        fn draw(&mut self, key: u32) {
+            let mode = if self.held.contains(&key) {
+                Exclusive
+            } else {
+                OnDemand
+            };
+            self.modes.insert(key, mode);
+            self.check("draw");
+        }
+        fn pass(&mut self) {
+            let open: Vec<_> = self.open.iter().map(|key| (*key, 0)).collect();
+            self.held = self.focus.sync(&open);
+            let modes: Vec<_> = (self.modes.iter())
+                .map(|(key, now)| {
+                    let want = if self.held.contains(key) {
+                        Exclusive
+                    } else {
+                        OnDemand
+                    };
+                    (*key, *now, want)
+                })
+                .collect();
+            for (key, mode) in focus_commits(&modes) {
+                self.modes.insert(key, mode);
+                self.check("commit");
+            }
+            assert_eq!(self.held, Vec::from_iter(self.focus.top(&0)));
+            for (key, mode) in &self.modes {
+                assert_eq!(*mode == Exclusive, self.held.contains(key), "only the top");
+            }
+        }
+        fn open(&mut self, key: u32) {
+            self.focus.push(key, 0);
+            self.open.push(key);
+            if self.draw_first {
+                self.draw(key);
+                self.pass();
+            } else {
+                self.pass();
+                self.draw(key);
+            }
+        }
+        fn press(&mut self, key: u32) {
+            self.focus.promote(key);
+            self.pass();
+        }
+        fn close(&mut self, key: u32) {
+            self.open.retain(|k| *k != key);
+            self.modes.remove(&key);
+            self.pass();
+        }
+        fn esc(&mut self) -> u32 {
+            let top = self.focus.top(&0).unwrap();
+            self.close(top);
+            top
+        }
+    }
+
+    /// Every order of the four panels.
+    fn orders() -> Vec<Vec<u32>> {
+        let mut all = vec![vec![]];
+        for _ in 0..4 {
+            let mut longer = Vec::new();
+            for order in &all {
+                for key in (0..4).filter(|key| !order.contains(key)) {
+                    let mut next = order.clone();
+                    next.push(key);
+                    longer.push(next);
+                }
+            }
+            all = longer;
+        }
+        all
+    }
+
+    #[test]
+    fn never_two_exclusive_panels_over_every_open_press_esc_and_close_order() {
+        let orders = orders();
+        assert_eq!(orders.len(), 24);
+        for draw_first in [true, false] {
+            for opened in &orders {
+                for other in &orders {
+                    let mut seat = Seat::new(draw_first);
+                    for key in opened {
+                        seat.open(*key);
+                    }
+                    for key in other {
+                        seat.press(*key);
+                        assert_eq!(seat.focus.top(&0), Some(*key), "a press focuses");
+                    }
+                    let escaped: Vec<_> = (0..4).map(|_| seat.esc()).collect();
+                    let mut back = other.clone();
+                    back.reverse();
+                    assert_eq!(escaped, back, "Esc falls back in focus order");
+                    assert!(seat.modes.is_empty());
+                    for key in opened {
+                        seat.open(*key);
+                    }
+                    for key in other {
+                        seat.close(*key);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_catcher_skips_the_bar_and_holes_every_lip_and_open_panel() {
+        use bead_core::Edge;
+        let lips = [[0, 500, 4, 80]];
+        let popout = [600, 30, 300, 200];
+        let (dashboard, control) = ([0, 30, 400, 600], [1500, 30, 420, 700]);
+        let holes = |bodies: &[[i32; 4]]| catcher_input((1920, 1080), Edge::Top, 30, &lips, bodies);
+        let (bounds, open) = holes(&[popout, dashboard]);
+        assert_eq!(bounds, [0, 30, 1920, 1050], "the bar strip stays outside");
+        assert_eq!(
+            open,
+            [lips[0], popout, dashboard],
+            "the popout and the group"
+        );
+        let (_, opened) = holes(&[popout, dashboard, control]);
+        assert_eq!(
+            opened,
+            [lips[0], popout, dashboard, control],
+            "a group opened after"
+        );
+        let (_, closed) = holes(&[control]);
+        assert_eq!(
+            closed,
+            [lips[0], control],
+            "the popout and the dashboard closed"
+        );
+        let at = |edge| catcher_input((1920, 1080), edge, 30, &[], &[]).0;
+        assert_eq!(at(Edge::Bottom), [0, 0, 1920, 1050]);
+        assert_eq!(at(Edge::Left), [30, 0, 1890, 1080]);
+        assert_eq!(at(Edge::Right), [0, 0, 1890, 1080]);
+        let tall = catcher_input((100, 20), Edge::Top, 30, &[], &[]).0;
+        assert_eq!(
+            tall,
+            [0, 20, 100, 0],
+            "a bar deeper than the output leaves nothing"
+        );
+    }
+}

@@ -146,7 +146,7 @@ impl App {
         }
         let result = match call.method.as_str() {
             "state" => {
-                let mut value = serde_json::json!({"size":self.surfaces.iter().find(|s|s.companion && s.configured && s.width > 0 && s.height > 0).map(|s|[s.width,s.height]),"target_open":self.panel.target,"resident":self.panel.runtime.is_some(),"prepared":self.panel.ui_serial != 0 && self.panel.companion.as_ref().is_some_and(|c| !c.0.prepared.is_empty()),"surfaces":self.surfaces.iter().filter(|s|s.companion).count(),"keyboard_focus":self.panel.spec.as_ref().is_some_and(|spec| spec.keyboard_focus),"dismiss_active":self.panel.dismiss.as_ref().is_some_and(|d| d.enabled),"hidden":self.hidden});
+                let mut value = serde_json::json!({"size":self.surfaces.iter().find(|s|s.companion && s.configured && s.width > 0 && s.height > 0).map(|s|[s.width,s.height]),"target_open":self.panel.target,"resident":self.panel.runtime.is_some(),"prepared":self.panel.ui_serial != 0 && self.panel.companion.as_ref().is_some_and(|c| !c.0.prepared.is_empty()),"surfaces":self.surfaces.iter().filter(|s|s.companion).count(),"keyboard_focus":self.panel.spec.as_ref().is_some_and(|spec| spec.keyboard_focus),"dismiss_active":pearls::desk::dismisses_outside(&self.panel),"hidden":self.hidden});
                 if std::env::var_os("BEAD_PRIVATE_INPUT_PROOF").is_some() {
                     value["stores"] = self
                         .panel
@@ -854,6 +854,10 @@ impl App {
         self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
         self.panel.target = open;
         self.panel.handover.request();
+        if open && spec.keyboard_focus && !self.panel.detached() {
+            let key = self.focus_key();
+            self.desk.focus.push(key, output.clone()); // B0519: an opened panel takes the keyboard
+        }
         self.panel.frame_until = None;
         self.panel.slide_reported = None;
         self.panel.open = open.then(|| protocols::PanelOpen {
@@ -911,7 +915,7 @@ impl App {
                 self.surfaces.retain(|s| !s.companion);
                 self.panel.output = Some(output.clone());
                 if spec.keyboard_focus && !self.panel.detached() {
-                    self.create_dismiss(&output)?;
+                    self.create_dismiss(&output);
                 }
                 let qh = self.qh.clone();
                 self.add_output(&qh, output.clone());
@@ -924,12 +928,6 @@ impl App {
             }
             self.sync_all_decorations()?;
             if spec.retain_when_closed && open && self.panel.ready {
-                self.set_dismiss_enabled(
-                    self.panel
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|source| source.outside_dismiss()),
-                )?;
                 for surface in self.surfaces.iter_mut().filter(|surface| surface.companion) {
                     surface.callbacks.invalidate();
                     // Visibility is a new presentation even when cached content keeps its update ID.
@@ -1014,7 +1012,7 @@ impl App {
             &output,
         );
         if open && spec.keyboard_focus && !self.panel.detached() {
-            self.create_dismiss(&output)?;
+            self.create_dismiss(&output);
         }
         self.panel.policy = Default::default();
         self.panel.option_companion = Some((spec.fallback.clone(), spec.renderer));
@@ -1460,18 +1458,9 @@ impl App {
         self.panel.target = false;
         self.panel.open = None;
         self.edges_panel_changed(true);
-        if self
-            .panel
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec.retain_when_closed)
-        {
-            // Keep its stacking order below the prepared panel. Recreating the
-            // catcher on reopen would also recreate the panel surface/buffers.
-            if let Err(error) = self.set_dismiss_enabled(false) {
-                self.fail(error);
-            }
-        } else {
+        // A retained panel keeps its catcher record: without it a reopen would recreate the
+        // panel surface and its buffers.
+        if !(self.panel.spec.as_ref()).is_some_and(|spec| spec.retain_when_closed) {
             drop(self.panel.dismiss.take());
         }
         // Release the seat before waiting for a worker/animation frame. Closed
@@ -1874,173 +1863,15 @@ impl App {
     }
 }
 
+/// B0519: a panel that takes the keyboard may be dismissed by an outside press; the output's one
+/// shared catcher (`pearls::desk`) acts on it while the panel is open.
 pub(super) struct Dismiss {
-    pub(super) enabled: bool,
     pub(super) output: wl_output::WlOutput,
-    pub(super) size: Option<(i32, i32)>,
-    bounds: Option<[i32; 4]>,
-    holes: Vec<[i32; 4]>,
-    pub layer: LayerSurface,
-    pub viewport: WpViewport,
-    pub buffer: smithay_client_toolkit::shm::slot::Buffer,
-    pub attached: bool,
-    pub _pool: SlotPool,
-}
-impl Drop for Dismiss {
-    fn drop(&mut self) {
-        self.viewport.destroy();
-    }
 }
 impl App {
-    pub(super) fn set_dismiss_enabled(&mut self, enabled: bool) -> Result<(), String> {
-        let Some(output) = self.panel.dismiss.as_ref().map(|d| d.output.clone()) else {
-            return Ok(());
-        };
-        let size = self
-            .panel
-            .dismiss
-            .as_ref()
-            .and_then(|d| d.size)
-            .or_else(|| self.output.info(&output).and_then(|info| info.logical_size));
-        let enabled = enabled && !self.panel.detached() && !self.options.test_passive;
-        // Panel events run with `options.bar` cleared; their panel is still hosted by the bar, whose
-        // strip must stay outside the dismissal catcher so other bar controls keep receiving input.
-        let bar_hosted = self.options.bar || self.processing_panel;
-        let bounds = size.filter(|_| enabled).map(|(width, height)| {
-            let extent = if bar_hosted {
-                self.surfaces
-                    .iter()
-                    .find(|s| !s.companion && s.output == output)
-                    .map(|s| match self.options.edge {
-                        bead_core::Edge::Top | bead_core::Edge::Bottom => s.height as i32,
-                        bead_core::Edge::Left | bead_core::Edge::Right => s.width as i32,
-                    })
-                    .unwrap_or(0)
-            } else {
-                0
-            }
-            .clamp(
-                0,
-                if matches!(
-                    self.options.edge,
-                    bead_core::Edge::Top | bead_core::Edge::Bottom
-                ) {
-                    height
-                } else {
-                    width
-                },
-            );
-            match self.options.edge {
-                bead_core::Edge::Top => [0, extent, width, height - extent],
-                bead_core::Edge::Bottom => [0, 0, width, height - extent],
-                bead_core::Edge::Left => [extent, 0, width - extent, height],
-                bead_core::Edge::Right => [0, 0, width - extent, height],
-            }
-        });
-        let holes: Vec<_> = if let Some(size) = size.filter(|_| enabled) {
-            self.options
-                .control
-                .as_ref()
-                .filter(|c| {
-                    c.edge_hover_allowed(
-                        self.panel
-                            .target
-                            .then_some(self.panel.name.as_deref())
-                            .flatten(),
-                    )
-                })
-                .map(|c| c.edge_input_regions(size))
-                .unwrap_or_default()
-                .iter()
-                .map(|r| [r.x as i32, r.y as i32, r.w as i32, r.h as i32])
-                // Stacking inside one layer is the compositor's choice (sway 1.9 keeps the
-                // older catcher above the panel), so the catcher never covers the panel's input.
-                .chain(
-                    self.surfaces
-                        .iter()
-                        // B0518: and over the other open groups' panels (BA-3 shares one catcher).
-                        .chain(self.open_group_surfaces(&output))
-                        .filter(|s| s.companion && s.output == output && s.configured)
-                        .filter(|s| s.input_visible == Some(true))
-                        .map(|s| {
-                            let (x, y) = s.layer.state().origin((s.width, s.height), size);
-                            let [dx, dy, w, h] =
-                                s.input_rect
-                                    .unwrap_or([0, 0, s.width as i32, s.height as i32]);
-                            [x + dx, y + dy, w, h]
-                        }),
-                )
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let dismiss = self.panel.dismiss.as_mut().unwrap();
-        if dismiss.enabled == enabled && dismiss.bounds == bounds && dismiss.holes == holes {
-            return Ok(());
-        }
-        let region = Region::new(&self.compositor).map_err(|e| e.to_string())?;
-        if let Some([x, y, w, h]) = bounds {
-            if w > 0 && h > 0 {
-                region.add(x, y, w, h);
-            }
-            for [x, y, w, h] in &holes {
-                region.wl_region().subtract(*x, *y, *w, *h);
-            }
-        }
-        dismiss
-            .layer
-            .wl_surface()
-            .set_input_region(Some(region.wl_region()));
-        dismiss.layer.commit();
-        dismiss.enabled = enabled;
-        dismiss.holes = holes;
-        dismiss.bounds = bounds;
-        Ok(())
-    }
-    pub(super) fn create_dismiss(&mut self, output: &wl_output::WlOutput) -> Result<(), String> {
-        let manager = self
-            .viewporter
-            .as_ref()
-            .ok_or("dismissal requires viewporter")?;
-        let surface = self.compositor.create_surface(&self.qh);
-        let viewport = manager.get_viewport(&surface, &self.qh, ());
-        let layer = self.layers.create_layer_surface(
-            &self.qh,
-            surface,
-            if self.panel.spec.as_ref().is_some_and(|spec| spec.overlay) {
-                Layer::Overlay
-            } else {
-                Layer::Top
-            },
-            Some("bead-panel-dismiss"),
-            Some(output),
-        );
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_size(0, 0);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        let empty = Region::new(&self.compositor).map_err(|e| e.to_string())?;
-        layer.wl_surface().set_input_region(Some(empty.wl_region()));
-        let mut pool = SlotPool::new(4096, &self.shm).map_err(|e| e.to_string())?;
-        let (buffer, bytes) = pool
-            .create_buffer(1, 1, 4, wl_shm::Format::Argb8888)
-            .map_err(|e| e.to_string())?;
-        bytes.fill(0);
-        layer.commit();
-        self.panel.dismiss = Some(Dismiss {
-            enabled: false,
-            output: output.clone(),
-            size: None,
-            bounds: None,
-            holes: Vec::new(),
-            layer,
-            viewport,
-            buffer,
-            attached: false,
-            _pool: pool,
-        });
-        self.set_dismiss_enabled(true)?;
-        Ok(())
+    pub(super) fn create_dismiss(&mut self, output: &wl_output::WlOutput) {
+        let output = output.clone();
+        self.panel.dismiss = Some(Dismiss { output });
     }
 }
 
