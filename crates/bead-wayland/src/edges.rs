@@ -520,14 +520,15 @@ fn tab_shows(progress: f32) -> bool {
     progress > 0.
 }
 /// B0529: a posed tab (surface coordinates) has visibly left the free lip's rest box (output
-/// coordinates): by half a pixel or more. Below that the body it rides shows no column either (a
-/// curve's first and last sub-pixel frames), so the pill stays and the tab waits.
-fn tab_left_rest(tab: Rect, rest: Rect, origin: (i32, i32)) -> bool {
+/// coordinates): by one physical pixel or more (B0537; was half a logical pixel, which left the tab,
+/// and kept the pill away, one frame after the body's last column at 0.9 px). Below that the body
+/// it rides shows no column either (a curve's first and last sub-pixel frames).
+fn tab_left_rest(tab: Rect, rest: Rect, origin: (i32, i32), scale120: u32) -> bool {
     let (dx, dy) = (
         tab.x - (rest.x - origin.0 as f32),
         tab.y - (rest.y - origin.1 as f32),
     );
-    dx.abs().max(dy.abs()) >= 0.5
+    dx.abs().max(dy.abs()) * scale120.max(120) as f32 >= 120.
 }
 /// B0517: the free lip counts as active (no pill) once its panel is open and no longer holds it.
 fn free_active(open: bool, held: bool) -> bool {
@@ -669,7 +670,7 @@ impl EdgeState {
         tab.active = active;
         tab.scale120 = scale120;
         handover.pose(
-            tab_shows(progress) && tab_left_rest(rect, tab.rest, origin),
+            tab_shows(progress) && tab_left_rest(rect, tab.rest, origin, scale120),
             self.chrome.tab_lips.contains(&tab.lip),
         );
     }
@@ -3434,14 +3435,19 @@ mod tests {
             tab_rect(Edge::Right, body, rest, origin, (0., 0.), p)
         };
         assert!(
-            !tab_left_rest(tab_at(0., 0.), rest, origin),
+            !tab_left_rest(tab_at(0., 0.), rest, origin, 120),
             "closed: at rest"
         );
         assert!(
-            !tab_left_rest(tab_at(0.2, 0.0004), rest, origin),
+            !tab_left_rest(tab_at(0.2, 0.0004), rest, origin, 120),
             "a sub-pixel pose shows no column"
         );
-        assert!(tab_left_rest(tab_at(1., 0.002), rest, origin));
+        assert!(tab_left_rest(tab_at(1., 0.002), rest, origin, 120));
+        // B0537: one physical pixel. 0.9 px at scale 1 is the body's last column (the tab goes with
+        // it); at scale 2 it is 1.8 physical pixels.
+        assert!(!tab_left_rest(tab_at(0.9, 0.002), rest, origin, 120));
+        assert!(tab_left_rest(tab_at(0.9, 0.002), rest, origin, 240));
+        assert!(!tab_left_rest(tab_at(0.4, 0.001), rest, origin, 240));
         // The handover: a sub-pixel frame keeps the pill; the tab comes with the first column and
         // goes with the close's last one, before its progress reaches 0.
         let mut h = Handover::default();
