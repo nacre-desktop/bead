@@ -19,7 +19,7 @@ use super::*;
 /// takes the keyboard now, or a pinned one pressed since it opened, can be an output's top.
 pub(crate) struct FocusStack<O> {
     order: Vec<Entry<O>>,
-    /// Outputs where no panel holds the keyboard (`demote_all_docked`) until the next open or press.
+    /// Outputs where no panel holds the keyboard (`demote_all_docked`) until a press, or an open that takes it now.
     idle: Vec<O>,
 }
 struct Entry<O> {
@@ -29,6 +29,9 @@ struct Entry<O> {
     takes: Takes,
     /// A press focused it since it opened.
     pressed: bool,
+    /// B0521: it opened since the last `sync`, which decides whether that open takes the keyboard
+    /// from a focused window (`demote_all_docked`).
+    opened: bool,
 }
 impl<O> Entry<O> {
     /// It can top the stack: it takes the keyboard now, or it is pinned and was pressed.
@@ -67,19 +70,26 @@ impl<O: PartialEq + Clone> FocusStack<O> {
     }
     fn add(&mut self, key: u32, output: O, pressed: bool) {
         self.order.retain(|e| e.key != key);
-        self.idle.retain(|o| *o != output);
+        if pressed {
+            self.idle.retain(|o| *o != output);
+        }
         let takes = Takes::Now; // until `sync` says otherwise
         (self.order).push(Entry {
             key,
             output,
             takes,
             pressed,
+            opened: !pressed,
         });
     }
     /// The hook for the window form (BA-4): a window took the keyboard, so every docked panel on
-    /// `output` drops to `OnDemand` until the next open or press there.
+    /// `output` drops to `OnDemand` until a press there, or an open that takes the keyboard now.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn demote_all_docked(&mut self, output: O) {
+        // Panels opened before the window do not take the keyboard back at the next `sync`.
+        for entry in self.order.iter_mut().filter(|e| e.output == output) {
+            entry.opened = false;
+        }
         if !self.idle.contains(&output) {
             self.idle.push(output);
         }
@@ -102,6 +112,11 @@ impl<O: PartialEq + Clone> FocusStack<O> {
             }
             let entry = self.order.iter_mut().find(|e| e.key == *key).unwrap();
             (entry.output, entry.takes) = (output.clone(), *takes);
+            // B0521: only an open that takes the keyboard now takes it from a focused window; a
+            // pinned panel's open leaves it there.
+            if std::mem::take(&mut entry.opened) && *takes == Takes::Now {
+                self.idle.retain(|o| o != output);
+            }
         }
         let tops = self
             .order
@@ -886,6 +901,32 @@ mod tests {
             focus.sync(&[(1, 0, Takes::Now), (4, 0, Takes::Now), (3, 1, Takes::Now)]),
             [3, 4],
             "so does an open"
+        );
+    }
+
+    /// B0521: while a window holds the keyboard, a pinned panel's open leaves it there.
+    #[test]
+    fn a_pinned_open_does_not_take_the_keyboard_back_from_a_focused_window() {
+        let mut focus = FocusStack::<u8>::default();
+        let older = (1, 0, Takes::Now);
+        focus.push(1, 0);
+        focus.sync(&[older]);
+        focus.demote_all_docked(0);
+        let pinned = (2, 0, Takes::OnClick);
+        focus.push(2, 0); // start_panel, before its source says it is pinned
+        assert!(
+            focus.sync(&[older, pinned]).is_empty(),
+            "the older panel does not get the keyboard back"
+        );
+        focus.promote(2);
+        assert_eq!(focus.sync(&[older, pinned]), [2], "a click still does");
+        focus.demote_all_docked(0);
+        let opened = (3, 0, Takes::Now);
+        focus.push(3, 0);
+        assert_eq!(
+            focus.sync(&[older, pinned, opened]),
+            [3],
+            "a keyboard-taking open takes it"
         );
     }
 

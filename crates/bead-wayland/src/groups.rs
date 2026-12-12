@@ -913,6 +913,7 @@ mod tests {
             let mut desk = Desk::new();
             desk.form("window", "control", FormStyle::Slide).unwrap();
             desk.close_window("control");
+            desk.close_window("control"); // a second close, a moment later: nothing left to act on
             assert!(desk.panel("control").is_none(), "the group left its slot");
             assert_eq!(desk.warm.stats().0, 1, "its source waits parked");
             assert!(
