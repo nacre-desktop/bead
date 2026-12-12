@@ -2546,9 +2546,11 @@ impl App {
         if self.pending_pearls.is_empty() {
             return;
         }
-        // B0533: a window whose output never came back takes another once the start settled.
+        // B0533: a window whose output never came back takes another once the start settled,
+        // counted from here (the loop is about to hear the outputs), not from the host's start.
         let timer = Timer::from_duration(groups::RESTORE_SETTLE);
         let armed = self.loop_handle.insert_source(timer, |_, _, app| {
+            app.restore_settled = true;
             app.restore_pearls();
             TimeoutAction::Drop
         });
@@ -2563,7 +2565,7 @@ impl App {
         }
         let ready: Vec<String> = self.monitors().into_iter().map(|m| m.name).collect();
         let pearls = self.pearls_on();
-        let settled = self.started.elapsed() >= groups::RESTORE_SETTLE;
+        let settled = self.restore_settled;
         let restore = |app: &App, view: &str| {
             let panels = app.options.panels.as_ref();
             groups::restore_as(panels.and_then(|p| Some(p.resolve(Some(view)).ok()?.1)))
@@ -2608,6 +2610,10 @@ impl App {
         let (view, style) = (Some(entry.kind.as_str()), self.options.form_style);
         let opened = self.in_view(view, true, |app| {
             app.move_form("window", view, output.as_deref(), style)?;
+            if output.as_ref() != Some(&entry.origin) {
+                app.panel.home = Some(entry.origin.clone());
+                app.save_pearls(); // with its own output again, not the fallback
+            }
             app.panel_ui(UiEvent::Restore(entry.initial.clone()));
             Ok::<_, String>(())
         });
@@ -3169,7 +3175,9 @@ impl App {
             .filter(|_| groups::remembered(panel))?;
         Some(pearl::Entry {
             kind: panel.name.clone()?,
-            origin: (panel.output.as_ref()).map_or_else(String::new, |o| self.output_id(o)),
+            origin: (panel.home.clone())
+                .or_else(|| panel.output.as_ref().map(|o| self.output_id(o)))
+                .unwrap_or_default(),
             initial: source.saved_state(),
             placement: None,
         })
@@ -3236,7 +3244,6 @@ impl App {
         let window = self.panel.pearl.map_or(0, |info| info.id);
         let close = self.retire_layer(style);
         let mut next = groups::successor(&mut self.panel, Kind::Window, rect);
-        next.window_gate = Some(u64::MAX); // its first configure finds the dock layout
         // As a cold start has it: the fallback on the CPU until the first scene, GL when ready.
         next.option_companion = Some((spec.fallback.clone(), spec.renderer));
         next.lazy_gl = true;
@@ -3258,6 +3265,8 @@ impl App {
         self.slots.push(retiring);
         self.arm_retire(id, window, style, close);
         let opened = self.attach_here().and_then(|()| self.become_window());
+        // Its first configure finds the dock layout (`become_window` cleared any older gate).
+        self.panel.window_gate = Some(groups::DOCK_LAYOUT);
         match opened {
             Ok(()) => self.form_changed(true),
             Err(_) => self.park_here(),
@@ -3350,6 +3359,7 @@ impl App {
             .as_ref()
             .and_then(|spec| spec.window.clone());
         let form = form.ok_or(NO_WINDOW_FORM)?;
+        self.panel.window_gate = None; // nothing of an earlier window (a park or a view switch)
         let xdg = self
             .xdg
             .as_ref()
@@ -3404,6 +3414,33 @@ impl App {
         }
         Ok(())
     }
+    /// The window in place draws nothing until its `gate` opens (`sync_native_pearl_scene`), or,
+    /// without one, until its next scene. After `WINDOW_GATE` it draws what it has, unless
+    /// another hold has replaced this one by then.
+    fn hold_window(&mut self, gate: Option<u64>) {
+        let serial = match gate {
+            Some(_) => u64::MAX,
+            None => self.panel.ui_serial.wrapping_add(1),
+        };
+        self.panel.cover = Some((serial, Vec::new()));
+        let epoch = self.panel.epoch;
+        let timer = Timer::from_duration(WINDOW_GATE);
+        let armed = self.loop_handle.insert_source(timer, move |_, _, app| {
+            app.with_epoch(epoch, |app| {
+                let own = |(held, kept): &(u64, Vec<Surface>)| *held == serial && kept.is_empty();
+                let own =
+                    app.panel.cover.as_ref().is_some_and(own) && app.panel.window_gate == gate;
+                if app.panel.windowed() && own {
+                    (app.panel.cover, app.panel.window_gate) = (None, None);
+                    app.draw_companions();
+                }
+            });
+            TimeoutAction::Drop
+        });
+        if let Err(error) = armed {
+            self.fail(error);
+        }
+    }
     /// A configure of a window form: the view lays out at the configured size, also below the
     /// form's minimum (a hint only), so no buffer is ever larger than a tiled configure.
     fn window_configure(
@@ -3439,39 +3476,30 @@ impl App {
         let relayout = source.is_some_and(|source| source.viewport(size.0, size.1));
         // A detached source still shows its dock layout (`detach_here` marks it); one opened as
         // a window was told its form and size before its first transaction (B0534).
-        let dock_layout = self.panel.window_gate.take().is_some();
+        let dock_layout = self.panel.window_gate == Some(groups::DOCK_LAYOUT);
+        if dock_layout {
+            self.panel.window_gate = None;
+        }
         if first && !dock_layout {
             self.panel_ui(UiEvent::PanelDetached(true)); // for a source that only listens here
         }
         if !relayout && !dock_layout {
+            // Its size and form are what it was opened with. Until its first scene is there, the
+            // fallback (a docked panel's) is not drawn in its place.
+            if groups::awaits_first_scene(&self.panel) {
+                self.hold_window(None);
+            }
             return self.draw_companions();
         }
         // No frame of the old layout at the new size. A source that works off-thread may have a
         // scene of the old layout on its way: the window draws again with the answer to what is
-        // sent now. Any other source answers at once, so with its next scene.
-        let source = self.panel.runtime.as_ref();
-        self.panel.window_gate = source
-            .and_then(|s| s.transactions())
-            .map(groups::gate_target);
-        let serial = match self.panel.window_gate {
-            Some(_) => u64::MAX,
-            None => self.panel.ui_serial.wrapping_add(1),
-        };
-        self.panel.cover = Some((serial, Vec::new()));
-        let epoch = self.panel.epoch;
-        let timer = Timer::from_duration(WINDOW_GATE);
-        let armed = self.loop_handle.insert_source(timer, move |_, _, app| {
-            app.with_epoch(epoch, |app| {
-                let held = |(_, kept): &(u64, Vec<Surface>)| kept.is_empty();
-                if app.panel.windowed() && app.panel.cover.as_ref().is_some_and(held) {
-                    (app.panel.cover, app.panel.window_gate) = (None, None);
-                    app.draw_companions();
-                }
-            });
-            TimeoutAction::Drop
-        });
-        if let Err(error) = armed {
-            self.fail(error);
+        // sent now. A gate still waiting from an earlier configure stays (a resize whose answers
+        // lag still repaints with each of them). Any other source answers at once.
+        let waiting = self.panel.window_gate;
+        let now = (self.panel.runtime.as_ref()).and_then(|s| s.transactions());
+        self.panel.window_gate = now.map(|now| groups::next_gate(waiting, now));
+        if waiting.is_none() {
+            self.hold_window(self.panel.window_gate);
         }
         if dock_layout {
             // The view learns its form together with its size.
@@ -3875,6 +3903,7 @@ mod swap_tests {
         p.handover.moved = Some(odd);
         p.body_hovered = odd;
         p.window_gate = Some(n);
+        p.home = Some(n.to_string());
         if odd {
             let curve = bead_core::animation::Curve::EaseOut;
             p.animations.target("mark", 1., 0., 0., curve);
@@ -3940,6 +3969,7 @@ mod swap_tests {
             exit,
             body_hovered,
             window_gate,
+            home,
         } = p;
         let open = open.as_ref().map(|o| (o.epoch, o.cold, &o.name, o.content));
         #[allow(unused_mut)]
@@ -3983,6 +4013,7 @@ mod swap_tests {
             format!("{}", exit.deadline().is_some()),
             format!("{body_hovered}"),
             format!("{window_gate:?}"),
+            format!("{home:?}"),
         ];
         #[cfg(feature = "native-gl")]
         fields.extend([format!("{cpu_cached}"), format!("{gl_prewarm_error:?}")]);

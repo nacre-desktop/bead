@@ -150,6 +150,8 @@ pub(super) struct App {
     pub(super) pearl_save_pending: bool,
     pub(super) pending_promotion_dock: Option<(u32, Option<String>)>,
     pub(super) pearl_saved: Option<bead_core::pearl::Layout>,
+    /// B0533: the restore's settle timer has fired, so a window may take another output.
+    pub(super) restore_settled: bool,
 }
 
 pub(super) struct OutputSession {
@@ -487,6 +489,7 @@ pub fn run_runtime(
         pearl_save_pending: false,
         pending_promotion_dock: None,
         pearl_saved: None,
+        restore_settled: false,
     };
     app.load_pearls();
     if let Some(hub) = app.options.capture.clone() {

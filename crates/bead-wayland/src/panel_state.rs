@@ -72,6 +72,9 @@ pub(super) struct PanelState {
     /// B0534: a window draws again once its source has answered this many transactions: the
     /// one that carries its new size and every one staged before it (`groups::gate_target`).
     pub(super) window_gate: Option<u64>,
+    /// B0533: the output a restored window was remembered on, while it stands on another: the
+    /// store keeps it, so the window goes home at the next start.
+    pub(super) home: Option<String>,
 }
 
 impl PanelState {
@@ -149,6 +152,7 @@ impl PanelState {
             exit: Default::default(),
             body_hovered: false,
             window_gate: None,
+            home: None,
         }
     }
 }

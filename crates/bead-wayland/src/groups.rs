@@ -207,6 +207,19 @@ pub(crate) fn gate_target((answered, in_flight): (u64, usize)) -> u64 {
 pub(crate) fn gate_open(target: u64, answered: u64) -> bool {
     answered >= target
 }
+/// `PanelState::window_gate` of a detached window before its first configure: its source still
+/// shows the dock layout. No answer count reaches it.
+pub(crate) const DOCK_LAYOUT: u64 = u64::MAX;
+/// The gate after a configure: one still `waiting` from an earlier configure stays, so a resize
+/// whose answers lag a configure behind repaints with each of them; else the answer to `now`.
+pub(crate) fn next_gate(waiting: Option<u64>, now: (u64, usize)) -> u64 {
+    waiting.unwrap_or_else(|| gate_target(now))
+}
+/// A window opened as one, configured at the size it was opened with: nothing is sent, but until
+/// its first scene is there its fallback (a docked panel's) must not be drawn in its place.
+pub(crate) fn awaits_first_scene(panel: &PanelState) -> bool {
+    !panel.ready || panel.resuming
+}
 /// B0521: a slot goes with its output, except a window: the compositor moves a toplevel to
 /// another output, and its source and stores stay.
 pub(crate) fn goes_with_output(panel: &PanelState, on_output: bool) -> bool {
@@ -1312,6 +1325,31 @@ mod tests {
             gate_open(gate_target((7, 0)), 8),
             "nothing in flight: the next answer"
         );
+        // A drag-resize: a second configure while the first gate waits keeps that gate, so the
+        // first answer repaints; the configure after it gates on its own answer again.
+        let first = next_gate(None, (2, 1));
+        assert_eq!(first, target);
+        assert_eq!(
+            next_gate(Some(first), (2, 3)),
+            first,
+            "not moved to the newest"
+        );
+        assert!(gate_open(first, 4));
+        assert_eq!(next_gate(None, (4, 2)), 7);
+        assert!(
+            !gate_open(DOCK_LAYOUT, u64::MAX - 1),
+            "a marker, not a count"
+        );
+        // A window opened as one waits for its first scene, not its fallback.
+        let mut opened = PanelState::empty(0, None, None);
+        assert!(
+            !awaits_first_scene(&opened),
+            "a live source: it has a scene"
+        );
+        opened.ready = false;
+        assert!(awaits_first_scene(&opened), "cold");
+        (opened.ready, opened.resuming) = (true, true);
+        assert!(awaits_first_scene(&opened), "resuming");
     }
 
     /// B0534: a group opened straight as a window lays out once, for the window.
