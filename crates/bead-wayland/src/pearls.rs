@@ -12,7 +12,7 @@ use bead_core::pearl::{self, Drag, Insets, Monitor, Outcome, Point, Source, Tuni
 pub(crate) mod desk;
 #[path = "groups.rs"]
 pub(crate) mod groups;
-use groups::FormMove;
+use groups::{FormMove, Restore};
 
 /// Reserved edge space of an output (bar, frame) by output name and logical size.
 pub type FrameInsets = std::sync::Arc<dyn Fn(&str, (i32, i32)) -> Insets + Send + Sync>;
@@ -505,8 +505,8 @@ impl App {
             {
                 self.primary_idle(&output, true);
             }
-            if was_pearl {
-                self.save_pearls();
+            if was_pearl || kind == Some(Kind::Window) {
+                self.save_pearls(); // B0533: a closed window is forgotten
                 self.release_pearl_watch_if_idle();
             }
             if docked {
@@ -2521,6 +2521,11 @@ impl App {
                 placement: Some(pearl::Placement::exact(info.rect)),
             });
         }
+        let groups = self.slots.iter().map(|g| &g.panel);
+        let windows = groups
+            .chain([&self.panel])
+            .filter_map(|p| self.window_entry(p));
+        layout.windows.extend(windows.collect::<Vec<_>>());
         if self.pearl_saved.as_ref() == Some(&layout) {
             return;
         }
@@ -2541,15 +2546,37 @@ impl App {
     }
     /// Open the remembered pearls of every output that is now ready.
     pub(super) fn restore_pearls(&mut self) {
-        if self.pending_pearls.is_empty() || !self.pearls_on() || self.hidden {
+        if self.pending_pearls.is_empty() || self.hidden {
             return;
         }
         let ready: Vec<String> = self.monitors().into_iter().map(|m| m.name).collect();
+        let pearls = self.pearls_on();
+        let restore = |app: &App, view: &str| {
+            let panels = app.options.panels.as_ref();
+            groups::restore_as(panels.and_then(|p| Some(p.resolve(Some(view)).ok()?.1)))
+        };
+        // B0533: a window comes back on any output (the compositor places it); a pearl waits
+        // for its own, and for pearls to be on.
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_pearls)
             .into_iter()
-            .partition(|e| ready.contains(&e.origin));
+            .partition(|e| match restore(self, &e.kind) {
+                Restore::Window => !ready.is_empty(),
+                Restore::Pearl => pearls && ready.contains(&e.origin),
+                Restore::Skip => true,
+            });
         self.pending_pearls = later;
         for entry in now {
+            match restore(self, &entry.kind) {
+                Restore::Window => {
+                    self.restore_window(&entry, &ready);
+                    continue;
+                }
+                Restore::Skip => {
+                    eprintln!("PEARL_RESTORE_ERROR view={} not restorable", entry.kind);
+                    continue;
+                }
+                Restore::Pearl => {}
+            }
             let rect = entry.placement.map(|p| p.rect());
             match self.open_pearl(&entry.kind, Some(&entry.origin), rect) {
                 Ok(id) => {
@@ -2557,6 +2584,21 @@ impl App {
                 }
                 Err(error) => eprintln!("PEARL_RESTORE_ERROR view={} {error}", entry.kind),
             }
+        }
+    }
+    /// B0533: a remembered window form opens as a fresh `window <view>` does, on its output or,
+    /// when that is gone, the one a fresh open takes; then the view gets its state back.
+    fn restore_window(&mut self, entry: &pearl::Entry, ready: &[String]) {
+        let preferred = self.invocation_output(None);
+        let output = groups::dock_output(Some(&entry.origin), preferred.as_ref(), ready);
+        let (view, style) = (Some(entry.kind.as_str()), self.options.form_style);
+        let opened = self.in_view(view, true, |app| {
+            app.move_form("window", view, output.as_deref(), style)?;
+            app.panel_ui(UiEvent::Restore(entry.initial.clone()));
+            Ok::<_, String>(())
+        });
+        if let Some(Err(error)) = opened {
+            eprintln!("PEARL_RESTORE_ERROR view={} {error}", entry.kind);
         }
     }
     /// Open `view` straight into a pearl (no docked flash of the panel itself).
@@ -3102,6 +3144,21 @@ impl App {
             groups::form_name(&self.panel)
         );
         self.notify_panel_owner(UiEvent::PanelForm { view, window });
+        self.save_pearls(); // B0533: the windows to bring back at the next start
+    }
+    /// B0533: the store entry of an open window form: its view and output, and the view's own
+    /// state. No size or position: the compositor places it.
+    fn window_entry(&self, panel: &PanelState) -> Option<pearl::Entry> {
+        let source = panel
+            .runtime
+            .as_ref()
+            .filter(|_| groups::remembered(panel))?;
+        Some(pearl::Entry {
+            kind: panel.name.clone()?,
+            origin: (panel.output.as_ref()).map_or_else(String::new, |o| self.output_id(o)),
+            initial: source.saved_state(),
+            placement: None,
+        })
     }
     /// `bead.panel window|dock|form-toggle <view>`, with the view's group in place.
     pub(super) fn move_form(

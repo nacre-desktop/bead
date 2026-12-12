@@ -122,6 +122,26 @@ pub(crate) fn dock_output<O: PartialEq + Clone>(
     let chosen = own.filter(is_live).or(preferred.filter(is_live));
     chosen.or(live.first()).cloned()
 }
+/// B0533: how a remembered entry comes back at start. The store has no form field: a view with a
+/// window form is a window, also when an older pearl entry names it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Restore {
+    Window,
+    Pearl,
+    /// An unknown view, or an app's docked view: docked panels are never restored.
+    Skip,
+}
+pub(crate) fn restore_as(spec: Option<&PanelSpec>) -> Restore {
+    match spec {
+        Some(spec) if spec.window.is_some() => Restore::Window,
+        Some(spec) if spec.app.is_none() => Restore::Pearl,
+        _ => Restore::Skip,
+    }
+}
+/// B0533: an open window form is remembered; a docked or closed group is not.
+pub(crate) fn remembered(panel: &PanelState) -> bool {
+    panel.windowed() && panel.target && panel.runtime.is_some()
+}
 /// B0521: a slot goes with its output, except a window: the compositor moves a toplevel to
 /// another output, and its source and stores stay.
 pub(crate) fn goes_with_output(panel: &PanelState, on_output: bool) -> bool {
@@ -1050,6 +1070,46 @@ mod tests {
             None,
             "it stays a window"
         );
+    }
+
+    /// B0533: remembered windows come back as windows; docked and unknown entries do not.
+    #[test]
+    fn remembered_windows_come_back_at_start_on_their_output_or_a_live_one() {
+        let known = |view: &str| (app_of(view).is_some() || view == POPOUT).then(|| spec(view));
+        let as_of = |view: &str| restore_as(known(view).as_ref());
+        // Two windows, an old pearl entry of a windowed view, a pearl, and an unknown view.
+        let entries = [
+            ("dashboard", "B"),
+            ("control", "gone"),
+            ("launcher", "A"),
+            (POPOUT, "A"),
+            ("removed-view", "A"),
+        ];
+        let live = ["A".to_owned(), "B".to_owned()];
+        let mut desk = Desk::new();
+        let mut outputs = Vec::new();
+        for (view, origin) in entries {
+            match as_of(view) {
+                Restore::Window => {
+                    desk.form("window", view, FormStyle::Slide).unwrap();
+                    let origin = origin.to_owned();
+                    outputs.push(dock_output(Some(&origin), live.first(), &live).unwrap());
+                }
+                Restore::Pearl => assert_eq!(view, POPOUT, "a view without an app floats"),
+                Restore::Skip => assert_eq!(view, "removed-view"),
+            }
+        }
+        for view in APPS {
+            assert_eq!(desk.form_of(view), Some("window"), "{view}");
+            assert!(remembered(desk.panel(view).unwrap()));
+        }
+        assert_eq!(outputs, ["B", "A", "A"], "its own output, or the fallback");
+        // Docked panels are never remembered or restored.
+        desk.form("dock", "control", FormStyle::Slide).unwrap();
+        assert!(!remembered(desk.panel("control").unwrap()));
+        let mut docked_only = spec("control");
+        docked_only.window = None;
+        assert_eq!(restore_as(Some(&docked_only)), Restore::Skip);
     }
 
     /// Review 4: a window stays when the output it was docked on goes.
