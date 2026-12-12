@@ -166,7 +166,8 @@ fn crop_scene(mut scene: Scene, bounds: Rect) -> Scene {
     );
     scene.offset.0 -= bounds.x;
     scene.offset.1 -= bounds.y;
-    scene.prepared.clear();
+    // B0503: the worker's prepared frames stay valid (their items are in scene space and paint at the
+    // cropped offset), so the presenter adopts them instead of re-rasterising every item each update.
     scene
 }
 
@@ -1612,6 +1613,97 @@ mod tests {
                 assert_eq!(*pixel, if painted { [200, 0, 0, 255] } else { [0; 4] });
             }
         }
+    }
+    fn draw_cropped(renderer: &mut Box<dyn bead_render::Renderer>, scene: &Scene) -> Vec<u8> {
+        let (w, h) = (scene.bounds.w as u32, scene.bounds.h as u32);
+        let mut bytes = vec![0; (w * h * 4) as usize];
+        renderer.prepare(scene, 1.).unwrap();
+        let target = ShmTarget {
+            bytes: &mut bytes,
+            width: w,
+            height: h,
+            scale: 1.,
+            format: PixelFormat::Rgba,
+        };
+        renderer
+            .draw(scene, RenderTarget::Shm(target), Damage::full(w, h))
+            .unwrap();
+        bytes
+    }
+    /// B0503: a translucent canvas whose crop changes while its adopted frame stays the same repaints its
+    /// opacity group at the new size and origin (the flatten is keyed by the bounds as well as the frame).
+    #[test]
+    fn a_translucent_canvas_repaints_its_group_when_only_its_crop_changes() {
+        let mut s = scene((0., 0.));
+        s.opacity = 0.5;
+        let mut worker = bead_render::tree::TreeCache::default();
+        worker.prepare(&s, 1.).unwrap();
+        s.prepared
+            .insert(1f32.to_bits(), worker.frame.clone().unwrap());
+        let mut presenter = bead_render::renderer(RendererKind::Cpu).unwrap();
+        for bounds in [
+            Rect::new(96., 96., 89., 35.),
+            Rect::new(90., 88., 100., 50.),
+        ] {
+            let cropped = crop_scene(s.clone(), bounds);
+            let got = draw_cropped(&mut presenter, &cropped);
+            let mut cold_scene = cropped.clone();
+            cold_scene.prepared.clear();
+            let cold = draw_cropped(
+                &mut bead_render::renderer(RendererKind::Cpu).unwrap(),
+                &cold_scene,
+            );
+            assert!(got == cold, "{bounds:?}: a stale opacity group was reused");
+        }
+    }
+    /// B0503: across bar-only updates the presenter adopts the worker's prepared frame through the crop and
+    /// rasterises nothing itself (it used to re-raster a static radial every update); pixels match a cold draw.
+    #[test]
+    fn a_cropped_canvas_adopts_the_workers_frame_and_rasterises_nothing() {
+        let radial = bead_render::Primitive::Rounded {
+            rect: Rect::new(96., 96., 88., 34.),
+            radius: 8.,
+            fill: [20, 30, 40, 255],
+            border: None,
+            radial: Some(std::sync::Arc::from(vec![bead_render::RadialLayer {
+                cx: 0.3,
+                cy: 0.5,
+                rx: 0.6,
+                ry: 0.6,
+                stops: vec![(0., [200, 80, 40, 255]), (1., [200, 80, 40, 0])],
+            }])),
+        };
+        let mut worker = bead_render::tree::TreeCache::default();
+        let mut presenter = bead_render::renderer(RendererKind::Cpu).unwrap();
+        let mut last = None;
+        for update in 0..5 {
+            let mut s = scene((0., 0.));
+            s.layers.clear();
+            let h = 4. + update as f32 * 3.;
+            let bar = |x: f32, h: f32| {
+                bead_render::Primitive::rounded(Rect::new(x, 126. - h, 6., h), 0., [240; 4])
+            };
+            s.primitives = vec![radial.clone(), bar(100., h), bar(110., h / 2.)];
+            worker.prepare(&s, 1.).unwrap();
+            s.prepared
+                .insert(1f32.to_bits(), worker.frame.clone().unwrap());
+            let bounds = visible_bounds(&s, Some((1920, 1080))).unwrap();
+            presenter.prepare(&s, 1.).unwrap();
+            let cropped = crop_scene(s, bounds);
+            let bytes = draw_cropped(&mut presenter, &cropped);
+            last = Some((cropped, bytes));
+        }
+        assert_eq!(presenter.raster_builds(), 0, "the presenter re-rasterised");
+        let (mut cropped, bytes) = last.unwrap();
+        cropped.prepared.clear();
+        let cold = draw_cropped(
+            &mut bead_render::renderer(RendererKind::Cpu).unwrap(),
+            &cropped,
+        );
+        assert!(
+            bytes == cold,
+            "adopted frame paints differently from a cold draw"
+        );
     }
     #[test]
     fn fractional_canvas_translation_keeps_size_and_contains_painted_content() {

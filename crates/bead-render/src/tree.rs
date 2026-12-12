@@ -4559,10 +4559,20 @@ impl TreeCpuRenderer {
 
     fn cache_content(&mut self, scene: &Scene) -> Result<()> {
         let frame = self.cache.frame.as_ref().ok_or("unprepared layer tree")?;
+        // B0503: the flatten is painted at and sized from `scene.bounds`, which a host's crop can change
+        // while the (adopted) frame stays the same, so the bounds belong to its key.
+        let content = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            frame.key.hash(&mut hasher);
+            let b = scene.bounds;
+            [b.x, b.y, b.w, b.h].map(f32::to_bits).hash(&mut hasher);
+            hasher.finish()
+        };
         if self
             .flattened
             .as_ref()
-            .is_some_and(|(key, scale, _)| *key == frame.key && *scale == frame.scale)
+            .is_some_and(|(key, scale, _)| *key == content && *scale == frame.scale)
         {
             return Ok(());
         }
@@ -4615,7 +4625,7 @@ impl TreeCpuRenderer {
                 .reserve(pixels.bytes() + 64)?,
         );
         self.opacity_builds += 1;
-        self.flattened = Some((frame.key, frame.scale, pixels));
+        self.flattened = Some((content, frame.scale, pixels));
         Ok(())
     }
     /// B0205: start flattening the close layer of a reveal panel resting open, once per content
