@@ -181,8 +181,10 @@ struct Motion {
     curve: Curve,
     /// Waits at `from` until the first frame showing it is committed; that frame starts the clock.
     held: bool,
-    /// B0524: a committed frame has shown a pose past `from`.
-    moved: bool,
+    /// B0524/B0528: the latest clock time a committed frame was posed at. The motion has visibly moved
+    /// once a frame posed at least 0.75 refresh past `started` is committed (an extra still drawn a
+    /// few ms in does not count).
+    last_drawn: f64,
     /// When it was requested, and its committed frames (count, last, longest gap) for `Slide`.
     requested: f64,
     frames: u32,
@@ -302,7 +304,7 @@ impl Animations {
                     duration: 0.001,
                     curve,
                     held: false,
-                    moved: false,
+                    last_drawn: f64::NEG_INFINITY,
                     requested: now,
                     frames: 0,
                     last_frame: now,
@@ -351,7 +353,7 @@ impl Animations {
             motion.started = now;
         }
         let motion = self.states.get_mut(id)?;
-        motion.moved |= drawn > motion.started;
+        motion.last_drawn = motion.last_drawn.max(drawn);
         if motion.from == motion.to || motion.frames == u32::MAX {
             return None;
         }
@@ -439,7 +441,7 @@ impl Animations {
                 duration,
                 curve,
                 held: hold && !reduced && current != target,
-                moved: false,
+                last_drawn: f64::NEG_INFINITY,
                 requested: now,
                 frames: 0,
                 last_frame: now,
@@ -453,11 +455,12 @@ impl Animations {
     }
     /// B0524: the first pose past `from` shows at most about one refresh of the curve, however late
     /// it is drawn after the clock started (extra still commits, a late callback): drawn more than
-    /// 1.25 refresh in, before any moved frame, the clock moves to one refresh before `now`.
+    /// 1.25 refresh in, before any committed frame posed 0.75 refresh into the motion, the clock moves
+    /// to one refresh before `now`.
     pub fn bound_first_move(&mut self, id: &str, now: f64, refresh: f64) {
         if let Some(m) = self.states.get_mut(id).filter(|m| {
             !m.held
-                && !m.moved
+                && m.last_drawn - m.started < 0.75 * refresh
                 && m.from != m.to
                 && m.duration > INSTANT
                 && now - m.started < m.duration
@@ -557,6 +560,20 @@ mod tests {
         a.bound_first_move("panel", 1.05, refresh);
         let after = a.value("panel", 1.05).unwrap().0;
         assert!((after - expect(1.05 - (1.0143 - refresh))).abs() < 1e-5);
+        // B0528: an extra still posed 5 ms in (an out-of-pace draw) keeps the bound armed.
+        let mut a = Animations::default();
+        closing(&mut a);
+        a.committed("panel", 1.005, 1.006);
+        a.bound_first_move("panel", 1.0153, refresh);
+        let armed = a.value("panel", 1.0153).unwrap().0;
+        assert!((armed - expect(refresh)).abs() < 1e-5, "{armed}");
+        // A frame posed 7 ms in (past 0.75 refresh) is the first move: later ones keep the clock.
+        let mut a = Animations::default();
+        closing(&mut a);
+        a.committed("panel", 1.007, 1.008);
+        a.bound_first_move("panel", 1.0153, refresh);
+        let kept = a.value("panel", 1.0153).unwrap().0;
+        assert!((kept - expect(0.0153)).abs() < 1e-5, "{kept}");
         // A motion that already ended (reduced motion starts finished) is never rebased.
         a.bound_first_move("panel", 9., refresh);
         assert_eq!(a.value("panel", 9.), Some((0., false)));

@@ -1447,6 +1447,12 @@ impl App {
             self.release_panel();
             return;
         }
+        // B0528: closing a panel that is already closing (or was never opened) is a no-op. A second
+        // close (the view's own close after the host's, a pointer leave) re-sent its visibility, so the
+        // panel redrew out of pace one frame into its close and the first move landed a refresh late.
+        if !self.panel.target {
+            return;
+        }
         // Prepared native targets are created only when a docked drag starts;
         // closing the resident panel always retires that target and reservation.
         self.cancel_prepared_native();
