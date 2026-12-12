@@ -1477,8 +1477,9 @@ impl App {
         if self.panel.runtime.is_none() {
             return;
         }
-        if self.panel.windowed() {
-            return self.park_here(); // B0521: a window parks warm, like a docked close
+        // B0521: a window or a lifted group parks warm, like a docked close.
+        if self.panel.windowed() || self.panel.lifted() {
+            return self.park_here();
         }
         // A pearl has no edge to slide back to: it simply goes.
         if self.panel.detached() {

@@ -111,6 +111,17 @@ pub(crate) fn park(panel: &mut PanelState) {
         info.kind = Kind::Docked;
     }
 }
+/// B0521: the output a window docks back on: its own while that is live, else the one a fresh
+/// open would take (`preferred`), else any. `None`: no output, so it stays a window.
+pub(crate) fn dock_output<O: PartialEq + Clone>(
+    own: Option<&O>,
+    preferred: Option<&O>,
+    live: &[O],
+) -> Option<O> {
+    let is_live = |o: &&O| live.contains(o);
+    let chosen = own.filter(is_live).or(preferred.filter(is_live));
+    chosen.or(live.first()).cloned()
+}
 /// B0521: a slot goes with its output, except a window: the compositor moves a toplevel to
 /// another output, and its source and stores stay.
 pub(crate) fn goes_with_output(panel: &PanelState, on_output: bool) -> bool {
@@ -1016,6 +1027,29 @@ mod tests {
             "it heard the dock"
         );
         assert_eq!(desk.factories, 1);
+    }
+
+    /// Re-review: a window whose dock output is gone docks on a live one, or stays a window.
+    #[test]
+    fn a_window_docks_back_on_a_live_output() {
+        let live = ["A", "B"];
+        assert_eq!(
+            dock_output(Some(&"B"), Some(&"A"), &live),
+            Some("B"),
+            "its own"
+        );
+        assert_eq!(
+            dock_output(Some(&"gone"), Some(&"B"), &live),
+            Some("B"),
+            "the one a fresh open takes"
+        );
+        assert_eq!(dock_output(Some(&"gone"), Some(&"gone"), &live), Some("A"));
+        assert_eq!(dock_output(None, None, &live), Some("A"));
+        assert_eq!(
+            dock_output(Some(&"gone"), None, &[]),
+            None,
+            "it stays a window"
+        );
     }
 
     /// Review 4: a window stays when the output it was docked on goes.

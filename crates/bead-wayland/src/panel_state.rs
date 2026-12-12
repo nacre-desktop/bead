@@ -86,6 +86,10 @@ impl PanelState {
     pub(super) fn windowed(&self) -> bool {
         (self.pearl).is_some_and(|info| info.kind == pearls::Kind::Window)
     }
+    /// B0521: a docked group a Super-drag lifted.
+    pub(super) fn lifted(&self) -> bool {
+        (self.pearl).is_some_and(|info| info.kind == pearls::Kind::Lifted)
+    }
     /// B0521: an app's live group, in any form (a layer on its way out is not one).
     pub(super) fn grouped(&self) -> bool {
         use pearls::Kind::{Docked, Lifted, Window};

@@ -3432,6 +3432,12 @@ impl App {
     /// Window to docked. The same state docks: its toplevel stays until the layer's first frame
     /// is committed (the pearl dock's cover), then goes in that flush.
     fn dock_here(&mut self, style: FormStyle) -> Result<(), String> {
+        // Its dock output may be gone (a monitor that came back is a new output).
+        let live: Vec<_> = self.output.outputs().collect();
+        let preferred = self.invocation_output(None);
+        let preferred = live.iter().find(|o| Some(self.output_id(o)) == preferred);
+        let output = groups::dock_output(self.panel.output.as_ref(), preferred, &live);
+        self.panel.output = Some(output.ok_or("panel output not available")?);
         self.set_kind(Kind::Docked);
         let (cover, kept) = self.surfaces.drain(..).partition(|s| s.companion);
         self.surfaces = kept;
@@ -3478,6 +3484,12 @@ impl App {
     /// A window's close request, Ctrl+W or `bead.panel close`: the group parks warm, as a closed
     /// docked panel does. It never ends the process.
     pub(super) fn park_here(&mut self) {
+        // A lifted group closed mid-drag: the drag ends with it, as a closed pearl's does.
+        let id = self.panel.pearl.map(|info| info.id);
+        if (self.gesture.as_ref()).is_some_and(|g| g.lifted.is_some() && g.lifted == id) {
+            self.gesture = None;
+            self.end_guides();
+        }
         // Before it parks: a source parked in its window look would reopen docked in it.
         if self.panel.windowed() {
             self.panel_ui(UiEvent::PanelDetached(false));
