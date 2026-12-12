@@ -133,11 +133,22 @@ pub(crate) enum Restore {
 }
 pub(crate) fn restore_as(spec: Option<&PanelSpec>) -> Restore {
     match spec {
-        Some(spec) if spec.window.is_some() => Restore::Window,
+        // Only an app's view has a window form (as `bead.panel window` requires).
+        Some(spec) if spec.window.is_some() && spec.app.is_some() => Restore::Window,
         Some(spec) if spec.app.is_none() => Restore::Pearl,
         _ => Restore::Skip,
     }
 }
+/// B0533: outputs are announced one by one at start, so a window waits for its own output and
+/// takes another only once the start has `settled` (`RESTORE_SETTLE`). A pearl always waits.
+pub(crate) fn restores_now(restore: Restore, own: bool, any: bool, settled: bool) -> bool {
+    match restore {
+        Restore::Window => own || (settled && any),
+        Restore::Pearl => own,
+        Restore::Skip => true,
+    }
+}
+pub(crate) const RESTORE_SETTLE: Duration = Duration::from_secs(1);
 /// B0533: an open window form is remembered; a docked or closed group is not.
 pub(crate) fn remembered(panel: &PanelState) -> bool {
     panel.windowed() && panel.target && panel.runtime.is_some()
@@ -1126,6 +1137,29 @@ mod tests {
             assert!(remembered(desk.panel(view).unwrap()));
         }
         assert_eq!(outputs, ["B", "A", "A"], "its own output, or the fallback");
+        // Two monitors, A announced first: a window of B waits for B, then lands on it.
+        let only_a = ["A".to_owned()];
+        let waits = |live: &[String], settled| {
+            let own = live.iter().any(|o| o == "B");
+            restores_now(Restore::Window, own, !live.is_empty(), settled)
+        };
+        assert!(!waits(&only_a, false), "B is not announced yet");
+        assert!(waits(&live, false), "B arrived");
+        let b = "B".to_owned();
+        assert_eq!(dock_output(Some(&b), live.first(), &live), Some(b));
+        assert!(
+            waits(&only_a, true),
+            "B never came: the fallback, once the start settled"
+        );
+        assert!(!waits(&[], true), "no output at all");
+        assert!(
+            !restores_now(Restore::Pearl, false, true, true),
+            "a pearl waits for its own"
+        );
+        // A view without an app never takes the window path, whatever its spec says.
+        let mut popout = spec(POPOUT);
+        popout.window = spec("control").window;
+        assert_eq!(restore_as(Some(&popout)), Restore::Pearl);
         // Docked panels are never remembered or restored.
         desk.form("dock", "control", FormStyle::Slide).unwrap();
         assert!(!remembered(desk.panel("control").unwrap()));

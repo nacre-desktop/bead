@@ -2542,6 +2542,18 @@ impl App {
         if let Some(path) = self.options.pearls.as_ref().and_then(|p| p.store.clone()) {
             self.pending_pearls = pearl::Layout::load(&path).windows;
         }
+        if self.pending_pearls.is_empty() {
+            return;
+        }
+        // B0533: a window whose output never came back takes another once the start settled.
+        let timer = Timer::from_duration(groups::RESTORE_SETTLE);
+        let armed = self.loop_handle.insert_source(timer, |_, _, app| {
+            app.restore_pearls();
+            TimeoutAction::Drop
+        });
+        if let Err(error) = armed {
+            eprintln!("PEARL_RESTORE_ERROR {error}");
+        }
     }
     /// Open the remembered pearls of every output that is now ready.
     pub(super) fn restore_pearls(&mut self) {
@@ -2550,18 +2562,20 @@ impl App {
         }
         let ready: Vec<String> = self.monitors().into_iter().map(|m| m.name).collect();
         let pearls = self.pearls_on();
+        let settled = self.started.elapsed() >= groups::RESTORE_SETTLE;
         let restore = |app: &App, view: &str| {
             let panels = app.options.panels.as_ref();
             groups::restore_as(panels.and_then(|p| Some(p.resolve(Some(view)).ok()?.1)))
         };
-        // B0533: a window comes back on any output (the compositor places it); a pearl waits
-        // for its own, and for pearls to be on.
+        // B0533: a window waits for its own output until the start has settled (the compositor
+        // places it, but it docks back there); a pearl waits for its own, and for pearls on.
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_pearls)
             .into_iter()
-            .partition(|e| match restore(self, &e.kind) {
-                Restore::Window => !ready.is_empty(),
-                Restore::Pearl => pearls && ready.contains(&e.origin),
-                Restore::Skip => true,
+            .partition(|e| {
+                let own = ready.contains(&e.origin);
+                let restore = restore(self, &e.kind);
+                (pearls || restore != Restore::Pearl)
+                    && groups::restores_now(restore, own, !ready.is_empty(), settled)
             });
         self.pending_pearls = later;
         for entry in now {
