@@ -2756,13 +2756,13 @@ impl App {
                     let origin = surface_at();
                     self.edge.pose_tab(
                         &mut self.panel.tab,
+                        &mut self.panel.handover,
                         body,
                         progress,
                         origin,
                         (dx, dy),
                         self.panel.target,
                         s.scale120,
-                        self.options.edge_art.as_ref(),
                     );
                 }
             }
@@ -4266,7 +4266,9 @@ impl App {
             && self.surfaces[index].companion
             && self.surfaces[index].frames > previous_frames
         {
-            self.lip_tab_handover();
+            // A scene without motion is at rest from its first frame (B0517).
+            let still = (self.panel.companion.as_ref()).is_some_and(|c| c.0.motion.is_none());
+            self.lip_tab_handover(layer_motion_sampled_progress.or(still.then_some(1.)));
         }
         if result.is_ok()
             && self.surfaces[index].companion
@@ -4397,7 +4399,8 @@ impl App {
                 _ => &self.scene,
             };
             let id = scene.motion.as_ref().map_or("-", |m| m.id.as_str());
-            let tab = self.panel.tab.as_ref().filter(|_| s.companion);
+            let tab =
+                (self.panel.tab.as_ref()).filter(|_| s.companion && self.panel.handover.shown);
             let kind = if s.companion { "companion" } else { "panel" };
             super::overlay::panel_geom(
                 true,

@@ -3177,6 +3177,7 @@ mod swap_tests {
         p.reserved_pearl_id = Some(n as u32);
         (p.prewarm_attempted, p.promotion_pending) = (odd, odd);
         p.hover_opened = Some(n.to_string());
+        p.handover.moved = Some(odd);
         p.body_hovered = odd;
         if odd {
             let curve = bead_core::animation::Curve::EaseOut;
@@ -3239,6 +3240,7 @@ mod swap_tests {
             prewarm_attempted,
             promotion_pending,
             hover_opened,
+            handover,
             exit,
             body_hovered,
         } = p;
@@ -3280,6 +3282,7 @@ mod swap_tests {
             format!("{prewarm_attempted}"),
             format!("{promotion_pending}"),
             format!("{hover_opened:?}"),
+            format!("{handover:?}"),
             format!("{}", exit.deadline().is_some()),
             format!("{body_hovered}"),
         ];

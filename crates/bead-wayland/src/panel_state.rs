@@ -61,6 +61,8 @@ pub(super) struct PanelState {
     pub(super) promotion_pending: bool,
     /// The panel's lip tab: a subsurface of this panel, so it travels with it.
     pub(super) tab: Option<edges::LipTab>,
+    /// B0517: the lip's hand-over to that tab, and whether this open has committed and moved.
+    pub(super) handover: edges::Handover,
     /// The lip that opened this panel by hover (a click-opened panel stays open).
     pub(super) hover_opened: Option<String>,
     /// The hover-opened panel's exit grace (lip, body and focus).
@@ -126,6 +128,7 @@ impl PanelState {
             prewarm_attempted: false,
             promotion_pending: false,
             tab: None,
+            handover: Default::default(),
             hover_opened: None,
             exit: Default::default(),
             body_hovered: false,

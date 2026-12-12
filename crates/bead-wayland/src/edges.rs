@@ -272,8 +272,8 @@ impl Drop for Tip {
 }
 /// The lip riding its open panel as that panel's tab (B0279): a subsurface of the panel surface.
 /// Its position is applied with the parent's commit, so it moves in the same frame as the panel's
-/// pose; its content (hover, attach morph) commits desynchronised. The edge lip surface draws
-/// nothing while this exists.
+/// pose; its content (hover, attach morph) commits desynchronised, right after the panel frame it
+/// belongs to (B0517: `Handover`).
 pub(super) struct LipTab {
     key: String,
     lip: Lip,
@@ -291,8 +291,6 @@ pub(super) struct LipTab {
     attach: f32,
     active: bool,
     scale120: u32,
-    /// The edge lip clears right after the panel's first tab frame commits (never before).
-    handover: bool,
     /// The pointer is on the tab surface itself; the free strip's hover (which holds the panel) never glows it.
     hovered: bool,
 }
@@ -301,6 +299,48 @@ impl Drop for LipTab {
         self.viewport.destroy();
         self.role.destroy();
         self.surface.destroy();
+    }
+}
+/// B0517: a lip's hand-over to its panel's tab, apart from the Wayland objects. A draw's pose says
+/// whether its frame carries the tab; only that frame's commit makes it so (a draw that returns
+/// before committing changes nothing), and the lip follows in the same dispatch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Handover {
+    /// Since the open request: None before the panel's first committed frame, then whether one has
+    /// moved past progress 0. The free pill is held until then; the 16 ms open kick runs only before.
+    pub(super) moved: Option<bool>,
+    /// The last pose carries the tab; the tab has a buffer.
+    want: bool,
+    pub(super) shown: bool,
+}
+impl Handover {
+    /// The panel's open request.
+    pub(super) fn request(&mut self) {
+        self.moved = None;
+    }
+    /// A draw posed the tab at `progress`. A lip another process draws (`tab_lips`, B0309) has no
+    /// pill here to hold, so its tab shows from the first frame.
+    fn pose(&mut self, progress: f32, foreign: bool) {
+        self.want = tab_shows(progress) || foreign;
+    }
+    /// A panel frame committed at `progress` (None: not posed, a prepared first frame): the tab takes
+    /// the pose. True when the lip redraws now: the tab came or went, or the body first moved (which
+    /// releases the pill even when no tab ever shows).
+    fn commit(&mut self, progress: Option<f32>) -> bool {
+        let moved = progress.is_some_and(tab_shows);
+        let first = moved && self.moved != Some(true);
+        self.moved = Some(moved || self.moved == Some(true));
+        let flipped = self.want != self.shown;
+        self.shown = self.want;
+        flipped || first
+    }
+    /// No committed frame has moved since the open request.
+    fn held(&self) -> bool {
+        self.moved != Some(true)
+    }
+    /// No frame has committed since the open request.
+    pub(super) fn fresh(&self) -> bool {
+        self.moved.is_none()
     }
 }
 /// The host art of a bar-hosted lip (B0304): a subsurface of that output's bar surface at the lip's
@@ -469,6 +509,15 @@ fn present_art(
 fn lip_docked(active: bool, attached: bool, docked_elsewhere: bool) -> bool {
     active || attached || docked_elsewhere
 }
+/// B0517: a panel frame carries the tab only past progress 0: the tab appears with the body's first
+/// move and goes with its last.
+fn tab_shows(progress: f32) -> bool {
+    progress > 0.
+}
+/// B0517: the free lip counts as active (no pill) once its panel is open and no longer holds it.
+fn free_active(open: bool, held: bool) -> bool {
+    open && !held
+}
 /// The free lip's art. While its panel is open (it rides it as the tab, or another process draws
 /// the tab), its rest box is drawn as an active lip
 /// at rest (`attach` 0, never hovered or charging): the host's frame material, no pill, so a hole
@@ -538,8 +587,9 @@ pub(super) struct EdgeState {
     tab_outcome: String,
 }
 impl PanelState {
+    /// The lip's tab is docked on this panel and showing (B0517: not on a progress-0 frame).
     fn attached(&self, key: &str) -> bool {
-        self.tab.as_ref().is_some_and(|tab| tab.key == key)
+        self.handover.shown && self.tab.as_ref().is_some_and(|tab| tab.key == key)
     }
 }
 impl EdgeState {
@@ -579,18 +629,19 @@ impl EdgeState {
         self.tip_epoch == epoch
     }
     /// Pose the tab for this panel frame, before the parent commits: `body` is the panel body as
-    /// drawn (surface coordinates), `origin` the panel surface's output position.
+    /// drawn (surface coordinates), `origin` the panel surface's output position. Its buffer
+    /// follows in `lip_tab_handover`, once the frame committed.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pose_tab(
         &self,
         slot: &mut Option<LipTab>,
+        handover: &mut Handover,
         body: Rect,
         progress: f32,
         origin: (i32, i32),
         slide: (f32, f32),
         active: bool,
         scale120: u32,
-        art: Option<&EdgeArt>,
     ) {
         let Some(tab) = slot.as_mut() else {
             return;
@@ -602,7 +653,7 @@ impl EdgeState {
         tab.attach = progress.clamp(0., 1.);
         tab.active = active;
         tab.scale120 = scale120;
-        self.draw_tab(slot, art);
+        handover.pose(progress, self.chrome.tab_lips.contains(&tab.lip));
     }
     fn draw_tab(&self, slot: &mut Option<LipTab>, art: Option<&EdgeArt>) {
         let Some(tab) = slot.as_ref() else {
@@ -1233,6 +1284,26 @@ impl App {
     fn lip_attached(&self, k: &str) -> bool {
         self.docked_panels().any(|panel| panel.attached(k))
     }
+    /// B0517: an open local panel here will dock this lip as its tab (`panel_lip`'s pick, by the
+    /// view's motion edge, known from the open request) and has not committed a moved frame yet.
+    fn lip_held(&self, output: &wl_output::WlOutput, lip: &Lip) -> bool {
+        self.docked_panels().any(|panel| {
+            let edge = |scene: &Scene| scene.motion.as_ref().map(|m| m.edge);
+            let edge = (panel.spec.as_ref().and_then(|spec| edge(&spec.fallback))).or_else(|| {
+                panel
+                    .companion
+                    .as_ref()
+                    .and_then(|(scene, _, _)| edge(scene))
+            });
+            panel.target
+                && panel.handover.held()
+                && !panel.detached()
+                && panel.output.as_ref() == Some(output)
+                && (panel.name.as_deref().zip(edge))
+                    .and_then(|(name, edge)| self.edge.chrome.tab_lip_for(name, edge))
+                    .is_some_and(|tab_lip| tab_lip.id == lip.id)
+        })
+    }
     fn lip_progress(&self, key: &str) -> f32 {
         self.edge.progress(key)
     }
@@ -1334,27 +1405,46 @@ impl App {
             attach: 0.,
             active: true,
             scale120: 120,
-            handover: true,
             hovered: false,
         });
     }
-    /// After the panel frame committed: the edge lip clears, so a refresh that catches only one of
-    /// the two commits shows the lip twice at the same place, never nowhere.
-    pub(super) fn lip_tab_handover(&mut self) {
-        if let Some(tab) = self
-            .panel
-            .tab
-            .as_mut()
-            .filter(|tab| tab.handover && tab.drawn.is_some())
+    /// After a panel frame committed at `progress` (B0517): the tab takes the state that frame posed,
+    /// and the lips that open this panel redraw in the same dispatch when it came or went or the
+    /// body first moved. The pill goes with the body's first move and comes back with its last.
+    pub(super) fn lip_tab_handover(&mut self, progress: Option<f32>) {
+        let redraw = self.panel.handover.commit(progress);
+        if self.panel.handover.shown {
+            self.edge
+                .draw_tab(&mut self.panel.tab, self.options.edge_art.as_ref());
+        } else if let Some(tab) = self.panel.tab.as_mut()
+            && tab.drawn.take().is_some()
         {
-            tab.handover = false;
-            let key = tab.key.clone();
-            self.redraw_lip(&key);
+            tab.buffer = None;
+            tab.surface.attach(None, 0, 0);
+            tab.surface.commit();
+        }
+        // A pearl or guide redraws no lips: it would draw them without the resident's tab (B0297).
+        let (true, false, Some(name), Some(output)) = (
+            redraw,
+            self.panel.detached(),
+            &self.panel.name,
+            &self.panel.output,
+        ) else {
+            return;
+        };
+        let output = self.output_id(output);
+        let keys: Vec<_> = (self.edge.chrome.lips.iter())
+            .filter(|lip| lip.opens == *name)
+            .map(|lip| key(&output, &lip.id))
+            .collect();
+        for k in keys {
+            self.redraw_lip(&k);
         }
     }
     /// The panel surface unmaps or goes: the edge lip takes over first, then the tab goes.
     pub(super) fn lip_tab_detach(&mut self) {
         if let Some(tab) = self.panel.tab.take() {
+            (self.panel.handover.want, self.panel.handover.shown) = (false, false);
             let key = tab.key.clone();
             drop(tab);
             if let (Some(control), Some((output, id))) =
@@ -1616,7 +1706,7 @@ impl App {
     fn free_lip_state(&self, output: &wl_output::WlOutput, k: &str, lip: &Lip) -> LipState {
         LipState {
             progress: self.lip_progress(k),
-            active: self.lip_active(output, lip),
+            active: free_active(self.lip_active(output, lip), self.lip_held(output, lip)),
             attach: 0.,
             hovered: self.edge.hovered.as_deref() == Some(k),
         }
@@ -3270,6 +3360,71 @@ mod tests {
         });
         assert!(free_lip_art(true, Some(&art), &lip, (10, 144), state).is_some());
         assert!(free_lip_art(false, Some(&art), &lip, (10, 144), state).is_none());
+    }
+    #[test]
+    fn the_lip_hands_over_to_its_tab_with_the_body_first_move_and_back_with_its_last() {
+        // Draws of a lip-docked panel: (panel open, body progress, the draw commits). A draw poses the
+        // tab (`pose_tab`); only a committed one runs `lip_tab_handover`, whose redraw request moves
+        // the lip in the same dispatch. An open or close request also redraws the lips.
+        let draws = [
+            (true, None, true), // a prepared first frame: committed, not posed
+            (true, Some(0.), true),
+            (true, Some(0.01), false), // returns before its commit
+            (true, Some(0.02), true),
+            (true, Some(0.6), true),
+            (false, Some(0.4), true), // a close cut short by a reopen
+            (true, Some(0.5), true),
+            (false, Some(0.03), true),
+            (false, Some(0.), false),
+            (false, Some(0.), true),
+        ];
+        let lip = |h: &Handover, open| !lip_docked(free_active(open, h.held()), h.shown, false);
+        let (mut h, mut was_open, mut pill) = (Handover::default(), false, true);
+        let mut log = Vec::new();
+        for (open, p, commits) in draws {
+            if open != was_open {
+                if open {
+                    h.request();
+                }
+                (was_open, pill) = (open, lip(&h, open));
+                assert!(pill != h.shown, "request: pill {pill}, tab {}", h.shown);
+            }
+            if let Some(p) = p {
+                h.pose(p, false);
+            }
+            if commits && h.commit(p) {
+                pill = lip(&h, open);
+            }
+            assert!(
+                pill != h.shown,
+                "{open} {p:?} {commits}: pill {pill}, tab {}",
+                h.shown
+            );
+            log.push(pill);
+        }
+        // The tab comes (and the pill goes) with the commit of the body's first move, past the
+        // uncommitted draw; the pill comes back with the close's progress-0 commit.
+        assert_eq!(log.iter().position(|pill| !pill), Some(3));
+        assert_eq!(log.iter().rposition(|pill| !pill), Some(8));
+    }
+    #[test]
+    fn a_lip_whose_tab_never_shows_rests_once_its_panel_moved() {
+        // `lip_tab_prepare` bailed, `posed_body` was None, or the scene docks on another edge.
+        let mut h = Handover::default();
+        h.request();
+        assert!(h.fresh() && h.held());
+        assert!(!h.commit(None), "a prepared first frame does not move");
+        assert!(
+            !h.fresh() && h.held(),
+            "the open kick stops; the pill holds"
+        );
+        assert!(!h.commit(Some(0.)));
+        assert!(h.commit(Some(0.05)), "the first move redraws the lip");
+        assert!(!h.held() && !h.shown);
+        assert!(lip_docked(free_active(true, h.held()), h.shown, false));
+        assert!(!h.commit(Some(0.3)), "once per open");
+        h.request();
+        assert!(h.fresh() && h.held(), "a new open holds again");
     }
     #[test]
     fn bar_cue_is_off_while_the_tab_is_attached() {

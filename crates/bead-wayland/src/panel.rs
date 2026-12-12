@@ -14,6 +14,16 @@ fn panel_surface_missing_for_open(
 ) -> bool {
     open && !mapped_companions.any(|mapped| mapped)
 }
+/// B0517 (B0515): the 16 ms open kick redraws a panel surface only while this open has committed no
+/// frame (`fresh`). One that has keeps its pending frame callback: the recommit dropped it for a
+/// frame with no change.
+fn open_kick(companion: bool, fresh: bool, callbacks: &mut policy::Callbacks) -> bool {
+    let kick = companion && fresh;
+    if kick {
+        callbacks.invalidate();
+    }
+    kick
+}
 /// B0392: only with a warm budget may a closed docked panel's worker leave before its keep-alive
 /// (to park); retained panels, pearls and app mode keep today's lifetimes.
 fn parks_early(budget: usize, closed: bool, pearl: bool, app_mode: bool, retained: bool) -> bool {
@@ -843,6 +853,7 @@ impl App {
         }
         self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
         self.panel.target = open;
+        self.panel.handover.request();
         self.panel.frame_until = None;
         self.panel.slide_reported = None;
         self.panel.open = open.then(|| protocols::PanelOpen {
@@ -1142,15 +1153,13 @@ impl App {
                 Timer::from_duration(Duration::from_millis(16)),
                 move |_, _, app| {
                     app.with_epoch(frame_epoch, |app| {
-                        let indices: Vec<_> = app
-                            .surfaces
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| s.companion)
-                            .map(|(i, _)| i)
+                        let fresh = app.panel.handover.fresh();
+                        let indices: Vec<_> = (app.surfaces.iter_mut().enumerate())
+                            .filter_map(|(i, s)| {
+                                open_kick(s.companion, fresh, &mut s.callbacks).then_some(i)
+                            })
                             .collect();
                         for i in indices {
-                            app.surfaces[i].callbacks.invalidate();
                             app.draw(i, &kick);
                         }
                     });
@@ -2135,5 +2144,22 @@ mod placement_tests {
         assert!(panel_surface_missing_for_open(true, [].into_iter()));
         assert!(!panel_surface_missing_for_open(true, [true].into_iter()));
         assert!(!panel_surface_missing_for_open(false, [false].into_iter()));
+    }
+    #[test]
+    fn the_open_kick_skips_a_panel_that_already_drew_this_open() {
+        let mut callbacks = policy::Callbacks::default();
+        callbacks.request();
+        assert!(!open_kick(true, false, &mut callbacks));
+        assert!(
+            callbacks.pending,
+            "a panel that drew this open keeps its pending frame callback"
+        );
+        assert!(!open_kick(false, true, &mut callbacks));
+        assert!(callbacks.pending);
+        assert!(
+            open_kick(true, true, &mut callbacks),
+            "a panel that has not drawn this open is unstuck"
+        );
+        assert!(!callbacks.pending);
     }
 }
