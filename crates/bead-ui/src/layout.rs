@@ -131,6 +131,7 @@ pub const PROPERTIES: &[&str] = &[
     "scroll",
     "scroll_steps",
     "overscan",
+    "scoped",
     "ready",
     "axis",
     "on_settle",
@@ -1511,7 +1512,12 @@ impl ViewSpec {
             if !(0. ..=256.).contains(&fillet) || (fillet > 0. && !p.contains_key("join_edge")) {
                 return Err(source.error("fillet needs 0..256 and a join_edge"));
             }
-            let child_scope = if p.contains_key("id") && raw.kind != Widget::Group {
+            if raw.kind != Widget::Scroll && p.contains_key("scoped") {
+                return Err(source.error("scoped needs a Scroll"));
+            }
+            // B0526: `scoped=false` on a Scroll adds no id segment for its children.
+            let scoped = boolean(p, "scoped", true, source)?;
+            let child_scope = if scoped && p.contains_key("id") && raw.kind != Widget::Group {
                 format!("{id}.")
             } else {
                 scope.clone()

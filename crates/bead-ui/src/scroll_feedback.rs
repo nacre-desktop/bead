@@ -228,8 +228,8 @@ impl Session {
         ));
     }
     /// Scroll keys target the focused viewport, or the pointer viewport with no focus.
-    /// Editing inputs retain their own cursor navigation. These keys are vertical, so they
-    /// skip `axis="x"` viewports for the nearest y one (B0419 U5a).
+    /// Editing inputs retain their own cursor navigation. Left/right move the nearest `axis="x"`
+    /// viewport by a line (B0526); the other keys skip those for the nearest y one (B0419 U5a).
     pub fn scroll_key(
         &mut self,
         command: &str,
@@ -247,6 +247,15 @@ impl Session {
                 _ => Ok(None),
             };
         }
+        let x = matches!(command, "left" | "right");
+        if x && (self.focused_input().is_some() || self.focused_range()) {
+            let key = if command == "left" {
+                crate::input::EditKey::Left
+            } else {
+                crate::input::EditKey::Right
+            };
+            return self.edit_key(key, shift);
+        }
         let focused = match self.stores.get("bead.focused") {
             Some(Value::Text(id)) if !id.is_empty() => Some(id.as_str()),
             _ => None,
@@ -257,7 +266,7 @@ impl Session {
             if let Some(node) = self
                 .current_nodes
                 .iter()
-                .find(|n| n.scrollable && !n.scroll_horizontal && n.id == id)
+                .find(|n| n.scrollable && n.scroll_horizontal == x && n.id == id)
             {
                 focused_region = Some(node);
                 break;
@@ -270,11 +279,11 @@ impl Session {
                 .and_then(|l| l.parent.as_deref());
         }
         let node = focused_region.or_else(|| {
-            pointer.and_then(|(x, y)| {
+            pointer.and_then(|(px, py)| {
                 self.current_nodes
                     .iter()
                     .rev()
-                    .find(|n| n.scrollable && !n.scroll_horizontal && n.contains(x, y))
+                    .find(|n| n.scrollable && n.scroll_horizontal == x && n.contains(px, py))
             })
         });
         let Some(node) = node else { return Ok(None) };
@@ -296,8 +305,8 @@ impl Session {
         let target = match command {
             "home" => 0.,
             "end" => limit,
-            "up" => base - line,
-            "down" => base + line,
+            "up" | "left" => base - line,
+            "down" | "right" => base + line,
             "page-up" => base - page,
             "page-down" => base + page,
             _ => return Ok(None),

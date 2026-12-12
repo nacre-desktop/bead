@@ -779,12 +779,12 @@ fn scroll_center(s: &Session, suffix: &str) -> (f32, f32) {
     (bounds.x + bounds.w / 2., bounds.y + bounds.h / 2.)
 }
 
-/// The `outer` and `inner` scroll limits of `main` (the markup after `return`).
-fn scroll_limits(main: &str) -> (Option<f64>, Option<f64>) {
+/// A fixture whose view is `main` (the markup after `return`).
+fn markup_fixture(main: &str) -> Fixture {
     let f = fixture();
     fs::write(
         f.0.join("ui/behavior.luau"),
-        r#"return {stores={query="",scroll=0,inner=0,selected=""},actions={},computed={}}"#,
+        r#"return {stores={query="ab",scroll=0,inner=0,selected=""},actions={select=function()end},computed={}}"#,
     )
     .unwrap();
     fs::write(
@@ -792,6 +792,12 @@ fn scroll_limits(main: &str) -> (Option<f64>, Option<f64>) {
         format!("local ui=require(\"bead.ui\")\nreturn {main}"),
     )
     .unwrap();
+    f
+}
+
+/// The `outer` and `inner` scroll limits of `main`.
+fn scroll_limits(main: &str) -> (Option<f64>, Option<f64>) {
+    let f = markup_fixture(main);
     let s = session(&f);
     let limit = |suffix: &str| {
         s.current_nodes
@@ -800,6 +806,121 @@ fn scroll_limits(main: &str) -> (Option<f64>, Option<f64>) {
             .and_then(|n| n.scroll_limit)
     };
     (limit("outer"), limit("inner"))
+}
+
+/// The `scroll` and `inner` stores.
+fn offsets(s: &Session) -> [Option<&Value>; 2] {
+    [s.stores.get("scroll"), s.stores.get("inner")]
+}
+
+const STAGE: &str = r#"ui.Panel{id="view",width=220,height=150,
+ ui.Scroll{id="stage",scoped=false,width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Column{width=200,shrink=0,
+   ui.Box{id="pad",width=180,height=200,shrink=0},
+   ui.TextInput{id="search",text=ui.bind("query"),width=180,height=40,shrink=0}}}"#;
+
+#[test]
+fn unscoped_scroll_keeps_its_childrens_ids_and_a_host_focus_shows_its_target() {
+    // B0526: `scoped=false` adds no `stage` segment, so a host's full id still names the input.
+    let f = markup_fixture(&format!("{STAGE}}}"));
+    let mut s = session(&f);
+    let ids: Vec<_> = s.current_nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"view.search") && ids.contains(&"view.stage"));
+    let focus = BTreeMap::from([("bead.focused".into(), Value::Text("view.search".into()))]);
+    let scene = s.update_model(focus).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(
+        s.stores.get("bead.focused"),
+        Some(&Value::Text("view.search".into()))
+    );
+    // The input sits at 200..240 of a 90 px viewport: the host's focus scrolls it in by 150.
+    assert_eq!(s.stores.get("scroll"), Some(&Value::Number(150.)));
+    for (main, message) in [
+        (
+            format!(r#"{STAGE},ui.Box{{id="search",width=10,height=10}}}}"#),
+            "duplicate or too long view id view.search",
+        ),
+        (
+            r#"ui.Panel{id="view",ui.Box{id="box",scoped=false}}"#.to_owned(),
+            "scoped needs a Scroll",
+        ),
+    ] {
+        let f = markup_fixture(&main);
+        let mut s = f.session();
+        s.entry = "ui/main.luau".into();
+        let Err(error) = s.reload() else {
+            panic!("no error: {message}");
+        };
+        assert!(error.file.ends_with("ui/main.luau") && error.line >= 2);
+        assert!(error.message.contains(message), "{}", error.message);
+    }
+}
+
+#[test]
+fn tab_scrolls_every_ancestor_scroll_the_least_that_shows_the_focus() {
+    // B0526. Outer viewport 0..90 over a 190 px page; inner viewport 30..130 over 330 px rows.
+    let f = markup_fixture(
+        r#"ui.Panel{id="view",width=220,height=150,
+ ui.Scroll{id="outer",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Column{id="page",width=200,shrink=0,
+   ui.Button{id="top",text="t",width=100,height=30,shrink=0,on_activate=ui.action("select","a")},
+   ui.Scroll{id="inner",width=180,height=100,shrink=0,scroll=ui.bind("inner"),
+    ui.Column{id="rows",width=180,shrink=0,
+     ui.Box{id="pad",width=180,height=200,shrink=0},
+     ui.Button{id="deep",text="d",width=100,height=30,shrink=0,on_activate=ui.action("select","b")},
+     ui.Box{id="more",width=180,height=100,shrink=0}}},
+   ui.Box{id="tail",width=180,height=60,shrink=0}}}}"#,
+    );
+    let mut s = session(&f);
+    let (zero, n) = (Value::Number(0.), Value::Number);
+    for expected in [
+        // `top` is visible: no scroll.
+        [zero.clone(), zero.clone()],
+        // `deep` (200..230 of the rows) ends at the inner viewport's end, then at the outer's.
+        [n(40.), n(130.)],
+        // Back to `top`: only the outer Scroll has to move.
+        [zero.clone(), n(130.)],
+    ] {
+        let scene = s.focus_next(false).unwrap().unwrap();
+        s.commit(scene);
+        assert_eq!(offsets(&s), [Some(&expected[0]), Some(&expected[1])]);
+    }
+}
+
+#[test]
+fn a_horizontal_scroll_takes_x_wheel_deltas_and_arrow_keys_but_inputs_keep_theirs() {
+    let f = markup_fixture(
+        r#"ui.Panel{id="view",width=220,height=150,
+ ui.Scroll{id="strip",axis="x",width=200,height=60,scroll=ui.bind("scroll"),
+  ui.Row{width=600,height=60,shrink=0,
+   ui.Button{id="go",text="g",width=100,height=30,shrink=0,on_activate=ui.action("select","a")},
+   ui.TextInput{id="field",text=ui.bind("query"),width=100,height=30,shrink=0}}}}"#,
+    );
+    let mut s = session(&f);
+    // What a shift+wheel (or a tilt wheel) delivers: an x delta.
+    let scene = s.scroll(150., 20., 30., true).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(s.stores.get("scroll"), Some(&Value::Number(30.)));
+    let line = f64::from(s.scrollbar_config.line_step.max(1.));
+    // `go` starts 30 px before the viewport: focusing it scrolls back along x.
+    let scene = s.focus_id("view.strip.go").unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(s.stores.get("scroll"), Some(&Value::Number(0.)));
+    for (command, expected) in [("right", line), ("left", 0.)] {
+        let scene = s.scroll_key(command, false, None).unwrap().unwrap();
+        s.commit(scene);
+        s.keyboard_scroll.as_mut().unwrap().started =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let scene = s.update(BTreeMap::new()).unwrap().unwrap();
+        s.commit(scene);
+        assert_eq!(s.stores.get("scroll"), Some(&Value::Number(expected)));
+    }
+    let scene = s.focus_id("view.strip.field").unwrap().unwrap();
+    s.commit(scene);
+    let scene = s.scroll_key("left", false, None).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(s.stores.get("scroll"), Some(&Value::Number(0.)));
+    assert_eq!(s.editors["view.strip.field"].cursor, 1);
 }
 
 #[test]

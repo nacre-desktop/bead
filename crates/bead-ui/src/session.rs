@@ -1216,8 +1216,15 @@ impl Session {
     }
     fn update_model_inner(
         &mut self,
-        changes: BTreeMap<String, Value>,
+        mut changes: BTreeMap<String, Value>,
     ) -> Result<Option<Scene>, Diagnostic> {
+        // B0526: a host that moves the focus shows it, as Tab does.
+        if let Some(focused) = changes.get("bead.focused").cloned()
+            && let Value::Text(id) = &focused
+            && self.stores.get("bead.focused") != Some(&focused)
+        {
+            self.reveal(id, &mut changes);
+        }
         // An empty/unused model delta may be a wakeup for external data. Read
         // its projector before deciding there is no view change.
         if self.projector.is_none()

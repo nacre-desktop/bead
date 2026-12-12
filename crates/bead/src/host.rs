@@ -1554,13 +1554,7 @@ impl SceneSource for FolderView {
                     Some(scene) => scene,
                     None => self.session.graph_key("escape")?.flatten(),
                 },
-                "left" => self
-                    .session
-                    .edit_key(crate::ui::input::EditKey::Left, shift)?,
-                "right" => self
-                    .session
-                    .edit_key(crate::ui::input::EditKey::Right, shift)?,
-                "home" | "end" | "up" | "down" | "page-up" | "page-down" => {
+                "home" | "end" | "up" | "down" | "left" | "right" | "page-up" | "page-down" => {
                     self.session.scroll_key(&command, shift, self.pointer)?
                 }
                 _ => None,

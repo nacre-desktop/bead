@@ -851,7 +851,7 @@ mod plane_tests {
     fn a_detent_on_a_snap_viewport_moves_exactly_one_pitch() {
         let t0 = Instant::now();
         let list = [snap_view(false, 144., 800., 72.)];
-        let (horizontal, v, delta) = feel(&list, false, true, AT, 100.);
+        let (horizontal, v, delta) = feel(&list, false, false, true, AT, 100.);
         assert_eq!((horizontal, delta), (false, 72.), "one detent is one pitch");
         let mut first = wheel_motion(None, v, AT, delta, t0);
         assert_eq!(first.distance, 72.);
@@ -863,7 +863,7 @@ mod plane_tests {
         let mut motion: Option<Motion> = None;
         let moved: Vec<f64> = (0..4)
             .map(|_| {
-                let (_, v, delta) = feel(&list, false, true, AT, 12.5);
+                let (_, v, delta) = feel(&list, false, false, true, AT, 12.5);
                 let next = wheel_motion(motion.as_ref(), v, AT, delta, t0);
                 let distance = next.distance;
                 motion = Some(next);
@@ -927,9 +927,14 @@ mod plane_tests {
         let strip = snap_view(true, 0., 800., 72.);
         let page = |offset| snap_view(false, offset, 400., 0.);
         fn axis(views: &[Viewport], wheel: bool) -> (bool, Option<bool>, f64) {
-            let (horizontal, v, delta) = feel(views, false, wheel, AT, 100.);
+            let (horizontal, v, delta) = feel(views, false, false, wheel, AT, 100.);
             (horizontal, v.map(|v| v.horizontal), delta)
         }
+        // B0526: shift turns the wheel onto an x viewport (no snap needed), never a finger.
+        let plain = [page(0.), snap_view(true, 0., 800., 0.)];
+        let shifted = |wheel| feel(&plain, false, true, wheel, AT, 100.).0;
+        assert_eq!((shifted(true), shifted(false)), (true, false));
+        assert!(!feel(&plain[..1], false, true, true, AT, 100.).0);
         assert_eq!(
             axis(&[page(0.), strip.clone()], true),
             (false, Some(false), 100.)
@@ -1584,9 +1589,11 @@ fn contains(r: Rect, (x, y): (f32, f32)) -> bool {
 }
 /// B0419 U5a3: the axis, the innermost viewport along it and the distance of a content scroll at
 /// `at`. A wheel no y viewport can take moves an x `snap` Scroll; a detent there is one pitch.
+/// B0526: a wheel with `shift` held moves the x viewport under the pointer.
 fn feel(
     viewports: &[Viewport],
     horizontal: bool,
+    shift: bool,
     wheel: bool,
     at: (f32, f32),
     delta: f64,
@@ -1599,8 +1606,9 @@ fn feel(
         let o = f64::from(v.offset);
         (o + delta).clamp(0., v.limit.into()) != o
     };
-    let horizontal =
-        horizontal || (wheel && !under(false).any(takes) && under(true).any(|v| v.snap > 0.));
+    let horizontal = horizontal
+        || (wheel && shift && under(true).next().is_some())
+        || (wheel && !under(false).any(takes) && under(true).any(|v| v.snap > 0.));
     let v = under(horizontal).next();
     let delta = match v {
         Some(v) if wheel && v.snap > 0. => delta / WHEEL_STEP * f64::from(v.snap),
@@ -2179,7 +2187,14 @@ impl App {
         let content = regions.is_some_and(|regions| regions.iter().any(inside));
         let (delta, wheel) = movement(axis, content, source);
         let viewports = if content { viewports } else { Vec::new() };
-        let (horizontal, v, delta) = feel(&viewports, horizontal, wheel, point, delta);
+        let (horizontal, v, delta) = feel(
+            &viewports,
+            horizontal,
+            self.modifiers.shift,
+            wheel,
+            point,
+            delta,
+        );
         let pitch = v.map_or(0., |v| f64::from(v.snap));
         let key = (target.clone(), horizontal);
         if let Some(v) = v {
