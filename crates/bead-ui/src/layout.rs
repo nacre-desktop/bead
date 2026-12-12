@@ -1163,6 +1163,14 @@ impl ViewSpec {
                 },
                 ..Style::default()
             };
+            if raw.kind == Widget::Scroll {
+                // B0525: a Scroll's content stays out of every ancestor's scroll extent. `Clip`,
+                // unlike `Hidden`/`Scroll`, changes nothing else in layout.
+                style.overflow = taffy::Point {
+                    x: taffy::Overflow::Clip,
+                    y: taffy::Overflow::Clip,
+                };
+            }
             if let Some(direction) = p.get("direction") {
                 style.flex_direction = match direction.as_str() {
                     Some("row") => FlexDirection::Row,

@@ -779,6 +779,68 @@ fn scroll_center(s: &Session, suffix: &str) -> (f32, f32) {
     (bounds.x + bounds.w / 2., bounds.y + bounds.h / 2.)
 }
 
+/// The `outer` and `inner` scroll limits of `main` (the markup after `return`).
+fn scroll_limits(main: &str) -> (Option<f64>, Option<f64>) {
+    let f = fixture();
+    fs::write(
+        f.0.join("ui/behavior.luau"),
+        r#"return {stores={query="",scroll=0,inner=0,selected=""},actions={},computed={}}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        format!("local ui=require(\"bead.ui\")\nreturn {main}"),
+    )
+    .unwrap();
+    let s = session(&f);
+    let limit = |suffix: &str| {
+        s.current_nodes
+            .iter()
+            .find(|n| n.id.ends_with(suffix))
+            .and_then(|n| n.scroll_limit)
+    };
+    (limit("outer"), limit("inner"))
+}
+
+#[test]
+fn nested_scroll_content_stays_out_of_the_outer_limit() {
+    // B0525: the view overflows the outer Scroll by 48 px; the inner content is 6000 px.
+    assert_eq!(
+        scroll_limits(
+            r#"ui.Panel{id="panel",width=220,height=150,
+ ui.Scroll{id="outer",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Column{id="view",width=200,height=138,shrink=0,
+   ui.Scroll{id="inner",width=180,height=100,scroll=ui.bind("inner"),
+    ui.Box{id="tall",width=180,height=6000,shrink=0}}}}}"#
+        ),
+        (Some(48.), Some(5900.))
+    );
+    assert_eq!(
+        scroll_limits(
+            r#"ui.Panel{id="panel",width=220,height=150,
+ ui.Scroll{id="outer",axis="x",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Row{id="view",width=248,height=60,shrink=0,
+   ui.Scroll{id="inner",axis="x",width=100,height=40,scroll=ui.bind("inner"),
+    ui.Box{id="wide",width=6000,height=20,shrink=0}}}}}"#
+        ),
+        (Some(48.), Some(5900.))
+    );
+}
+
+#[test]
+fn plain_overflow_inside_a_scroll_still_extends_its_limit() {
+    assert_eq!(
+        scroll_limits(
+            r#"ui.Panel{id="panel",width=220,height=150,
+ ui.Scroll{id="outer",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Box{id="view",width=200,height=40,shrink=0,
+   ui.Box{id="tall",width=180,height=300,shrink=0}}}}"#
+        )
+        .0,
+        Some(210.)
+    );
+}
+
 #[test]
 fn empty_nested_scroll_falls_through_to_outer_scroll() {
     let (_f, mut s) =

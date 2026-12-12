@@ -29,6 +29,8 @@ ui.Scroll { id="scroll", width=300, height=200, scroll=ui.bind("offset"), child 
 
 Overflowing `Scroll` regions get a themed overlay scrollbar automatically. Use `scrollbar=false` to opt out (also accepted by the kit virtual list). Hosts can override the optional `tokens.scrollbar` geometry, palette roles, alpha, and idle/fade durations; see [the scrolling contract](../specs/0135-scrolling.md). PgUp/PgDn, Home/End, and Up/Down navigate the focused viewport or the viewport under the pointer; TextInput keeps its editing keys.
 
+A `Scroll` keeps its content's extent inside itself (B0525): an ancestor `Scroll`'s limit counts a nested `Scroll` at its laid-out box, never its content, while overflow of plain containers still extends the limit.
+
 `overscan` (0..3 viewports, default 1) is how far past its viewport a `Scroll` rasters its content while the host names it in `bead.scrolling`; `0` keeps the viewport only. See [scroll planes](../specs/0286-scroll-planes.md).
 
 `ready={from=,to=}` (content px, `from <= to`, `Scroll` only) is the span a kit has materialized; the plane's `ready` is that span within its interest, and the default is the whole content. `kit-virtual-list` and `kit.VirtualGrid` set it. See the same spec.
