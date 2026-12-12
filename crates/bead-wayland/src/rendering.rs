@@ -514,6 +514,13 @@ pub(super) fn prepare_pending_images(
 }
 
 /// Hidden content never requests a keyboard, including retained warm panels.
+/// B0532: an opening panel asks for the keyboard with its first buffer. Its first frames commit at
+/// opacity about 0 (the motion clock starts at the first committed frame), and tying the keyboard to
+/// `visible` (opacity past 0.001) asked one or two frames later: keys typed meanwhile went to the
+/// window below. The pointer input region still follows `visible`.
+fn keyboard_visible(visible: bool, opening: bool) -> bool {
+    visible || opening
+}
 fn panel_keyboard_mode(visible: bool, click_focus: bool, exclusive: bool) -> KeyboardInteractivity {
     if !visible {
         KeyboardInteractivity::None
@@ -528,6 +535,16 @@ fn panel_keyboard_mode(visible: bool, click_focus: bool, exclusive: bool) -> Key
 mod keyboard_policy_tests {
     use super::*;
 
+    #[test]
+    fn an_opening_panel_takes_the_keyboard_with_its_first_buffer() {
+        // Opacity 0 (not `visible`) but opening: Exclusive from the first commit.
+        assert_eq!(
+            panel_keyboard_mode(keyboard_visible(false, true), false, true),
+            KeyboardInteractivity::Exclusive
+        );
+        // Closing, warm or prepared (no target) at opacity 0: no keyboard.
+        assert!(!keyboard_visible(false, false));
+    }
     #[test]
     fn warm_updates_never_reacquire_keyboard_and_pinning_changes_mode() {
         for pinned in [false, true] {
@@ -3056,7 +3073,8 @@ impl App {
                     s.input_rect = input_rect;
                     bead_core::vprintln!("PANEL_INPUT visible={visible}");
                 }
-                let focus_visible = visible
+                let opening = s.companion && self.panel.spec.is_some() && self.panel.target;
+                let focus_visible = keyboard_visible(visible, opening)
                     && !self.options.test_passive
                     && !passive
                     && if s.companion {
