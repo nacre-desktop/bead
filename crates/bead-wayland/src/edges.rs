@@ -2109,12 +2109,11 @@ impl App {
         let Some(control) = &self.options.control else {
             return false;
         };
-        let open = self
-            .panel
-            .target
-            .then_some(self.panel.name.as_deref())
-            .flatten();
-        control.edge_hover_allowed(open) && control.panel_allowed(&lip.opens)
+        // B0520: every open docked panel is asked, the resident and each app group.
+        let open = self.docked_panels().filter(|p| p.target);
+        let open = open.map(|p| p.name.as_deref());
+        pearls::groups::hover_allowed(open, |open| control.edge_hover_allowed(open))
+            && control.panel_allowed(&lip.opens)
     }
     /// The pointer is on a lip (enter or motion).
     fn lip_approach(&mut self, output: &str, lip: &Lip, wl_output: Option<&wl_output::WlOutput>) {

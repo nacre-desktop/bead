@@ -142,6 +142,28 @@ pub(crate) fn restore_as(spec: Option<&PanelSpec>) -> Restore {
 pub(crate) fn remembered(panel: &PanelState) -> bool {
     panel.windowed() && panel.target && panel.runtime.is_some()
 }
+/// B0520: an app group docked on an output that goes is released like the resident there, so its
+/// host hears `PanelClosed` and a closed one parks warm. Other slots are dropped as before.
+pub(crate) fn closes_with_output(panel: &PanelState, on_output: bool) -> bool {
+    on_output && panel.grouped() && !panel.windowed()
+}
+/// B0520: with a slot in place the resident and the other slots are out of sight, so whether the
+/// shared GL or GPU device can shut down is decided at the top level, never from inside one.
+pub(crate) fn hides_other_panels(panel: &PanelState) -> bool {
+    panel.pearl.is_some()
+}
+/// B0520: a lip may open by hover only if every open docked panel allows it (`allowed` is the
+/// host's answer for one open view, or for none open).
+pub(crate) fn hover_allowed<'a>(
+    open: impl Iterator<Item = Option<&'a str>>,
+    allowed: impl Fn(Option<&str>) -> bool,
+) -> bool {
+    let mut open = open.peekable();
+    if open.peek().is_none() {
+        return allowed(None);
+    }
+    open.all(allowed)
+}
 /// B0521: a slot goes with its output, except a window: the compositor moves a toplevel to
 /// another output, and its source and stores stay.
 pub(crate) fn goes_with_output(panel: &PanelState, on_output: bool) -> bool {
@@ -1110,6 +1132,83 @@ mod tests {
         let mut docked_only = spec("control");
         docked_only.window = None;
         assert_eq!(restore_as(Some(&docked_only)), Restore::Skip);
+    }
+
+    /// B0520 (b): a docked group on a removed output closes for its host and parks if closed.
+    #[test]
+    fn a_docked_group_on_a_removed_output_closes_for_its_host_and_parks_when_closed() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.open("control");
+        desk.close("control"); // closed, kept alive
+        desk.form("window", "launcher", FormStyle::Slide).unwrap();
+        let ids = |desk: &Desk| -> Vec<u32> {
+            let closes = |g: &&Group| closes_with_output(&g.panel, true);
+            desk.slots
+                .iter()
+                .filter(closes)
+                .filter_map(Group::id)
+                .collect()
+        };
+        assert_eq!(ids(&desk).len(), 2, "the two docked groups, not the window");
+        for id in ids(&desk) {
+            desk.swapped(id, Desk::release_here);
+        }
+        assert!(desk.panel("dashboard").is_none() && desk.panel("control").is_none());
+        assert_eq!(desk.form_of("launcher"), Some("window"), "the window stays");
+        let heard = desk.heard.join(" ");
+        assert!(
+            heard.ends_with(r#"PanelClosed { view: "dashboard" }"#),
+            "{heard}"
+        );
+        // The panel's own release ran for both (it parks a closed source; the model parks any).
+        assert_eq!(desk.warm.stats().0, 2);
+        assert!(
+            !closes_with_output(&PanelState::empty(0, None, None), true),
+            "not a slot"
+        );
+    }
+
+    /// B0520 (c): no slot decides the shared GL's shutdown from inside.
+    #[test]
+    fn a_gl_shutdown_is_never_decided_from_inside_a_slot() {
+        let mut panel = PanelState::empty(0, None, None);
+        assert!(
+            !hides_other_panels(&panel),
+            "the top level sees every panel"
+        );
+        for kind in [
+            Kind::Pearl,
+            Kind::Guide,
+            Kind::Docked,
+            Kind::Window,
+            Kind::Lifted,
+        ] {
+            panel.pearl = Some(Info {
+                id: 1,
+                kind,
+                rect: Default::default(),
+            });
+            assert!(hides_other_panels(&panel), "{kind:?}");
+        }
+    }
+
+    /// B0520 (e): a hover-open asks about every open docked panel, not only the resident.
+    #[test]
+    fn a_hover_open_respects_every_open_panel() {
+        let refuses_strand = |open: Option<&str>| open != Some("strand");
+        assert!(hover_allowed([].into_iter(), refuses_strand), "none open");
+        assert!(hover_allowed(
+            [Some("calendar")].into_iter(),
+            refuses_strand
+        ));
+        let open = [Some("calendar"), Some("strand")];
+        assert!(
+            !hover_allowed(open.into_iter(), refuses_strand),
+            "a group refuses"
+        );
+        let none_only = |open: Option<&str>| open.is_none();
+        assert!(!hover_allowed([Some("calendar")].into_iter(), none_only));
     }
 
     /// Review 4: a window stays when the output it was docked on goes.

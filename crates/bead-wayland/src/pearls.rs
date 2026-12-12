@@ -371,8 +371,8 @@ impl App {
         // B0317: a wallpaper fade run (also a resident one) owns an EGL surface and textures on
         // the shared transport, so no other owner may shut it down.
         crate::wallpaper_fade::gl_surfaces_present(
-            // B0518: from inside a docked group the resident is out of sight; the top level decides.
-            self.panel.docked() || self.retained_surfaces().any(|s| {
+            // B0518/B0520: from inside a slot the resident is out of sight; the top level decides.
+            groups::hides_other_panels(&self.panel) || self.retained_surfaces().any(|s| {
                 s.gl.is_some()
                     || s.handoff.as_ref().is_some_and(|h| h.gl.is_some())
                     || s.prepared_native.as_ref().is_some_and(|p| p.gl.is_some())
@@ -386,7 +386,7 @@ impl App {
     }
     #[cfg(feature = "wgpu")]
     pub(super) fn has_gpu_surfaces(&self) -> bool {
-        self.panel.docked()
+        groups::hides_other_panels(&self.panel)
             || self
                 .retained_surfaces()
                 .any(|s| s.gpu.is_some() || s.handoff.as_ref().is_some_and(|h| h.gpu.is_some()))
@@ -509,9 +509,8 @@ impl App {
                 self.save_pearls(); // B0533: a closed window is forgotten
                 self.release_pearl_watch_if_idle();
             }
-            if docked {
-                self.release_unused_gpu();
-            }
+            // B0520: here every panel is in sight again (a slot never decides this itself).
+            self.release_unused_gpu();
         }
         if changed {
             self.groups_changed();
@@ -3632,6 +3631,18 @@ impl App {
     /// An output went away: its pearls and guides go with it, but the pearls are
     /// remembered and come back when an output of that name does.
     pub(super) fn drop_slots_on(&mut self, output: &wl_output::WlOutput) {
+        // B0520: an app group docked there closes as the resident there does.
+        let docked = |g: &&Group| {
+            let on_output = g.panel.output.as_ref() == Some(output)
+                || g.surfaces.iter().any(|s| s.output == *output);
+            groups::closes_with_output(&g.panel, on_output)
+        };
+        let docked: Vec<_> = (self.slots.iter().filter(docked))
+            .filter_map(Group::id)
+            .collect();
+        for id in docked {
+            self.in_slot(id, |app| app.release_panel());
+        }
         let (gone, kept): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.slots).into_iter().partition(|g| {
                 let on_output = g.surfaces.iter().any(|s| s.output == *output);
