@@ -93,13 +93,28 @@ pub(crate) fn successor(old: &mut PanelState, kind: Kind, rect: pearl::Rect) -> 
     next.canvas_owner = old.canvas_owner;
     next
 }
-/// B0521: a window's close request parks its group as a closed docked panel parks.
+/// B0521: the form a request finds (`form_move`): `None` unless the group is open on `view`.
+/// A closed group that is still alive (keep-alive, prepared) opens like any closed one, so its
+/// source hears the open.
+pub(crate) fn form_of(panel: &PanelState, same_view: bool) -> Option<bool> {
+    (panel.runtime.is_some() && panel.target && same_view).then(|| panel.windowed())
+}
+/// B0521: a window's close request parks its group as a closed docked panel parks: docked
+/// again, and without the window's extent, so the next open sizes its layer from docked content.
 pub(crate) fn park(panel: &mut PanelState) {
+    if panel.windowed() {
+        panel.open_extent = None;
+    }
     panel.target = false;
     panel.open = None;
     if let Some(info) = &mut panel.pearl {
         info.kind = Kind::Docked;
     }
+}
+/// B0521: a slot goes with its output, except a window: the compositor moves a toplevel to
+/// another output, and its source and stores stay.
+pub(crate) fn goes_with_output(panel: &PanelState, on_output: bool) -> bool {
+    on_output && !panel.windowed()
 }
 /// How often a Lift looks for the window's first presented frame, and when it stops waiting.
 const LIFT_POLL: Duration = Duration::from_millis(8);
@@ -311,6 +326,8 @@ mod tests {
     struct Source {
         pinned: bool,
         store: String,
+        /// The last `PanelDetached` it heard: its look.
+        detached: bool,
         viewport: (u32, u32),
         laid_out: Vec<(u32, u32)>,
     }
@@ -324,6 +341,7 @@ mod tests {
         fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
             match event {
                 UiEvent::Restore(value) => self.store = value.to_string(),
+                UiEvent::PanelDetached(detached) => self.detached = detached,
                 UiEvent::Relayout => self.laid_out.push(self.viewport),
                 _ => {}
             }
@@ -336,7 +354,8 @@ mod tests {
             Ok(())
         }
         fn state_summary(&self) -> String {
-            format!("{} {:?}", self.store, self.laid_out.last())
+            let look = if self.detached { "window" } else { "dock" };
+            format!("{} look={look} {:?}", self.store, self.laid_out.last())
         }
         fn commit(&mut self) -> bool {
             true
@@ -530,8 +549,8 @@ mod tests {
         }
         fn form_here(&mut self, method: &str, view: &str, style: FormStyle) -> Result<(), String> {
             let here = &mut self.resident;
-            let live = here.runtime.is_some() && here.name.as_deref() == Some(view);
-            match form_move(method, live.then(|| here.windowed()))? {
+            let same = here.name.as_deref() == Some(view);
+            match form_move(method, form_of(here, same))? {
                 FormMove::Stay => {}
                 FormMove::Open => {
                     here.pearl.as_mut().unwrap().kind = Kind::Window;
@@ -591,6 +610,10 @@ mod tests {
         /// A window's close request: `park_here`.
         fn close_window(&mut self, view: &str) {
             self.in_view(view, false, |desk| {
+                if desk.resident.windowed() {
+                    let source = desk.resident.runtime.as_mut().unwrap();
+                    source.stage(UiEvent::PanelDetached(false)).unwrap();
+                }
                 park(&mut desk.resident);
                 desk.release_here();
             });
@@ -611,6 +634,7 @@ mod tests {
                 let (w, h) = crate::window::configured_size(size_of(size), None, (0, 0), min);
                 let source = desk.resident.runtime.as_mut().unwrap();
                 if source.viewport(w, h) {
+                    source.stage(UiEvent::PanelDetached(true)).unwrap();
                     source.stage(UiEvent::Relayout).unwrap();
                 }
             });
@@ -929,6 +953,90 @@ mod tests {
             assert_eq!(desk.form_of("control"), Some(form));
             assert_eq!(desk.factories, 1, "{reopen}: warm");
         }
+    }
+
+    /// Review 1: a closed group that is still alive opens as a window; only an open one detaches.
+    #[test]
+    fn a_closed_group_kept_alive_opens_as_a_window_through_the_open_path() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.close("dashboard"); // closing: its source stays for the keep-alive
+        let closed = desk.panel("dashboard").unwrap();
+        assert!(closed.runtime.is_some() && !closed.target);
+        assert_eq!(
+            form_of(closed, true),
+            None,
+            "closed, whatever is still alive"
+        );
+        desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+        let window = desk.panel("dashboard").unwrap();
+        assert!(window.windowed() && window.target);
+        assert!(
+            window.open.is_some(),
+            "it went through the open, not the detach"
+        );
+        assert!(desk.retiring().is_none(), "and left no layer behind");
+        assert_eq!(desk.factories, 1, "the same source reopened");
+        let heard = desk.heard.join(" ");
+        assert!(
+            heard.ends_with(r#"PanelOpened { view: "dashboard" }"#),
+            "{heard}"
+        );
+        // Open, another view of the app asked for: not this view's form either.
+        assert_eq!(form_of(window, false), None);
+        assert_eq!(form_of(window, true), Some(true));
+    }
+
+    /// Review 2: a window's close leaves nothing of the window form in the parked source.
+    #[test]
+    fn a_closed_window_reopens_docked_in_its_docked_look_and_extent() {
+        let mut desk = Desk::new();
+        desk.form("window", "control", FormStyle::Slide).unwrap();
+        desk.configure("control", 700, 900);
+        assert!(desk.summary("control").contains("look=window"));
+        let set_extent = |desk: &mut Desk| desk.resident.open_extent = Some((700, 900));
+        assert!(desk.in_view("control", false, set_extent));
+        let mut parked = None;
+        desk.in_view("control", false, |desk| {
+            let source = desk.resident.runtime.as_mut().unwrap();
+            source.stage(UiEvent::PanelDetached(false)).unwrap(); // park_here, a window
+            park(&mut desk.resident);
+            parked = Some((desk.resident.open_extent, desk.resident.docked()));
+            desk.release_here();
+        });
+        assert_eq!(
+            parked,
+            Some((None, true)),
+            "parked docked, without the window's extent"
+        );
+        desk.open("control");
+        assert_eq!(desk.form_of("control"), Some("dock"));
+        assert!(
+            desk.summary("control").contains("look=dock"),
+            "it heard the dock"
+        );
+        assert_eq!(desk.factories, 1);
+    }
+
+    /// Review 4: a window stays when the output it was docked on goes.
+    #[test]
+    fn a_window_is_not_dropped_with_the_output_it_docked_on() {
+        let mut desk = Desk::new();
+        desk.open("control");
+        desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+        let (docked, window) = (
+            desk.panel("control").unwrap(),
+            desk.panel("dashboard").unwrap(),
+        );
+        assert!(
+            goes_with_output(docked, true),
+            "a docked group goes with its output"
+        );
+        assert!(
+            !goes_with_output(window, true),
+            "a toplevel moves to another one"
+        );
+        assert!(!goes_with_output(docked, false));
     }
 
     #[test]

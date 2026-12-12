@@ -114,8 +114,12 @@ impl<O: PartialEq + Clone> FocusStack<O> {
             (entry.output, entry.takes) = (output.clone(), *takes);
             // B0521: only an open that takes the keyboard now takes it from a focused window; a
             // pinned panel's open leaves it there.
-            if std::mem::take(&mut entry.opened) && *takes == Takes::Now {
-                self.idle.retain(|o| o != output);
+            // A cold source reads as pinned until it reports, so `OnClick` leaves the open pending.
+            if entry.opened && *takes != Takes::OnClick {
+                entry.opened = false;
+                if *takes == Takes::Now {
+                    self.idle.retain(|o| o != output);
+                }
             }
         }
         let tops = self
@@ -918,6 +922,22 @@ mod tests {
             focus.sync(&[older, pinned]).is_empty(),
             "the older panel does not get the keyboard back"
         );
+        // A cold source reads as pinned until its first report: its open is judged then.
+        focus.push(4, 0);
+        let cold = [older, pinned, (4, 0, Takes::OnClick)];
+        assert!(focus.sync(&cold).is_empty(), "not yet known");
+        let reported = [older, pinned, (4, 0, Takes::Now)];
+        assert_eq!(
+            focus.sync(&reported),
+            [4],
+            "it takes the keyboard after all"
+        );
+        assert_eq!(
+            focus.sync(&reported[..2]),
+            [1],
+            "and hands it down when it closes"
+        );
+        focus.demote_all_docked(0);
         focus.promote(2);
         assert_eq!(focus.sync(&[older, pinned]), [2], "a click still does");
         focus.demote_all_docked(0);

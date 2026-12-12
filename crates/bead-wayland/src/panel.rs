@@ -362,8 +362,11 @@ impl App {
                     .map(|id| serde_json::json!(id))
             }
             // B0521: an app group's window form: `window|dock|form-toggle <view> [slide|lift [ms]]`.
+            // `dock` with anything but an app view docks a pearl, as before.
             "window" | "form-toggle" | "dock"
-                if call.method != "dock" || call.args.first().is_some_and(|v| v.is_string()) =>
+                if call.method != "dock"
+                    || (call.args.first().and_then(serde_json::Value::as_str))
+                        .is_some_and(|view| self.view_app(Some(view)).is_some()) =>
             {
                 self.set_hidden(false);
                 let view = call.args.first().and_then(serde_json::Value::as_str);
@@ -422,7 +425,7 @@ impl App {
             None => Ok(false),
         }
     }
-    fn validate_panel_output(&self, name: Option<&str>) -> Result<(), String> {
+    pub(super) fn validate_panel_output(&self, name: Option<&str>) -> Result<(), String> {
         if self.output.outputs().any(|output| {
             name.map_or_else(
                 || {

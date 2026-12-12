@@ -2410,6 +2410,10 @@ impl App {
     /// Close every open pearl and forget entries for absent outputs as well.
     pub(super) fn reset_pearls(&mut self) {
         if let Some(gesture) = self.gesture.take() {
+            // B0521: a lifted app group is no pearl: it goes home.
+            if let Some(id) = gesture.lifted.filter(|id| self.lifted(*id)) {
+                let _ = self.in_slot(id, |app| app.drop_lifted(false));
+            }
             self.on_surface(&gesture.surface, |app| {
                 app.cancel_prepared_native();
                 app.panel.reserved_pearl_id = None;
@@ -2890,8 +2894,7 @@ impl App {
         }
         let outcome = gesture.drag.release();
         // B0521: a lifted app group docks back or becomes its window; it never floats.
-        let group = |g: &Group| g.id() == gesture.lifted && g.panel.grouped();
-        if let Some(id) = gesture.lifted.filter(|_| self.slots.iter().any(group)) {
+        if let Some(id) = gesture.lifted.filter(|id| self.lifted(*id)) {
             let detach = groups::drag_detaches(&outcome);
             if let Some(Err(error)) = self.in_slot(id, |app| app.drop_lifted(detach)) {
                 eprintln!("PANEL_WINDOW_ERROR {error}");
@@ -3108,8 +3111,8 @@ impl App {
         output: Option<&str>,
         style: FormStyle,
     ) -> Result<(), String> {
-        let live = self.panel.runtime.is_some() && !self.requested_panel_differs(view)?;
-        match groups::form_move(method, live.then(|| self.panel.windowed()))? {
+        let same = !self.requested_panel_differs(view)?;
+        match groups::form_move(method, groups::form_of(&self.panel, same))? {
             FormMove::Stay => Ok(()),
             FormMove::Detach => self.detach_here(style),
             FormMove::Dock => self.dock_here(style),
@@ -3122,8 +3125,15 @@ impl App {
                 if spec.window.is_none() {
                     return Err(NO_WINDOW_FORM.into());
                 }
-                // Another view of the app is live here: it parks as a closed panel does.
-                if self.panel.runtime.is_some() {
+                // Before anything retires: a missing output leaves what is open as it is.
+                self.validate_panel_output(output)?;
+                if self.panel.runtime.is_some() && same {
+                    // Closed but still alive: its closing layer goes, and the request below
+                    // reopens the source as any open does (visibility, resume).
+                    self.lip_tab_detach();
+                    self.surfaces.retain(|s| !s.companion);
+                } else if self.panel.runtime.is_some() {
+                    // Another view of the app is live here: it parks as a closed panel does.
                     self.park_here();
                 }
                 // Selected here, so the request below starts it without the resident's
@@ -3468,6 +3478,10 @@ impl App {
     /// A window's close request, Ctrl+W or `bead.panel close`: the group parks warm, as a closed
     /// docked panel does. It never ends the process.
     pub(super) fn park_here(&mut self) {
+        // Before it parks: a source parked in its window look would reopen docked in it.
+        if self.panel.windowed() {
+            self.panel_ui(UiEvent::PanelDetached(false));
+        }
         groups::park(&mut self.panel);
         self.release_panel();
     }
@@ -3490,10 +3504,15 @@ impl App {
             return Ok(());
         };
         self.set_kind(Kind::Docked);
+        let mut failed = Ok(());
         if detach {
             // The card is not where the window opens: it stays until the window shows.
             let settle = Duration::ZERO;
-            return self.detach_here(FormStyle::Lift { settle });
+            failed = self.detach_here(FormStyle::Lift { settle });
+            // A detach refused before it began leaves the docked group: it goes home below.
+            if failed.is_ok() || self.panel.runtime.is_none() {
+                return failed;
+            }
         }
         self.panel.dock_transition = Some(DockTransition {
             from: info.rect,
@@ -3503,7 +3522,11 @@ impl App {
         self.restore_dismiss();
         self.reposition_companions(true);
         self.draw_companions();
-        Ok(())
+        failed
+    }
+    fn lifted(&self, id: u32) -> bool {
+        let kind = |g: &Group| g.panel.pearl.map(|i| i.kind);
+        (self.slots.iter()).any(|g| g.id() == Some(id) && kind(g) == Some(Kind::Lifted))
     }
 }
 pub(crate) const NO_WINDOW_FORM: &str = "view has no window form";
@@ -3540,10 +3563,23 @@ impl App {
     /// An output went away: its pearls and guides go with it, but the pearls are
     /// remembered and come back when an output of that name does.
     pub(super) fn drop_slots_on(&mut self, output: &wl_output::WlOutput) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slots)
-            .into_iter()
-            .partition(|g| g.surfaces.iter().any(|s| s.output == *output));
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.slots).into_iter().partition(|g| {
+                let on_output = g.surfaces.iter().any(|s| s.output == *output);
+                groups::goes_with_output(&g.panel, on_output)
+            });
         self.slots = kept;
+        // B0521: a window that was docked on this output docks back on one that is left.
+        let home = self.output.outputs().find(|o| o != output);
+        let name = home.as_ref().map(|o| self.output_id(o));
+        for g in (self.slots.iter_mut()).filter(|g| g.panel.output.as_ref() == Some(output)) {
+            if let (Some(home), Some(name)) = (&home, &name) {
+                g.panel.output = Some(home.clone());
+                for s in &mut g.surfaces {
+                    (s.output, s.output_name) = (home.clone(), name.clone());
+                }
+            }
+        }
         for g in gone.iter().filter(|g| g.is_pearl()) {
             if let (Some(i), Some(name), Some(s)) =
                 (g.panel.pearl, &g.panel.name, g.surfaces.first())
