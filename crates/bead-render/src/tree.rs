@@ -267,20 +267,15 @@ fn reserve_image(
     })
 }
 /// B0551: what a raster decode holds beside its target: the encoded copy a JPEG decoder keeps, the
-/// decode, a cover's RGBA (8-bit RGB grows in place) or a wide decode's 8-bit copy, and the
-/// decoder's own buffers (a progressive JPEG's coefficients, WebP's). `resample` adds one row.
-fn decode_scratch(encoded: &[u8], fit: crate::ImageFit) -> Result<usize> {
+/// decode, a wide decode's 8-bit RGBA copy, and the decoder's own buffers (a progressive JPEG's
+/// coefficients, WebP's). `resample` adds one row; the native cover's RGBA is its target.
+fn decode_scratch(encoded: &[u8]) -> Result<usize> {
     let reader = image::ImageReader::new(std::io::Cursor::new(encoded)).with_guessed_format()?;
     let format = reader.format();
     let decoder = reader.into_decoder()?;
     let color = image::ImageDecoder::color_type(&decoder);
     let (bpp, channels) = (color.bytes_per_pixel(), color.channel_count());
-    let cover = fit == crate::ImageFit::Cover;
-    let copy = if bpp != channels || (cover && channels < 3) {
-        4
-    } else {
-        u8::from(cover && channels == 3)
-    };
+    let copy = 4 * u8::from(bpp != channels);
     let buffers = match format {
         Some(image::ImageFormat::Jpeg) => progressive_jpeg(encoded),
         // Lossy WebP with alpha peaks near 10.5 bytes a pixel, lossless RGB near 7.
@@ -358,7 +353,7 @@ impl ImagePayload {
         let source_bytes = if path.extension().is_some_and(|e| e == "svg") {
             decoded_bytes // resvg's canvas
         } else {
-            decode_scratch(&self.encoded.bytes, *fit)?
+            decode_scratch(&self.encoded.bytes)?
         };
         // Resvg's full target and decoder/source intermediates are temporary;
         // retain only the final upload representation against the view ceiling.
@@ -6824,20 +6819,18 @@ mod tests {
     }
     #[test]
     fn a_decode_reserves_its_peak_with_a_progressive_jpeg_or_webp() {
-        // B0551: a JPEG Fill holds its encoded copy and RGB, a Cover grows that to RGBA, a
-        // progressive scan (SOF2) adds zune-jpeg's coefficients and a WebP its decoder's buffers.
-        use crate::ImageFit::{Cover, Fill};
+        // B0551: a JPEG holds its encoded copy and RGB (a Fill or a cover alike), a progressive
+        // scan (SOF2) adds zune-jpeg's coefficients and a WebP its decoder's buffers.
         use image::ImageEncoder;
         let px = 64 * 32;
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
             .write_image(&[90; 64 * 32 * 3], 64, 32, image::ExtendedColorType::Rgb8)
             .unwrap();
-        assert_eq!(decode_scratch(&jpeg, Fill).unwrap(), jpeg.len() + 3 * px);
-        assert_eq!(decode_scratch(&jpeg, Cover).unwrap(), jpeg.len() + 4 * px);
+        assert_eq!(decode_scratch(&jpeg).unwrap(), jpeg.len() + 3 * px);
         let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
         jpeg[sof + 1] = 0xC2;
-        assert_eq!(decode_scratch(&jpeg, Fill).unwrap(), jpeg.len() + 9 * px);
+        assert_eq!(decode_scratch(&jpeg).unwrap(), jpeg.len() + 9 * px);
         // 4:2:0 keeps half the samples (3 bytes a pixel); a fill byte before the marker hides
         // nothing.
         jpeg[sof + 11] = 0x22;
@@ -6847,7 +6840,7 @@ mod tests {
         image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
             .write_image(&[90; 64 * 32 * 4], 64, 32, image::ExtendedColorType::Rgba8)
             .unwrap();
-        assert_eq!(decode_scratch(&webp, Fill).unwrap(), webp.len() + 11 * px);
+        assert_eq!(decode_scratch(&webp).unwrap(), webp.len() + 11 * px);
     }
     /// B0264: the native cover decode skips the tint, so a tinted cover image is rasterised.
     #[test]

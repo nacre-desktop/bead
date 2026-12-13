@@ -3107,9 +3107,9 @@ mod texture_budget_tests {
     }
     #[test]
     fn a_50_mp_photo_shows_and_its_decode_memory_goes_back() {
-        // B0551: a 50 MP JPEG drawn Fill fits the 192 MiB scratch cap (about 178 MB with a
-        // camera's encoding). Alone in a child process, VmRSS after its bake is within 32 MiB of
-        // before: the ~150 MB decode was mmap-backed and went back to the system.
+        // B0551: a 50 MP JPEG drawn Fill or Cover fits the 192 MiB scratch cap (about 178 MB with
+        // a camera's encoding). Alone in a child process, VmRSS after the bakes is within 32 MiB
+        // of before: each ~150 MB decode was mmap-backed and went back to the system.
         if !alone("a_50_mp_photo_shows_and_its_decode_memory_goes_back") {
             return;
         }
@@ -3138,25 +3138,30 @@ mod texture_budget_tests {
         scene
             .asset_data
             .insert("photo.jpg".into(), std::sync::Arc::from(jpeg));
-        scene.primitives.push(crate::Primitive::Image {
-            opacity: 1.,
-            rect: crate::Rect::new(0., 0., 300., 200.),
-            path: "photo.jpg".into(),
-            blur: 0.,
-            fit: crate::ImageFit::Fill,
-            clip_polygon: None,
-            bake_size: None,
-            radius: 0.,
-            tint: None,
-        });
+        for fit in [crate::ImageFit::Fill, crate::ImageFit::Cover] {
+            scene.primitives.push(crate::Primitive::Image {
+                opacity: 1.,
+                rect: crate::Rect::new(0., 0., 300., 200.),
+                path: "photo.jpg".into(),
+                blur: 0.,
+                fit,
+                clip_polygon: None,
+                bake_size: None,
+                radius: 0.,
+                tint: None,
+            });
+        }
         let mut cache = crate::tree::TreeCache::default()
             .with_image_policy(crate::tree::ImagePolicy::DeferredUpload);
         cache.prepare(&scene, 1.).unwrap();
         let asked = pending_images(cache.frame.as_ref().unwrap(), &BTreeMap::new());
+        assert_eq!(asked.len(), 2);
         let before = rss();
-        asked[0].finish_request(asked[0].prepare().err().map(|error| error.to_string()));
-        assert_eq!(asked[0].failure(), None);
-        assert_eq!((asked[0].width, asked[0].height), (300, 200));
+        for payload in &asked {
+            payload.finish_request(payload.prepare().err().map(|error| error.to_string()));
+            assert_eq!(payload.failure(), None);
+            assert_eq!((payload.width, payload.height), (300, 200));
+        }
         let after = rss();
         println!("B0551_RSS before={before} after={after}");
         assert!(after < before + 32 * MIB, "VmRSS {before} -> {after}");

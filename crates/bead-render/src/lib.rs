@@ -12,8 +12,7 @@ use std::{
     time::Instant,
 };
 use tiny_skia::{
-    FillRule, FilterQuality, Mask, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke,
-    Transform,
+    FillRule, Mask, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform,
 };
 mod compact;
 pub mod damage;
@@ -3093,90 +3092,51 @@ fn decode_untinted(path: &Path, bytes: &[u8], w: u32, h: u32, fit: ImageFit) -> 
     if path.extension().is_some_and(|e| e == "svg") {
         return svg_pixmap(bytes, w, h).map(std::sync::Arc::unwrap_or_clone);
     }
-    let mut raw = {
-        let mut decoded = image::load_from_memory(bytes)?;
-        match fit {
-            ImageFit::Fill => {
-                // B0551: a 16-bit or float image resamples from its 8-bit RGBA copy.
-                if decoded.as_flat_samples_u8().is_none() {
-                    decoded = decoded.into_rgba8().into();
-                }
-                // Large raster icons (256-512 px) shrunk to ~50 px cost tens of milliseconds with
-                // Lanczos3; a two-lobe cubic is visually equivalent at that reduction.
-                let filter = if decoded.width() >= 2 * w || decoded.height() >= 2 * h {
-                    image::imageops::FilterType::CatmullRom
-                } else {
-                    image::imageops::FilterType::Lanczos3
-                };
-                resample(&decoded, (w, h), filter)
-            }
-            // B0551: a JPEG's RGB grows to RGBA in place (glibc remaps a large one), not copied.
-            // shortcut: under 32 MiB (about 11 MP) glibc may copy it once, uncounted.
-            ImageFit::Cover => match decoded {
-                image::DynamicImage::ImageRgb8(rgb) => {
-                    let (width, height) = rgb.dimensions();
-                    let mut data = rgb.into_raw();
-                    let pixels = data.len() / 3;
-                    data.resize(pixels * 4, 255);
-                    for i in (0..pixels).rev() {
-                        let (from, to) = (i * 3, i * 4);
-                        data[to + 3] = 255;
-                        data[to + 2] = data[from + 2];
-                        data[to + 1] = data[from + 1];
-                        data[to] = data[from];
-                    }
-                    image::RgbaImage::from_raw(width, height, data).ok_or("image allocation")?
-                }
-                decoded => decoded.into_rgba8(),
-            },
-        }
-    };
-    for pixel in raw.as_mut().as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
+    let mut decoded = image::load_from_memory(bytes)?;
+    // B0551: a 16-bit or float image resamples from its 8-bit RGBA copy.
+    if decoded.as_flat_samples_u8().is_none() {
+        decoded = decoded.into_rgba8().into();
+    }
+    // B0551: a cover samples premultiplied pixels, as tiny-skia drew it; a Fill premultiplies after.
+    let cover = matches!(fit, ImageFit::Cover);
+    match &mut decoded {
+        image::DynamicImage::ImageRgba8(pixels) if cover => premultiply(pixels, 4),
+        image::DynamicImage::ImageLumaA8(pixels) if cover => premultiply(pixels, 2),
+        _ => {}
+    }
+    let mut raw = resample(&decoded, (w, h), fit);
+    if !cover {
+        premultiply(&mut raw, 4);
+    }
+    let size = tiny_skia::IntSize::from_wh(w, h).ok_or("image allocation")?;
+    Pixmap::from_vec(raw.into_raw(), size).ok_or_else(|| "image allocation".into())
+}
+/// Straight alpha to premultiplied in place, for pixels of `channels` bytes with alpha last.
+fn premultiply(pixels: &mut [u8], channels: usize) {
+    // An index loop: it runs per source pixel, and a debug build calls each iterator step.
+    let mut at = channels - 1;
+    while at < pixels.len() {
+        let alpha = u16::from(pixels[at]);
         // B0377: the identity at alpha 255, every pixel of a JPEG.
-        if alpha == 255 {
-            continue;
+        if alpha != 255 {
+            for channel in &mut pixels[at + 1 - channels..at] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
         }
-        for channel in pixel.iter_mut().take(3) {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-        }
+        at += channels;
     }
-    let source_size =
-        tiny_skia::IntSize::from_wh(raw.width(), raw.height()).ok_or("image allocation")?;
-    let source = Pixmap::from_vec(raw.into_raw(), source_size).ok_or("image allocation")?;
-    if matches!(fit, ImageFit::Fill) {
-        return Ok(source);
-    }
-    let cover_scale = (w as f32 / source.width() as f32).max(h as f32 / source.height() as f32);
-    let offset_x = (w as f32 - source.width() as f32 * cover_scale) * 0.5;
-    let offset_y = (h as f32 - source.height() as f32 * cover_scale) * 0.5;
-    let mut target = Pixmap::new(w, h).ok_or("image allocation")?;
-    target.draw_pixmap(
-        0,
-        0,
-        source.as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            ..PixmapPaint::default()
-        },
-        Transform::from_scale(cover_scale, cover_scale).post_translate(offset_x, offset_y),
-        None,
-    );
-    Ok(target)
 }
 /// B0551: `image`'s resize_exact one target row at a time: its kernels, weights, vertical-first
-/// order and rounding, so the same pixels to the bit, with one f32 source row where `resize_exact`
-/// held source width x target height of them (104 MB for 6000x4000 drawn at 1920x1080).
-fn resample(
-    source: &image::DynamicImage,
-    (w, h): (u32, u32),
-    filter: image::imageops::FilterType,
-) -> image::RgbaImage {
+/// order and rounding, so a Fill is the same pixels to the bit, with one f32 source row where
+/// `resize_exact` held source width x target height of them (104 MB for 6000x4000 drawn at
+/// 1920x1080). A cover samples its centred window bilinearly, as tiny-skia drew it (within 1).
+fn resample(source: &image::DynamicImage, (w, h): (u32, u32), fit: ImageFit) -> image::RgbaImage {
+    let (sw, sh) = (source.width(), source.height());
     // An empty source (a PNM may say 0x1) has nothing to sample; one at its drawn size is copied.
-    if source.width() == 0 || source.height() == 0 {
+    if sw == 0 || sh == 0 {
         return image::RgbaImage::new(w, h);
     }
-    if (source.width(), source.height()) == (w, h) {
+    if (sw, sh) == (w, h) {
         return source.to_rgba8();
     }
     // `image`'s cubic spline at B = 0, C = 0.5, and its Lanczos3.
@@ -3202,19 +3162,29 @@ fn resample(
             0.
         }
     }
-    let (kernel, support): (fn(f32) -> f32, f32) =
-        if filter == image::imageops::FilterType::CatmullRom {
-            (catmull_rom, 2.)
-        } else {
-            (lanczos3, 3.)
-        };
-    // Along one axis: each target pixel's first source pixel and its normalised weights.
+    // Large raster icons (256-512 px) shrunk to ~50 px cost tens of milliseconds with Lanczos3; a
+    // two-lobe cubic is visually equivalent at that reduction. A cover is bilinear, not widened.
+    let cover = matches!(fit, ImageFit::Cover);
+    let (kernel, support): (fn(f32) -> f32, f32) = if cover {
+        (|x| (1. - x.abs()).max(0.), 1.)
+    } else if sw >= 2 * w || sh >= 2 * h {
+        (catmull_rom, 2.)
+    } else {
+        (lanczos3, 3.)
+    };
+    let scale = (sw as f32 / w as f32).min(sh as f32 / h as f32);
+    // Along one axis: each target pixel's first source pixel and its normalised weights. A cover
+    // maps onto its centred window, from a whole pixel at 1:1 (tiny-skia took the nearest there).
     let taps = |len: u32, n: u32| -> Vec<(usize, Vec<f32>)> {
-        let ratio = len as f32 / n as f32;
-        let sratio = ratio.max(1.);
+        let (ratio, start) = match (cover, (len as f32 - n as f32 * scale) * 0.5) {
+            (false, _) => (len as f32 / n as f32, 0.),
+            (true, start) if scale == 1. => (1., (start + 0.5).floor()),
+            (true, start) => (scale, start),
+        };
+        let sratio = if cover { 1. } else { ratio.max(1.) };
         (0..n)
             .map(|i| {
-                let centre = (i as f32 + 0.5) * ratio;
+                let centre = (i as f32 + 0.5) * ratio + start;
                 let left =
                     ((centre - support * sratio).floor() as i64).clamp(0, i64::from(len) - 1);
                 let right =
@@ -3227,18 +3197,25 @@ fn resample(
             })
             .collect()
     };
-    let (cols, rows) = (taps(source.width(), w), taps(source.height(), h));
+    let (cols, rows) = (taps(sw, w), taps(sh, h));
     let c = usize::from(source.color().channel_count());
-    let mut row = vec![0f32; source.width() as usize * c];
+    let stride = sw as usize * c;
+    // Only the bytes the target reads: a cover's window.
+    let from = cols.first().map_or(0, |(left, _)| left * c);
+    let to = cols
+        .last()
+        .map_or(0, |(left, weights)| (left + weights.len()) * c);
+    let mut row = vec![0f32; stride];
     let mut out = image::RgbaImage::new(w, h);
     for ((top, weights), target) in rows.iter().zip(out.rows_mut()) {
-        row.fill(0.);
+        let sums = &mut row[from..to];
+        sums.fill(0.);
         for (y, &weight) in (*top..).zip(weights) {
-            let line = &source.as_bytes()[y * row.len()..][..row.len()];
+            let line = &source.as_bytes()[y * stride + from..][..sums.len()];
             // Index loops: these run per source byte, and a debug build calls each iterator step.
             let mut i = 0;
             while i < line.len() {
-                row[i] += line[i] as f32 * weight;
+                sums[i] += line[i] as f32 * weight;
                 i += 1;
             }
         }
@@ -4084,18 +4061,92 @@ mod tests {
                 (90, 50, Lanczos3),
                 (61, 37, Lanczos3),
             ] {
-                let rows = resample(source, (w, h), filter);
+                let rows = resample(source, (w, h), ImageFit::Fill);
                 let image = source.resize_exact(w, h, filter).into_rgba8();
                 assert!(rows == image, "{:?} {w}x{h}", source.color());
             }
         }
         // An empty source (a 12-byte PNM says 0x1) draws nothing instead of panicking the bake.
-        let empty = resample(&image::DynamicImage::new_luma8(0, 1), (4, 4), Lanczos3);
+        let empty = resample(
+            &image::DynamicImage::new_luma8(0, 1),
+            (4, 4),
+            ImageFit::Fill,
+        );
         assert_eq!(empty, image::RgbaImage::new(4, 4));
         let pnm = Some(&b"P5\n0 1\n255\n"[..]);
         let rect = Rect::new(0., 0., 4., 4.);
         let pnm = load_image(Path::new("empty.pgm"), rect, 1., pnm, ImageFit::Fill, None).unwrap();
         assert!(pnm.data().iter().all(|&byte| byte == 0));
+    }
+    /// B0551: a cover as tiny-skia drew it before: the whole source premultiplied, then bilinear.
+    fn tiny_skia_cover(source: image::RgbaImage, (w, h): (u32, u32)) -> Pixmap {
+        let size = tiny_skia::IntSize::from_wh(source.width(), source.height()).unwrap();
+        let (sw, sh) = (source.width() as f32, source.height() as f32);
+        let mut whole = source.into_raw();
+        premultiply(&mut whole, 4);
+        let whole = Pixmap::from_vec(whole, size).unwrap();
+        let scale = (w as f32 / sw).max(h as f32 / sh);
+        let (x, y) = ((w as f32 - sw * scale) * 0.5, (h as f32 - sh * scale) * 0.5);
+        let paint = PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        let mut drawn = Pixmap::new(w, h).unwrap();
+        let transform = Transform::from_scale(scale, scale).post_translate(x, y);
+        drawn.draw_pixmap(0, 0, whole.as_ref(), &paint, transform, None);
+        drawn
+    }
+    #[test]
+    fn a_cover_resamples_as_its_tiny_skia_draw_did() {
+        // B0551: a cover samples its window from the decoded source, where it drew the whole
+        // source as RGBA. Measured against that draw down, up, and 1:1 off-centre (nearest there):
+        // at most 1 apart, rounding.
+        use image::ImageEncoder;
+        let source = image::RgbaImage::from_fn(61, 37, |x, y| {
+            let shade = |a: u32, b: u32| (x * a + y * b) as u8;
+            image::Rgba([
+                shade(37, 11),
+                shade(5, 53),
+                shade(y, 0),
+                shade(3, 7) / 2 + 100,
+            ])
+        });
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(source.as_raw(), 61, 37, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        for (w, h) in [(20, 20), (90, 40), (30, 37), (60, 37)] {
+            let rect = Rect::new(0., 0., w as f32, h as f32);
+            let path = Path::new("cover-b0551.png");
+            let cover = load_image(path, rect, 1., Some(&bytes), ImageFit::Cover, None).unwrap();
+            let drawn = tiny_skia_cover(source.clone(), (w, h));
+            let pairs = cover.data().iter().zip(drawn.data());
+            let apart = pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            println!("B0551_COVER_APART size={w}x{h} max={apart}");
+            assert!(apart <= 1, "{w}x{h}: {apart} apart");
+        }
+    }
+    #[test]
+    #[ignore = "release timing; the B0551 check runs it with --release"]
+    fn b0551_cover_timing() {
+        // B0551: a 4000x3000 photo covering 800x800 and a 50 MP one covering 1920x1080, drawn by
+        // tiny-skia from the whole RGBA source (before) and by `resample` (now). Not the decode.
+        for (sw, sh, w, h) in [(4000, 3000, 800, 800), (8160, 6120, 1920, 1080)] {
+            let row: Vec<u8> = (0..sw)
+                .flat_map(|x| [(x / 7) as u8, (x / 3) as u8, 90])
+                .collect();
+            let rgb = image::RgbImage::from_raw(sw, sh, row.repeat(sh as usize)).unwrap();
+            let decoded = image::DynamicImage::ImageRgb8(rgb);
+            let start = Instant::now();
+            drop(tiny_skia_cover(decoded.to_rgba8(), (w, h)));
+            let before = start.elapsed().as_secs_f64() * 1e3;
+            let start = Instant::now();
+            drop(resample(&decoded, (w, h), ImageFit::Cover));
+            let now = start.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "B0551_COVER_TIMING {sw}x{sh}->{w}x{h} tiny_skia_ms={before:.1} resample_ms={now:.1}"
+            );
+        }
     }
     #[test]
     fn polygon_image_mask_clears_pixels_outside_hexagon() {
