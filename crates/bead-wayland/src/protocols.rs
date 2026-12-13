@@ -1914,7 +1914,56 @@ impl KeyboardHandler for App {
     }
 }
 
+/// Where keys and IME for a focused surface go (B0539).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum InputTarget {
+    Slot(u32),
+    Window,
+    Panel,
+    Bar,
+}
+
+/// The surface's group slot wins, then the standalone window, then this panel's own surface
+/// (`companion` is the panel, else the bar). A surface no one here owns takes no input.
+pub(super) fn input_target(
+    slot: Option<u32>,
+    window: bool,
+    companion: Option<bool>,
+) -> Option<InputTarget> {
+    Some(match (slot, window, companion) {
+        (Some(id), ..) => InputTarget::Slot(id),
+        (_, true, _) => InputTarget::Window,
+        (.., Some(true)) => InputTarget::Panel,
+        (.., Some(false)) => InputTarget::Bar,
+        _ => return None,
+    })
+}
+
 impl App {
+    pub(super) fn input_target_of(
+        &self,
+        surface: Option<&wl_surface::WlSurface>,
+    ) -> Option<InputTarget> {
+        let surface = surface?;
+        input_target(
+            self.slot_of_surface(surface),
+            self.window_surface() == Some(surface),
+            (self.surfaces.iter())
+                .find(|s| s.wl_surface() == surface)
+                .map(|s| s.companion),
+        )
+    }
+    /// IME preedit and commits go where keys on the IME's surface go (B0539).
+    fn deliver_ime(&mut self, event: UiEvent) {
+        match self.input_target_of(self.ime_surface.as_ref()) {
+            Some(InputTarget::Slot(id)) => {
+                self.in_slot(id, |app| app.deliver_ime(event));
+            }
+            Some(InputTarget::Window) => self.window_ui(event),
+            Some(target) => self.view_event(target == InputTarget::Panel, event),
+            None => {}
+        }
+    }
     fn deliver_key(
         &mut self,
         conn: &Connection,
@@ -1931,11 +1980,8 @@ impl App {
                 bead_core::profile::process_cpu_ns()
             );
         }
-        if let Some(id) = self
-            .keyboard_surface
-            .clone()
-            .and_then(|surface| self.slot_of_surface(&surface))
-        {
+        let input = self.input_target_of(self.keyboard_surface.as_ref());
+        if let Some(InputTarget::Slot(id)) = input {
             self.in_slot(id, |app| app.deliver_key(conn, qh, keyboard, serial, event));
             return;
         }
@@ -1958,28 +2004,18 @@ impl App {
             self.settle_scroll(&target);
             self.scrolls.interrupt(&target);
         }
-        if self.keyboard_surface.is_some()
-            && self.keyboard_surface.as_ref() == self.window_surface()
-        {
+        if input == Some(InputTarget::Window) {
             self.window_key(&event);
             return;
         }
-        if self
-            .keyboard_surface
-            .as_ref()
-            .is_some_and(|surface| self.surfaces.iter().any(|s| s.wl_surface() == surface))
-        {
+        if input.is_some() {
             self.active_input_output = self.keyboard_surface.as_ref().and_then(|surface| {
                 self.surfaces
                     .iter()
                     .find(|s| s.wl_surface() == surface)
                     .map(|s| s.output_name.clone())
             });
-            let panel = self.keyboard_surface.as_ref().is_some_and(|surface| {
-                self.surfaces
-                    .iter()
-                    .any(|s| s.companion && s.wl_surface() == surface)
-            });
+            let panel = input == Some(InputTarget::Panel);
             if panel {
                 self.edge_panel_pin();
             }
@@ -2192,15 +2228,12 @@ impl Dispatch<ZwpTextInputV3, ()> for App {
             }
             zwp_text_input_v3::Event::Done { .. } => {
                 let (preedit, commit, before, after) = std::mem::take(&mut state.ime_pending);
-                state.view_event(
-                    false,
-                    UiEvent::Ime {
-                        preedit,
-                        commit,
-                        before,
-                        after,
-                    },
-                );
+                state.deliver_ime(UiEvent::Ime {
+                    preedit,
+                    commit,
+                    before,
+                    after,
+                });
             }
             _ => {}
         }
@@ -2276,6 +2309,20 @@ impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, FrameData> for 
 #[cfg(test)]
 mod key_repeat_tests {
     use super::*;
+
+    #[test]
+    fn keys_and_ime_go_to_the_surface_owner() {
+        use InputTarget as T;
+        // A group slot's surface (a pearl, a group, an app window) is that slot's, always.
+        assert_eq!(input_target(Some(7), false, None), Some(T::Slot(7)));
+        assert_eq!(input_target(Some(7), true, Some(false)), Some(T::Slot(7)));
+        // Then the standalone window, then this panel's own surfaces: the panel or the bar.
+        assert_eq!(input_target(None, true, Some(false)), Some(T::Window));
+        assert_eq!(input_target(None, false, Some(true)), Some(T::Panel));
+        assert_eq!(input_target(None, false, Some(false)), Some(T::Bar));
+        // A surface no one here owns (the bar, seen from inside a slot) takes nothing.
+        assert_eq!(input_target(None, false, None), None);
+    }
     fn key(raw_code: u32) -> KeyEvent {
         KeyEvent {
             time: 0,

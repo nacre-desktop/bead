@@ -285,6 +285,9 @@ impl Group {
     pub(crate) fn key_repeat(&self) -> Option<bead_render::KeyRepeat> {
         self.panel.companion.as_ref()?.0.key_repeat
     }
+    pub(crate) fn source(&self) -> Option<&dyn SceneSource> {
+        self.panel.runtime.as_deref()
+    }
     pub(crate) fn alive(&self) -> bool {
         // B0518: a docked group lives as long as its source, so a prepared one waits unmapped.
         // B0521: the layer a detach left behind has no source and lives until its surfaces go.

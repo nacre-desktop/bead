@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Validated worker candidates and IME synchronization.
+use super::protocols::InputTarget;
 use super::*;
 /// A transaction's bake scales from tiers of scale120 values: the first tier that has any, else 1.
 /// B0451: a closed or reopening panel without a bar has only its last surface scale; at 1 its scene
@@ -1325,34 +1326,33 @@ impl App {
         let Some(input) = &self.text_input else {
             return;
         };
-        if self.ime_surface.is_none() {
-            return;
-        }
-        let panel_focus = self.keyboard_surface.as_ref().is_some_and(|p| {
-            self.surfaces
-                .iter()
-                .any(|s| s.companion && s.wl_surface() == p)
-        });
-        let source = if self.processing_panel {
-            self.runtime.as_ref()
-        } else if panel_focus {
-            self.panel.runtime.as_ref()
-        } else if self.options.primary_factory.is_some() {
-            let output = self.keyboard_surface.as_ref().and_then(|surface| {
-                self.surfaces
-                    .iter()
-                    .find(|s| s.wl_surface() == surface)
-                    .map(|s| s.output_name.as_str())
-            });
-            if output == self.active_output.as_deref() {
-                self.runtime.as_ref()
-            } else {
-                output
-                    .and_then(|output| self.output_sessions.get(output))
-                    .and_then(|session| session.source.as_ref())
+        // The source keys on the IME's surface reach (B0539). A panel commit holds the bar's
+        // runtime aside, and a slot sees no bar: the bar's own commit syncs it then.
+        let source = match self.input_target_of(self.ime_surface.as_ref()) {
+            None => return,
+            Some(InputTarget::Slot(id)) => (self.slots.iter())
+                .find(|g| g.id() == Some(id))
+                .and_then(|g| g.source()),
+            Some(InputTarget::Window) => self.window.as_ref().map(|w| &*w.source),
+            Some(InputTarget::Panel) if self.processing_panel => self.runtime.as_deref(),
+            Some(InputTarget::Panel) => self.panel.runtime.as_deref(),
+            Some(InputTarget::Bar) if self.processing_panel => return,
+            Some(InputTarget::Bar) if self.options.primary_factory.is_some() => {
+                let output = self.ime_surface.as_ref().and_then(|surface| {
+                    self.surfaces
+                        .iter()
+                        .find(|s| s.wl_surface() == surface)
+                        .map(|s| s.output_name.as_str())
+                });
+                if output == self.active_output.as_deref() {
+                    self.runtime.as_deref()
+                } else {
+                    output
+                        .and_then(|output| self.output_sessions.get(output))
+                        .and_then(|session| session.source.as_deref())
+                }
             }
-        } else {
-            self.runtime.as_ref()
+            Some(InputTarget::Bar) => self.runtime.as_deref(),
         };
         let current = source.and_then(|r| r.surrounding_text());
         let sensitive = source.is_some_and(|r| r.sensitive_input());

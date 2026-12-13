@@ -77,7 +77,7 @@ impl WindowSpec {
 pub(super) struct Win {
     window: Window,
     epoch: u64,
-    source: Box<dyn SceneSource>,
+    pub(super) source: Box<dyn SceneSource>,
     output_name: Option<String>,
     refresh_ns: u32,
     scene: Scene,
@@ -684,6 +684,7 @@ impl App {
                 win.source.state_summary()
             );
         }
+        self.sync_ime();
         self.window_draw();
     }
     fn window_draw(&mut self) {
