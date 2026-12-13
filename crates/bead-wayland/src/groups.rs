@@ -201,12 +201,20 @@ pub(crate) struct Hidden {
     focus: Vec<(Option<String>, bool)>,
 }
 impl Hidden {
-    /// A request for `app` while hidden (an IPC open, close or form, a host's close) decides for its
-    /// group: the show leaves it alone. `app_of`: a view's app.
-    pub(crate) fn forget(&mut self, app: &str, app_of: impl Fn(&str) -> Option<String>) {
-        self.groups
-            .retain(|c| app_of(&c.view).as_deref() != Some(app));
+    /// The groups `which` picks leave the show's reopen: a request made while hidden (an IPC open,
+    /// close or form, a host's close, a withdrawn offer) decides for them.
+    pub(crate) fn take(&mut self, which: impl Fn(&Closed) -> bool) -> Vec<Closed> {
+        let (taken, kept) = std::mem::take(&mut self.groups)
+            .into_iter()
+            .partition(which);
+        self.groups = kept;
+        taken
     }
+}
+/// B0547: an offer withdrawn while hidden takes the group it opened (ambient) with it, as it would
+/// have closed it shown.
+pub(crate) fn offer_withdrawn(closed: &Closed, view: &str) -> bool {
+    closed.ambient && closed.view == view
 }
 /// B0547: an open docked group a hide closed.
 pub(crate) struct Closed {
@@ -512,7 +520,14 @@ impl App {
     /// while hidden were taken out (`forget_closed`).
     pub(crate) fn show_groups(&mut self) {
         let hidden = std::mem::take(&mut self.hide_closed);
-        for closed in hidden.groups {
+        self.reopen_groups(hidden.groups);
+        let keys = focus_keys(hidden.focus, &self.panel, &self.slots).into_iter();
+        let order = keys.filter_map(|(key, p, pressed)| Some((key, p.output.clone()?, pressed)));
+        let order: Vec<_> = order.collect();
+        self.desk.focus.restore(order);
+    }
+    pub(crate) fn reopen_groups(&mut self, groups: Vec<Closed>) {
+        for closed in groups {
             if !(self.output.outputs()).any(|o| self.output_id(&o) == closed.output) {
                 continue;
             }
@@ -529,18 +544,14 @@ impl App {
                 eprintln!("PANEL_SHOW_ERROR view={view} {error}");
             }
         }
-        let keys = focus_keys(hidden.focus, &self.panel, &self.slots).into_iter();
-        let order = keys.filter_map(|(key, p, pressed)| Some((key, p.output.clone()?, pressed)));
-        let order: Vec<_> = order.collect();
-        self.desk.focus.restore(order);
     }
-    /// B0547: see `Hidden::forget`.
-    pub(crate) fn forget_closed(&mut self, view: Option<&str>) {
-        if let Some(app) = self.view_app(view) {
-            let mut hidden = std::mem::take(&mut self.hide_closed);
-            hidden.forget(&app, |view| self.view_app(Some(view)));
-            self.hide_closed = hidden;
-        }
+    /// B0547: `view`'s app's group leaves the show's reopen (`Hidden::take`).
+    pub(crate) fn hold_closed(&mut self, view: Option<&str>) -> Vec<Closed> {
+        let app = self.view_app(view);
+        let mut hidden = std::mem::take(&mut self.hide_closed);
+        let held = hidden.take(|c| app.is_some() && self.view_app(Some(&c.view)) == app);
+        self.hide_closed = hidden;
+        held
     }
     /// Close the open groups whose view `keep` refuses.
     pub(crate) fn close_groups(&mut self, keep: impl Fn(&str) -> bool) {
@@ -879,6 +890,7 @@ mod tests {
             let mut retiring = Group {
                 panel: std::mem::replace(&mut self.resident, next),
                 surfaces: Vec::new(),
+                shelved: None,
             };
             self.seq += 1;
             self.epochs += 1;
@@ -1638,7 +1650,7 @@ mod tests {
     }
 
     /// B0547, a model test (`App::hide_groups` and `App::show_groups` in miniature, sharing
-    /// `closed_group`, `hidden_close_pose`, `reopened`, `Hidden::forget` and the focus stack's
+    /// `closed_group`, `hidden_close_pose`, `reopened`, `Hidden::take` and the focus stack's
     /// `order` and `restore`): the show reopens each group the hide closed as it was. It shows at
     /// once (its open pose, as the resident does on show), warm with its state, or rebuilt cold
     /// from the state it saved when its park is gone; the keyboard goes back to the panel that held
@@ -1660,7 +1672,7 @@ mod tests {
         let mut hidden = desk.hide();
         assert!(APPS.iter().all(|view| !desk.shows(view)), "all closed");
         // While hidden: `close launcher` (IPC) decides for its group; the others park warm.
-        hidden.forget("bottom", |view| app_of(view).map(str::to_owned));
+        drop(hidden.take(|c| app_of(&c.view) == Some("bottom")));
         for view in ["dashboard", "control"] {
             desk.stage(view, UiEvent::Reload); // the worker answers the close
             desk.park_grace(desk.epoch(view));
@@ -1701,6 +1713,24 @@ mod tests {
             closed_group(&closed, "A".into()).is_none(),
             "a closed group stays closed"
         );
+    }
+
+    /// B0547, a model test (sharing `offer_withdrawn` with the offer's `!open` branch): an offer
+    /// withdrawn while hidden takes the group it opened (ambient), as it would have closed it
+    /// shown; the show does not bring it back. An open the user made stays for the show.
+    #[test]
+    fn an_offer_withdrawn_while_hidden_takes_its_group_for_good() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.open("control");
+        desk.in_view("dashboard", false, |desk| desk.resident.ambient = true); // an offer opened it
+        let mut hidden = desk.hide();
+        for view in ["dashboard", "control"] {
+            drop(hidden.take(|c| offer_withdrawn(c, view)));
+        }
+        desk.show(hidden);
+        assert!(!desk.shows("dashboard"), "its offer is gone");
+        assert!(desk.shows("control"), "the user's open stands");
     }
 
     /// B0520 (c): no slot decides the shared GL's shutdown from inside.

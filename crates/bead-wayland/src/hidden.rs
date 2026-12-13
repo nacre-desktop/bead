@@ -26,10 +26,11 @@ impl App {
             self.hide_groups();
         }
         self.rebuild_surfaces();
-        // B0547: the show reopens the pearls a hide (or an unplug meanwhile) took, above the bars,
-        // then the groups it closed.
-        self.restore_pearls();
         if !hidden {
+            // B0547: above the bars and lips: the pearls the hide shelved, those an unplug took
+            // meanwhile, then the groups it closed.
+            self.show_pearls();
+            self.restore_pearls();
             self.show_groups();
         }
     }
@@ -56,6 +57,7 @@ impl App {
             if let Some((_, cover)) = &mut self.panel.cover {
                 cover.clear();
             }
+            self.panel.dock_transition = None; // it shows docked, at rest
             return;
         }
         let keyboard_dismiss = self.panel.target

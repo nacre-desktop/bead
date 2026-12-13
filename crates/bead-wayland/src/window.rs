@@ -572,7 +572,7 @@ impl App {
                 .and_then(|panels| panels.resolve(None).ok())
                 .map(|(view, _)| view.to_owned());
             if let Some(view) = view
-                && let Err(error) = self.open_pearl(&view, info.name.as_deref(), None)
+                && let Err(error) = self.open_pearl(&view, info.name.as_deref(), None, None)
             {
                 self.fail(error);
             }

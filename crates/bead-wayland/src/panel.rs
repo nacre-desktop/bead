@@ -286,8 +286,10 @@ impl App {
             }
             "prepare" | "open" | "hover-open" | "toggle" => {
                 let name = call.args.first().and_then(serde_json::Value::as_str);
+                // B0547: this request decides for its group, which the show leaves alone.
+                let mut held = Vec::new();
                 if call.method != "prepare" {
-                    self.forget_closed(name); // B0547: this request decides for its group
+                    held = self.hold_closed(name);
                     self.set_hidden(false);
                 }
                 let requested = call
@@ -300,7 +302,9 @@ impl App {
                 );
                 let output = resolved.as_deref();
                 let center = call.args.get(1).and_then(|v| v.as_f64()).map(|v| v as f32);
-                if self.options.panels.is_some() && !call.args.is_empty() && name.is_none() {
+                let unnamed =
+                    self.options.panels.is_some() && !call.args.is_empty() && name.is_none();
+                let result = if unnamed {
                     Err("panel view needs a string".into())
                 } else if call.method == "prepare" {
                     self.request_panel_at(name, output, false, center)
@@ -331,7 +335,11 @@ impl App {
                     })
                     .unwrap_or_else(|| Err(OUTSIDE_GROUP.into()))
                     .map(|()| serde_json::Value::Null)
+                };
+                if result.is_err() {
+                    self.reopen_groups(held); // a failed request decides nothing
                 }
+                result
             }
             "hover-enter" | "hover-leave" => {
                 // The docked tab may hold the anchor too: the parent's leave must not drop it.
@@ -348,7 +356,7 @@ impl App {
                 let view = call.args.first().and_then(serde_json::Value::as_str);
                 match view.filter(|view| self.view_app(Some(view)).is_some()) {
                     Some(view) => {
-                        self.forget_closed(Some(view)); // B0547: it stays closed on show
+                        drop(self.hold_closed(Some(view))); // B0547: it stays closed on show
                         self.in_view(Some(view), false, |app| app.close_panel());
                     }
                     None => self.close_panel(),
@@ -369,8 +377,9 @@ impl App {
             "pearl-open" => {
                 let view = call.args.first().and_then(serde_json::Value::as_str);
                 let output = call.output.as_deref();
+                self.set_hidden(false); // B0547: a layer pearl draws only on a shown shell
                 view.ok_or_else(|| "pearl view needs a string".to_string())
-                    .and_then(|view| self.open_pearl(view, output, None))
+                    .and_then(|view| self.open_pearl(view, output, None, None))
                     .map(|id| serde_json::json!(id))
             }
             // B0521: an app group's window form: `window|dock|form-toggle <view> [slide|lift [ms]]`.
@@ -381,7 +390,7 @@ impl App {
                         .is_some_and(|view| self.view_app(Some(view)).is_some()) =>
             {
                 let view = call.args.first().and_then(serde_json::Value::as_str);
-                self.forget_closed(view); // B0547: this request decides for its group
+                let held = self.hold_closed(view); // B0547: this request decides for its group
                 self.set_hidden(false);
                 let view = view.filter(|view| self.view_app(Some(view)).is_some());
                 let settle = call.args.get(2).and_then(serde_json::Value::as_u64);
@@ -395,7 +404,7 @@ impl App {
                 };
                 let output = self.invocation_output(call.output.as_deref());
                 let (method, create) = (call.method.as_str(), call.method != "dock");
-                match (view, style) {
+                let result = match (view, style) {
                     (None, _) => Err("panel view has no app".into()),
                     (_, Err(error)) => Err(error),
                     (Some(view), Ok(style)) => self
@@ -404,7 +413,11 @@ impl App {
                         })
                         .unwrap_or_else(|| Err(pearls::groups::NOT_A_WINDOW.into()))
                         .map(|()| serde_json::Value::Null),
+                };
+                if result.is_err() {
+                    self.reopen_groups(held); // a failed request decides nothing
                 }
+                result
             }
             "dock" | "pearl-close" => {
                 let id = call

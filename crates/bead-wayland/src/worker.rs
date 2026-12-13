@@ -515,6 +515,9 @@ pub struct Source {
     reported: Option<String>,
     /// Resource jobs sent: parking waits for a mirror read after the worker finished them all.
     resource_jobs: u64,
+    /// B0547: a `Restore` and its job's number: until the worker answers it, its state is the saved
+    /// state (the mirror still holds the one from before).
+    restoring: Option<(u64, serde_json::Value)>,
     current: Scene,
     candidate: Option<Scene>,
     viewport: Option<(u32, u32)>,
@@ -541,6 +544,7 @@ impl Source {
             poisoned: false,
             reported: None,
             resource_jobs: 0,
+            restoring: None,
             current: fallback,
             candidate: None,
             viewport: None,
@@ -1508,6 +1512,10 @@ impl SceneSource for Source {
             }
             self.frame_pending = true;
         }
+        if let UiEvent::Restore(state) = &event {
+            let job = self.sent.load(std::sync::atomic::Ordering::Acquire) + 1;
+            self.restoring = Some((job, state.clone()));
+        }
         let content_scroll = match &event {
             UiEvent::Scroll { x, y, .. } | UiEvent::HorizontalScroll { x, y, .. } => self
                 .mirror
@@ -1553,7 +1561,11 @@ impl SceneSource for Source {
         self.mirror.summary.to_string()
     }
     fn saved_state(&self) -> serde_json::Value {
-        (*self.mirror.saved_state).clone()
+        let answered = self.transactions().map_or(0, |(answered, _)| answered);
+        match &self.restoring {
+            Some((job, state)) if answered < *job => state.clone(),
+            _ => (*self.mirror.saved_state).clone(),
+        }
     }
     fn resource_counts(&self) -> String {
         self.mirror.resources.clone()
@@ -3198,6 +3210,62 @@ mod tests {
             Some(Job::Stage(UiEvent::MotionAction { argument, .. }, _))
                 if argument == bead_core::Value::list(vec![serde_json::json!({"phase":"move","x":102})])
         ));
+    }
+    /// B0547: a source's saved state is read for the store, an unplug and a shell hide. A fresh
+    /// worker's mirror is empty until it answers its `Restore`, so a hide or a save before that
+    /// wrote nothing over the state; until then the staged state is the saved one.
+    #[test]
+    fn a_restore_is_the_saved_state_until_its_worker_answers() {
+        struct Saves(serde_json::Value);
+        impl SceneSource for Saves {
+            fn watch(
+                &mut self,
+                _: Box<dyn Fn(Result<(), String>) + Send>,
+            ) -> Result<(), Box<dyn Error>> {
+                Ok(())
+            }
+            fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+                if let UiEvent::Restore(state) = event {
+                    self.0 = serde_json::json!({ "restored": state });
+                }
+                Ok(Some(scene()))
+            }
+            fn validate(&self) -> Result<(), Box<dyn Error>> {
+                Ok(())
+            }
+            fn state_summary(&self) -> String {
+                String::new()
+            }
+            fn saved_state(&self) -> serde_json::Value {
+                self.0.clone()
+            }
+            fn commit(&mut self) -> bool {
+                true
+            }
+            fn error_scene(&mut self, _: String) -> Scene {
+                scene()
+            }
+        }
+        let factory = || Ok(Box::new(Saves(serde_json::Value::Null)) as Box<dyn SceneSource>);
+        let mut source = Source::new(Box::new(factory), scene());
+        let (sender, receiver) = mpsc::channel();
+        source.services(Box::new(move |event| {
+            let _ = sender.send(event);
+        }));
+        let state = serde_json::json!({"tab": 2});
+        source.stage(UiEvent::Restore(state.clone())).unwrap();
+        assert_eq!(source.saved_state(), state, "staged, not answered yet");
+        while source.transactions().unwrap().1 > 0 {
+            let packet = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            source.stage(packet).unwrap();
+            source.commit();
+        }
+        let answered = serde_json::json!({ "restored": state });
+        assert_eq!(
+            source.saved_state(),
+            answered,
+            "the worker's own, once it answered"
+        );
     }
     #[test]
     fn worker_requires_gpu_ack_before_store_commit_and_supplies_prebaked_pixels() {

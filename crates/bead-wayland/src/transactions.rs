@@ -425,6 +425,10 @@ impl App {
                 self.overlay_offer(&view, output.as_deref(), open);
                 return;
             }
+            if !open {
+                // B0547: a withdrawn offer closes, while hidden too, the group it opened.
+                drop((self.hide_closed).take(|c| pearls::groups::offer_withdrawn(c, &view)));
+            }
             let output = output.or_else(|| self.active_output.clone());
             // B0518: an offered app view is judged against its own group.
             self.in_view(Some(&view), open, |app| {
@@ -467,7 +471,7 @@ impl App {
                 return;
             }
             if matches!(*event, UiEvent::CompanionVisibility(false)) {
-                self.forget_closed(Some(&view)); // B0547: a host's close while hidden stands
+                drop(self.hold_closed(Some(&view))); // B0547: a host's close while hidden stands
             }
             let output = self
                 .active_output
@@ -590,6 +594,8 @@ impl App {
                 // A service-backed view can retire itself when its item vanishes.
                 // The epoch prevents an old worker from closing its replacement.
                 if matches!(&*event, UiEvent::CompanionVisibility(false)) {
+                    let view = self.panel.name.clone();
+                    drop(self.hold_closed(view.as_deref())); // B0547: it stays closed on show
                     self.close_panel();
                     return;
                 }
