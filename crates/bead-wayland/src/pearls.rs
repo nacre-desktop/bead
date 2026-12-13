@@ -282,6 +282,20 @@ pub(crate) fn goes_at_hide(kind: Option<Kind>, native: bool) -> bool {
     matches!(kind, Some(Kind::Pearl | Kind::Retiring)) && !toplevel(kind, native)
 }
 
+/// B0547: a hide's slots. Of those `goes_at_hide` picks, a layer on its way out goes; a layer pearl
+/// keeps its slot, worker and scene, and only its surface goes (shelved with its output) until the
+/// show.
+fn shelve(slots: &mut Vec<Group>) {
+    let native = |g: &Group| g.surfaces.iter().any(|s| s.native.is_some());
+    let goes = |g: &Group| goes_at_hide(g.panel.pearl.map(|i| i.kind), native(g));
+    slots.retain(|g| !goes(g) || g.is_pearl());
+    for g in slots.iter_mut().filter(|g| goes(g)) {
+        let s = g.surfaces.first();
+        g.shelved = s.map(|s| (s.output.clone(), s.output_name.clone()));
+        g.surfaces.clear();
+    }
+}
+
 /// A floating pearl as the store, an unplug and a hide remember it: its view on `origin`, the state
 /// it saved and its exact place.
 fn pearl_entry(panel: &PanelState, origin: String) -> Option<pearl::Entry> {
@@ -2330,6 +2344,7 @@ impl App {
                     .and_then(|name| self.output_named(name))
             })
             .or_else(|| self.slots[at].surfaces.first().map(|s| s.output.clone()))
+            .or_else(|| Some(self.slots[at].shelved.as_ref()?.0.clone())) // B0547: hidden
             .ok_or("no output to dock to")?;
         let mut g = self.slots.remove(at);
         // One docked panel at a time: whatever is open yields at once.
@@ -2631,11 +2646,12 @@ impl App {
         let (view, style) = (Some(entry.kind.as_str()), self.options.form_style);
         let opened = self.in_view(view, true, |app| {
             app.move_form("window", view, output.as_deref(), style)?;
-            if output.as_ref() != Some(&entry.origin) {
-                app.panel.home = Some(entry.origin.clone());
-                app.save_pearls(); // with its own output again, not the fallback
-            }
             app.panel_ui(UiEvent::Restore(entry.initial.clone()));
+            if output.as_ref() != Some(&entry.origin) {
+                app.panel.home = Some(entry.origin.clone()); // its own output, not the fallback
+            }
+            // B0547: the form's save ran before the Restore; this one has its state.
+            app.save_pearls();
             Ok::<_, String>(())
         });
         if let Some(Err(error)) = opened {
@@ -3765,8 +3781,7 @@ impl App {
         self.release_pearl_watch_if_idle();
     }
     /// B0547: a shell hide. A drag ends first, as its release would (and a compositor dock it
-    /// asked for lands now). Of the slots `goes_at_hide` picks, a layer on its way out goes; a layer
-    /// pearl keeps its slot, worker and scene, and only its surface goes until the show.
+    /// asked for lands now); then the slots are `shelve`d.
     pub(super) fn hide_pearls(&mut self) {
         self.gesture_release();
         if let Some((id, output)) = self.pending_promotion_dock.take()
@@ -3774,14 +3789,8 @@ impl App {
         {
             eprintln!("PEARL_DOCK_ERROR {error}");
         }
-        let native = |g: &Group| g.surfaces.iter().any(|s| s.native.is_some());
-        let goes = |g: &Group| goes_at_hide(g.panel.pearl.map(|i| i.kind), native(g));
-        self.slots.retain(|g| !goes(g) || g.is_pearl());
-        for g in self.slots.iter_mut().filter(|g| goes(g)) {
-            let s = g.surfaces.first();
-            g.shelved = s.map(|s| (s.output.clone(), s.output_name.clone()));
-            g.surfaces.clear();
-        }
+        shelve(&mut self.slots);
+        self.release_pearl_watch_if_idle();
     }
     /// B0547: the show puts each shelved pearl's layer back on its output, in slot (stacking)
     /// order, placed as an open places it; its worker never stopped, so it shows what it showed.
@@ -3875,22 +3884,39 @@ mod placement_tests {
         }
     }
 
-    /// B0547: a hide takes a layer pearl's surface only. Its slot, worker and scene live on,
-    /// shelved with its output, so the show draws what it showed; an unplug while hidden still
-    /// remembers it on that output.
+    /// B0547, a model test (`App::hide_pearls`' slots, sharing `shelve` and `Group::alive`): a hide
+    /// takes a layer pearl's surface only. Its slot, worker and scene live on, shelved with its
+    /// output, so the show draws what it showed; a layer a detach left behind goes; a window stays.
+    /// An unplug while hidden still remembers the pearl on that output. The output comes from the
+    /// pearl's surface, which a unit test cannot build, so the test sets it as `shelve` would.
     #[test]
     fn a_shelved_pearl_keeps_its_slot_and_worker() {
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let connection = wayland_client::Connection::from_socket(client).unwrap();
         let output = wl_output::WlOutput::inert(connection.backend().downgrade());
-        let mut g = Group::empty(0, Some("clock".into()), None);
         let rect = pearl::Rect::new(1400., 80., 320., 200.);
-        g.panel.pearl = Some(Info {
-            id: 1,
-            kind: Kind::Pearl,
-            rect,
-        });
-        g.panel.runtime = Some(Box::new(Saved(serde_json::json!({"zone": "UTC"}))));
+        let slot = |id: u32, kind: Kind| {
+            let mut g = Group::empty(0, Some(format!("view{id}")), None);
+            g.panel.pearl = Some(Info { id, kind, rect });
+            g.panel.runtime = Some(Box::new(Saved(serde_json::json!({"zone": "UTC"}))));
+            g
+        };
+        let mut slots = vec![
+            slot(1, Kind::Pearl),
+            slot(2, Kind::Retiring),
+            slot(3, Kind::Window),
+        ];
+        shelve(&mut slots);
+        let kinds: Vec<_> = slots
+            .iter()
+            .map(|g| g.panel.pearl.map(|i| i.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [Some(Kind::Pearl), Some(Kind::Window)],
+            "the pearl keeps its slot"
+        );
+        let g = &mut slots[0];
         assert!(
             !g.alive(),
             "a pearl with no surface and nothing shelved is gone"
@@ -3898,7 +3924,7 @@ mod placement_tests {
         g.shelved = Some((output, "A".into()));
         assert!(g.alive(), "shelved, it lives on");
         let entry = g.remembered().unwrap();
-        assert_eq!((entry.origin.as_str(), entry.kind.as_str()), ("A", "clock"));
+        assert_eq!((entry.origin.as_str(), entry.kind.as_str()), ("A", "view1"));
         assert_eq!(entry.initial, serde_json::json!({"zone": "UTC"}));
         assert_eq!(entry.placement.map(|p| p.rect()), Some(rect));
     }

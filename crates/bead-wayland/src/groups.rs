@@ -218,7 +218,7 @@ pub(crate) fn offer_withdrawn(closed: &Closed, view: &str) -> bool {
 }
 /// B0547: an open docked group a hide closed.
 pub(crate) struct Closed {
-    view: String,
+    pub(crate) view: String,
     output: String,
     center: Option<f32>,
     anchor: Option<PanelAnchor>,

@@ -22,6 +22,8 @@ struct Mirror {
     dormant_ready: bool,
     /// Resource jobs the worker had finished when this was read (B0392).
     resource_jobs: u64,
+    /// B0547: `Restore`s the worker had staged when this was read.
+    restores: u64,
     wakeup_at: Option<std::time::Instant>,
     drag_visuals: Vec<crate::DragVisual>,
     focused_dismiss: bool,
@@ -53,7 +55,7 @@ impl Mirror {
         source: &dyn SceneSource,
         cache: &bead_render::tree::TreeCache,
         stack_bytes: usize,
-        resource_jobs: u64,
+        (resource_jobs, restores): (u64, u64),
         animation_frame: bool,
         last: &mut Arc<Self>,
     ) -> Arc<Self> {
@@ -68,6 +70,7 @@ impl Mirror {
         *last = Arc::new(Self {
             dormant_ready: source.dormant_ready(),
             resource_jobs,
+            restores,
             retained_bytes: source.warm_retained_bytes().and_then(|bytes| {
                 bytes
                     .checked_add(stack_bytes)?
@@ -515,9 +518,10 @@ pub struct Source {
     reported: Option<String>,
     /// Resource jobs sent: parking waits for a mirror read after the worker finished them all.
     resource_jobs: u64,
-    /// B0547: a `Restore` and its job's number: until the worker answers it, its state is the saved
-    /// state (the mirror still holds the one from before).
-    restoring: Option<(u64, serde_json::Value)>,
+    /// B0547: the last `Restore` staged, and how many were: until a mirror read after the worker
+    /// staged them all comes back, its state is the saved state (the mirror holds an older one).
+    restoring: Option<serde_json::Value>,
+    restores: u64,
     current: Scene,
     candidate: Option<Scene>,
     viewport: Option<(u32, u32)>,
@@ -545,6 +549,7 @@ impl Source {
             reported: None,
             resource_jobs: 0,
             restoring: None,
+            restores: 0,
             current: fallback,
             candidate: None,
             viewport: None,
@@ -922,6 +927,7 @@ impl SceneSource for Source {
                 let mut absorbed = Absorbed::default();
                 let mut cpu_preps = 0u32;
                 let mut resource_jobs = 0u64;
+                let mut restores = 0u64; // B0547: `Restore`s staged, for the mirror
                 let mut running: Option<(std::time::Instant, u64, String, bool, Vec<String>)> = None;
                 'actor: loop {
                     if let Some((at, cpu, kind, animation, keys)) = running.take() {
@@ -1059,6 +1065,7 @@ impl SceneSource for Source {
                             let animation_frame =
                                 matches!(&event, UiEvent::Model(values) if values.is_empty());
                             let reload = matches!(event, UiEvent::Reload);
+                            restores += u64::from(matches!(event, UiEvent::Restore(_)));
                             // Not empty-Model frames: a closing animation runs on them.
                             let closed_settles = matches!(&event, UiEvent::Model(values) if !values.is_empty())
                                 || matches!(&event, UiEvent::WallpaperPalette(_));
@@ -1101,7 +1108,7 @@ impl SceneSource for Source {
                                             source.as_ref(),
                                             &cache,
                                             stack_bytes,
-                                            resource_jobs,
+                                            (resource_jobs, restores),
                                             animation_frame,
                                             &mut mirrored,
                                         )),
@@ -1160,7 +1167,7 @@ impl SceneSource for Source {
                                         source.as_ref(),
                                         &cache,
                                         stack_bytes,
-                                        resource_jobs,
+                                        (resource_jobs, restores),
                                         animation_frame,
                                         &mut mirrored,
                                     )),
@@ -1328,7 +1335,7 @@ impl SceneSource for Source {
                                                         source.as_ref(),
                                                         &cache,
                                                         stack_bytes,
-                                                        resource_jobs,
+                                                        (resource_jobs, restores),
                                                         animation_frame,
                                                         &mut mirrored,
                                                     )),
@@ -1350,7 +1357,7 @@ impl SceneSource for Source {
                                                             source.as_ref(),
                                                             &cache,
                                                             stack_bytes,
-                                                            resource_jobs,
+                                                            (resource_jobs, restores),
                                                             animation_frame,
                                                             &mut mirrored,
                                                         )),
@@ -1475,6 +1482,9 @@ impl SceneSource for Source {
             }
             if let Some(mirror) = &packet.mirror {
                 self.mirror = mirror.clone();
+                if mirror.restores >= self.restores {
+                    self.restoring = None;
+                }
             }
             if self.report(&packet) {
                 eprintln!("UI_ERROR {}", packet.error.as_deref().unwrap_or_default());
@@ -1513,8 +1523,7 @@ impl SceneSource for Source {
             self.frame_pending = true;
         }
         if let UiEvent::Restore(state) = &event {
-            let job = self.sent.load(std::sync::atomic::Ordering::Acquire) + 1;
-            self.restoring = Some((job, state.clone()));
+            (self.restoring, self.restores) = (Some(state.clone()), self.restores + 1);
         }
         let content_scroll = match &event {
             UiEvent::Scroll { x, y, .. } | UiEvent::HorizontalScroll { x, y, .. } => self
@@ -1561,11 +1570,8 @@ impl SceneSource for Source {
         self.mirror.summary.to_string()
     }
     fn saved_state(&self) -> serde_json::Value {
-        let answered = self.transactions().map_or(0, |(answered, _)| answered);
-        match &self.restoring {
-            Some((job, state)) if answered < *job => state.clone(),
-            _ => (*self.mirror.saved_state).clone(),
-        }
+        let restoring = self.restoring.clone();
+        restoring.unwrap_or_else(|| (*self.mirror.saved_state).clone())
     }
     fn resource_counts(&self) -> String {
         self.mirror.resources.clone()
@@ -3213,7 +3219,8 @@ mod tests {
     }
     /// B0547: a source's saved state is read for the store, an unplug and a shell hide. A fresh
     /// worker's mirror is empty until it answers its `Restore`, so a hide or a save before that
-    /// wrote nothing over the state; until then the staged state is the saved one.
+    /// wrote nothing over the state; until a mirror read after the Restore comes back (not one
+    /// of a job before it, not a count a queue merge moved on), the staged state is the saved one.
     #[test]
     fn a_restore_is_the_saved_state_until_its_worker_answers() {
         struct Saves(serde_json::Value);
@@ -3253,9 +3260,11 @@ mod tests {
             let _ = sender.send(event);
         }));
         let state = serde_json::json!({"tab": 2});
+        // A job before it answers first: its mirror predates the Restore.
+        source.stage(UiEvent::Reload).unwrap();
         source.stage(UiEvent::Restore(state.clone())).unwrap();
-        assert_eq!(source.saved_state(), state, "staged, not answered yet");
         while source.transactions().unwrap().1 > 0 {
+            assert_eq!(source.saved_state(), state, "staged, not answered yet");
             let packet = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
             source.stage(packet).unwrap();
             source.commit();

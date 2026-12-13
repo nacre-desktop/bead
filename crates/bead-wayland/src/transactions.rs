@@ -594,8 +594,11 @@ impl App {
                 // A service-backed view can retire itself when its item vanishes.
                 // The epoch prevents an old worker from closing its replacement.
                 if matches!(&*event, UiEvent::CompanionVisibility(false)) {
-                    let view = self.panel.name.clone();
-                    drop(self.hold_closed(view.as_deref())); // B0547: it stays closed on show
+                    // B0547: a group's view that retired itself stays closed on show.
+                    if self.panel.grouped() {
+                        let view = self.panel.name.clone();
+                        drop((self.hide_closed).take(|c| Some(&c.view) == view.as_ref()));
+                    }
                     self.close_panel();
                     return;
                 }
