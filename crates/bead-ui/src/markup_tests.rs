@@ -1410,6 +1410,8 @@ fn radial_layers_parse_into_the_box_and_every_bad_value_is_a_markup_error() {
         parsed[0].stops[2].1[3],
         (f64::from(parsed[0].stops[0].1[3]) * 0.5).round() as u8
     );
+    // B0541: an empty table is no layers, not an error.
+    radial_scene("{}").unwrap();
     // Absent is today's box: no layers, one plain fill.
     let plain = fixture();
     fs::write(

@@ -72,7 +72,9 @@ impl GraphData {
             _ => None,
         };
         let highlight = match p("highlight") {
+            // B0541: an empty Luau table arrives as an empty object; it is the empty list.
             None | Some(Json::Null) => Vec::new(),
+            Some(Json::Object(empty)) if empty.is_empty() => Vec::new(),
             Some(Json::Array(ids)) => ids
                 .iter()
                 .map(|v| id(v).ok_or_else(|| source.error("highlight must list node ids")))
@@ -134,6 +136,7 @@ impl GraphData {
         let mut group_count = 0;
         match self.style.get("groups") {
             None => {}
+            Some(Json::Object(empty)) if empty.is_empty() => {}
             Some(Json::Array(list)) if list.len() <= MAX_GROUPS => {
                 for (slot, role) in groups.iter_mut().zip(list) {
                     *slot = crate::layout::color(Some(role), d.node, palette, source)?;
@@ -1195,6 +1198,16 @@ return ui.Column{{id="root",width=400,height=300,
         assert_eq!(answer.command_revision, c.command_revision);
         assert!(answer.settled, "the settle restarted");
         assert_eq!(&*answer.positions, &*c.positions);
+    }
+
+    /// B0541: an empty Luau table is the empty list for `highlight` and `style.groups`.
+    #[test]
+    fn an_empty_table_is_an_empty_highlight_and_group_list() {
+        let source = view("Beta")
+            .replace(r#"highlight=ui.bind("lit")"#, "highlight={}")
+            .replace("node_radius=1", "node_radius=1,groups={}");
+        let (_f, s) = session_with(&source);
+        assert!(s.graphs.contains_key("root.canvas"));
     }
 
     #[test]

@@ -832,6 +832,8 @@ pub struct RadialSpec {
 fn radial_layers(p: &Props<'_>, source: &Source) -> Result<Vec<RadialSpec>, Diagnostic> {
     let layers = match p.get("radial") {
         None => return Ok(Vec::new()),
+        // B0541: an empty Luau table arrives as an empty object; it is the empty list.
+        Some(Json::Object(empty)) if empty.is_empty() => return Ok(Vec::new()),
         Some(Json::Array(layers)) if layers.len() <= 6 => layers,
         Some(_) => return Err(source.error("radial must be a list of 1..6 layer tables")),
     };
