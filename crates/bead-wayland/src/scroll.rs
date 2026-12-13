@@ -349,6 +349,27 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_target_keeps_no_viewport_state() {
+        let mut state = State::default();
+        for target in [Target::Panel(1), Target::Panel(2)] {
+            let id = (target.clone(), "list".to_owned());
+            state.steps.insert(id, Steps::default());
+            state.views.insert((target, false), "list".into());
+        }
+        state.retire(&Target::Panel(1));
+        let kept = |state: &State, t: Target| {
+            let steps = state.steps.keys().any(|(k, _)| *k == t);
+            (steps, state.views.keys().any(|(k, _)| *k == t))
+        };
+        assert_eq!(kept(&state, Target::Panel(1)), (false, false));
+        assert_eq!(
+            kept(&state, Target::Panel(2)),
+            (true, true),
+            "another stays"
+        );
+    }
+
+    #[test]
     fn canvas_motion_is_epoch_isolated_and_cancelled_on_retirement() {
         let started = Instant::now();
         let canvas = Target::Canvas(8);
@@ -1149,6 +1170,13 @@ impl State {
         self.planes.0.retain(|(t, _), _| t != target);
         self.end_idle();
     }
+    /// B0540: a retired target's stepped and last viewports go with its motion: keyed by its
+    /// epoch, they would pile up with every panel opened and released.
+    fn retire(&mut self, target: &Target) {
+        self.interrupt(target);
+        self.steps.retain(|(t, _), _| t != target);
+        self.views.retain(|(t, _), _| t != target);
+    }
     fn stop(&mut self, target: &Target) {
         self.motions.retain(|(t, _), _| t != target);
         self.flings.retain(|(t, _), _| t != target);
@@ -1689,7 +1717,7 @@ impl App {
         if let Some((_, token)) = self.scrolls.wakeups.remove(target) {
             self.loop_handle.remove(token);
         }
-        self.scrolls.interrupt(target);
+        self.scrolls.retire(target);
     }
     /// Resolve only live surface identities: closed/replaced slots never drive old motion.
     pub(super) fn scroll_surface_target(&self, surface: &wl_surface::WlSurface) -> Option<Target> {
