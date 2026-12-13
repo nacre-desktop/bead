@@ -101,6 +101,12 @@ impl PanelState {
         use pearls::Kind::{Docked, Lifted, Window};
         (self.pearl).is_some_and(|info| matches!(info.kind, Docked | Window | Lifted))
     }
+    /// B0550: a view selected here is announced as the resident's selection (`PanelSelected`)
+    /// by no group in any form, nor a detach's leftover layer (B0518 kept out only docked ones
+    /// and that layer). A pearl still announces.
+    pub(super) fn announces_selection(&self) -> bool {
+        !self.docked() && !self.grouped()
+    }
     /// B0546: a new close token from the App-wide epoch sequence `seq`, so none repeats: a group
     /// reopened warm takes its old epoch in a new slot, where a count restarted at 0 matched the
     /// keep-alive and park timers of a close before it.

@@ -484,7 +484,7 @@ impl App {
         if self.panel.name.as_deref() == Some(name) {
             return Ok(None);
         }
-        if !self.panel.docked() {
+        if self.panel.announces_selection() {
             self.notify_panel_owner(UiEvent::PanelSelected(name.to_owned()));
         }
         let name = name.to_owned();

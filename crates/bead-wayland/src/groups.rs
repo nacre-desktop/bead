@@ -782,6 +782,10 @@ mod tests {
         /// The panel in place takes `view` and opens it; its first frame is still to come.
         fn open_here(&mut self, view: &str) {
             if self.resident.name.as_deref() != Some(view) {
+                if self.resident.announces_selection() {
+                    self.heard
+                        .push(format!("{:?}", UiEvent::PanelSelected(view.into())));
+                }
                 self.release_here(); // select_panel: the old view retires
                 self.resident.name = Some(view.into());
             }
@@ -2134,5 +2138,24 @@ mod tests {
             );
             assert_eq!(desk.heard.join(" "), heard, "window: {window}");
         }
+    }
+
+    /// B0550: a group that restarts in place (a `view.open` inside it), in any form, is never the
+    /// resident's selection: no `PanelSelected`. The resident's own selection still is one.
+    #[test]
+    fn a_group_restarting_in_place_is_never_the_residents_selection() {
+        for kind in [Kind::Docked, Kind::Window, Kind::Lifted] {
+            let mut desk = Desk::new();
+            desk.open("dashboard");
+            let form = |desk: &mut Desk| desk.resident.pearl.as_mut().unwrap().kind = kind;
+            assert!(desk.in_view("dashboard", false, form));
+            desk.open("dashboard-media");
+            assert!(desk.shows("dashboard-media"), "{kind:?}");
+            let heard = desk.heard.join(" ");
+            assert!(!heard.contains("PanelSelected"), "{kind:?}: {heard}");
+        }
+        let mut desk = Desk::new();
+        desk.open(POPOUT);
+        assert_eq!(desk.heard, [format!("PanelSelected({POPOUT:?})")]);
     }
 }
