@@ -147,7 +147,7 @@ pub(super) fn key_command(keysym: Keysym, ctrl: bool) -> Option<&'static str> {
         Keysym::Page_Down | Keysym::KP_Page_Down => "page-down",
         Keysym::Home => "home",
         Keysym::End => "end",
-        Keysym::Delete => "delete",
+        Keysym::Delete | Keysym::KP_Delete => "delete",
         Keysym::a if ctrl => "select-all",
         Keysym::c if ctrl => "clipboard-copy",
         Keysym::x if ctrl => "clipboard-cut",
@@ -1081,6 +1081,9 @@ mod key_command_tests {
         // Shift, Ctrl's own press, an F-key, a control character: no Key event, so no cut.
         assert!(!key_edits(Keysym::Shift_L, None) && !key_edits(Keysym::Control_L, None));
         assert!(!key_edits(Keysym::F5, Some("")) && !key_edits(Keysym::Escape, Some("\u{1b}")));
+        // Keypad Delete with NumLock off ("\x7f") is no edit but Delete's command.
+        assert!(!key_edits(Keysym::KP_Delete, Some("\u{7f}")));
+        assert_eq!(key_command(Keysym::KP_Delete, false), Some("delete"));
     }
 
     #[test]
