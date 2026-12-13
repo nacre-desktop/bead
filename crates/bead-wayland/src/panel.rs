@@ -285,10 +285,11 @@ impl App {
                 Ok(serde_json::Value::Null)
             }
             "prepare" | "open" | "hover-open" | "toggle" => {
+                let name = call.args.first().and_then(serde_json::Value::as_str);
                 if call.method != "prepare" {
+                    self.forget_closed(name); // B0547: this request decides for its group
                     self.set_hidden(false);
                 }
-                let name = call.args.first().and_then(serde_json::Value::as_str);
                 let requested = call
                     .output
                     .as_deref()
@@ -347,6 +348,7 @@ impl App {
                 let view = call.args.first().and_then(serde_json::Value::as_str);
                 match view.filter(|view| self.view_app(Some(view)).is_some()) {
                     Some(view) => {
+                        self.forget_closed(Some(view)); // B0547: it stays closed on show
                         self.in_view(Some(view), false, |app| app.close_panel());
                     }
                     None => self.close_panel(),
@@ -378,8 +380,9 @@ impl App {
                     || (call.args.first().and_then(serde_json::Value::as_str))
                         .is_some_and(|view| self.view_app(Some(view)).is_some()) =>
             {
-                self.set_hidden(false);
                 let view = call.args.first().and_then(serde_json::Value::as_str);
+                self.forget_closed(view); // B0547: this request decides for its group
+                self.set_hidden(false);
                 let view = view.filter(|view| self.view_app(Some(view)).is_some());
                 let settle = call.args.get(2).and_then(serde_json::Value::as_u64);
                 let style = match call.args.get(1).and_then(serde_json::Value::as_str) {

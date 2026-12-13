@@ -148,6 +148,8 @@ pub(super) struct App {
     pub(super) guide_ids: std::collections::BTreeMap<String, u32>,
     pub(super) guide_last: std::collections::BTreeMap<String, std::sync::Arc<Guide>>,
     pub(super) pending_pearls: Vec<bead_core::pearl::Entry>,
+    /// B0547: the docked groups a hide closed, for the show to reopen.
+    pub(super) hide_closed: pearls::groups::Hidden,
     pub(super) pearl_watch: Option<Box<dyn Send>>,
     pub(super) pearl_save_pending: bool,
     pub(super) pending_promotion_dock: Option<(u32, Option<String>)>,
@@ -517,6 +519,7 @@ pub fn run_runtime(
         guide_ids: Default::default(),
         guide_last: Default::default(),
         pending_pearls: Vec::new(),
+        hide_closed: Default::default(),
         pearl_watch: None,
         pearl_save_pending: false,
         pending_promotion_dock: None,

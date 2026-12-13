@@ -94,6 +94,25 @@ impl<O: PartialEq + Clone> FocusStack<O> {
             self.idle.push(output);
         }
     }
+    /// B0547: the order a hide takes down, oldest first: each key, and whether a press focused it.
+    pub(crate) fn order(&self) -> Vec<(u32, bool)> {
+        self.order.iter().map(|e| (e.key, e.pressed)).collect()
+    }
+    /// B0547: a show puts that order back (keys as they are now) above the opens that reopened
+    /// them, which take nothing from a window that held the keyboard before the hide.
+    pub(crate) fn restore(&mut self, order: Vec<(u32, O, bool)>) {
+        for (key, output, pressed) in order {
+            self.order.retain(|e| e.key != key);
+            let (takes, opened) = (Takes::Now, false); // `takes` until `sync` says otherwise
+            (self.order).push(Entry {
+                key,
+                output,
+                takes,
+                pressed,
+                opened,
+            });
+        }
+    }
     pub(crate) fn top(&self, output: &O) -> Option<u32> {
         if self.idle.contains(output) {
             return None;

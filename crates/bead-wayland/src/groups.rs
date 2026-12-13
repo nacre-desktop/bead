@@ -186,9 +186,94 @@ pub(crate) fn hides_with_shell(panel: &PanelState) -> bool {
     panel.grouped() && !panel.windowed()
 }
 /// B0540: a close settled under a hidden shell never drew its motion, which still stands open: it
-/// takes its closed pose, as a release does, so the next open slides in again.
-pub(crate) fn hidden_close_pose(panel: &mut PanelState) {
-    panel.animations = Default::default();
+/// takes its closed pose, as a release does, so the next open slides in again. B0547: the open
+/// pose it had is returned, for the show to put back.
+pub(crate) fn hidden_close_pose(panel: &mut PanelState) -> bead_core::animation::Animations {
+    std::mem::take(&mut panel.animations)
+}
+/// B0547: what a hide closed, for the show to put back as it was.
+#[derive(Default)]
+pub(crate) struct Hidden {
+    /// The open docked groups, in slot order.
+    groups: Vec<Closed>,
+    /// The keyboard order then, oldest first: a group's view (None: the resident), and whether a
+    /// press focused it.
+    focus: Vec<(Option<String>, bool)>,
+}
+impl Hidden {
+    /// A request for `app` while hidden (an IPC open, close or form, a host's close) decides for its
+    /// group: the show leaves it alone. `app_of`: a view's app.
+    pub(crate) fn forget(&mut self, app: &str, app_of: impl Fn(&str) -> Option<String>) {
+        self.groups
+            .retain(|c| app_of(&c.view).as_deref() != Some(app));
+    }
+}
+/// B0547: an open docked group a hide closed.
+pub(crate) struct Closed {
+    view: String,
+    output: String,
+    center: Option<f32>,
+    anchor: Option<PanelAnchor>,
+    origin: Option<(Rect, f32)>,
+    ambient: bool,
+    /// For a rebuild: its park may be gone by the show.
+    saved: serde_json::Value,
+    /// Its open pose (`hidden_close_pose`), so it shows at once, as the resident does.
+    pose: bead_core::animation::Animations,
+}
+/// B0547: an open group the hide is about to close, as the show needs it (`output`: its name).
+pub(crate) fn closed_group(panel: &PanelState, output: String) -> Option<Closed> {
+    let saved = panel.runtime.as_ref().map(|source| source.saved_state());
+    Some(Closed {
+        view: panel.name.clone().filter(|_| panel.target)?,
+        output,
+        center: panel.center,
+        anchor: panel.anchor,
+        origin: panel.origin,
+        ambient: panel.ambient,
+        saved: saved.unwrap_or_default(),
+        pose: Default::default(),
+    })
+}
+/// B0547: a group the show reopened takes back its open pose and its place; rebuilt cold, it
+/// returns the state it saved, for its view to hear as `Restore`.
+pub(crate) fn reopened(panel: &mut PanelState, closed: Closed) -> Option<serde_json::Value> {
+    (panel.animations, panel.origin) = (closed.pose, closed.origin);
+    panel.ambient = closed.ambient;
+    let cold = panel.open.as_ref().is_some_and(|open| open.cold);
+    cold.then_some(closed.saved)
+}
+/// B0547: the keyboard order by view (None: the resident), as a warm reopen may take a new slot.
+fn focus_views(order: Vec<(u32, bool)>, slots: &[Group]) -> Vec<(Option<String>, bool)> {
+    let slot = |key| slots.iter().find(|g| g.id() == Some(key));
+    let view = |key| match key {
+        0 => Some(None),
+        key => Some(Some(slot(key)?.panel.name.clone()?)),
+    };
+    let views = order
+        .into_iter()
+        .map(|(key, pressed)| Some((view(key)?, pressed)));
+    views.flatten().collect()
+}
+/// B0547: and back, after the show: each view's panel, if it is open in the focus stack again.
+fn focus_keys<'a>(
+    views: Vec<(Option<String>, bool)>,
+    resident: &'a PanelState,
+    slots: &'a [Group],
+) -> Vec<(u32, &'a PanelState, bool)> {
+    let key = |view: Option<String>| match view {
+        None => Some((0, resident)),
+        Some(view) => {
+            let named = |g: &&Group| g.panel.name.as_deref() == Some(view.as_str());
+            let g = slots.iter().find(|g| g.panel.docked() && named(g))?;
+            Some((g.id()?, &g.panel))
+        }
+    };
+    let keys = views.into_iter().filter_map(|(view, pressed)| {
+        let (key, p) = key(view).filter(|(_, p)| p.target && p.dismiss.is_some())?;
+        Some((key, p, pressed))
+    });
+    keys.collect()
 }
 /// B0534: a host transaction for `view` is heard by its app's group in any form (a window as the
 /// docked group), and by any other panel only while it shows the view.
@@ -395,10 +480,19 @@ impl App {
     /// settles at once as its last frame would (`unmap_closed_panel`: the tab goes, the layer
     /// unmaps, the park grace starts) and its motion takes the closed pose. The group parks warm
     /// once its worker has answered the close, as after any close.
+    /// B0547: each open one is remembered (`Hidden`), with the keyboard order by view, as a warm
+    /// reopen may take a new slot.
     pub(crate) fn hide_groups(&mut self) {
+        let focus = focus_views(self.desk.focus.order(), &self.slots);
+        self.hide_closed = Hidden {
+            groups: Vec::new(),
+            focus,
+        };
         let groups = self.slots.iter().filter(|g| hides_with_shell(&g.panel));
         for id in groups.filter_map(Group::id).collect::<Vec<_>>() {
-            self.in_slot(id, |app| {
+            let closed = self.in_slot(id, |app| {
+                let output = app.panel.output.as_ref().map(|o| app.output_id(o));
+                let closed = output.and_then(|output| closed_group(&app.panel, output));
                 app.close_panel();
                 let mapped = (app.surfaces.iter().enumerate())
                     .filter(|(_, s)| s.companion && !s.panel_unmapped)
@@ -406,8 +500,46 @@ impl App {
                 for i in mapped.collect::<Vec<_>>() {
                     app.unmap_closed_panel(i);
                 }
-                hidden_close_pose(&mut app.panel);
+                let pose = hidden_close_pose(&mut app.panel);
+                closed.map(|closed| Closed { pose, ..closed })
             });
+            self.hide_closed.groups.extend(closed.flatten());
+        }
+    }
+    /// B0547: the show reopens what the hide closed, as it was: each group on its output (one that
+    /// went stays closed) where it was docked, warm from its park or rebuilt from its saved state,
+    /// at its open pose; then the keyboard order of the hide comes back. Opens and closes made
+    /// while hidden were taken out (`forget_closed`).
+    pub(crate) fn show_groups(&mut self) {
+        let hidden = std::mem::take(&mut self.hide_closed);
+        for closed in hidden.groups {
+            if !(self.output.outputs()).any(|o| self.output_id(&o) == closed.output) {
+                continue;
+            }
+            let view = closed.view.clone();
+            let (output, center, anchor) = (closed.output.clone(), closed.center, closed.anchor);
+            let reopen = |app: &mut App| {
+                app.request_panel_anchored(Some(&view), Some(&output), true, center, anchor)?;
+                if let Some(saved) = reopened(&mut app.panel, closed) {
+                    app.panel_ui(UiEvent::Restore(saved));
+                }
+                Ok::<_, String>(())
+            };
+            if let Some(Err(error)) = self.in_view(Some(&view), true, reopen) {
+                eprintln!("PANEL_SHOW_ERROR view={view} {error}");
+            }
+        }
+        let keys = focus_keys(hidden.focus, &self.panel, &self.slots).into_iter();
+        let order = keys.filter_map(|(key, p, pressed)| Some((key, p.output.clone()?, pressed)));
+        let order: Vec<_> = order.collect();
+        self.desk.focus.restore(order);
+    }
+    /// B0547: see `Hidden::forget`.
+    pub(crate) fn forget_closed(&mut self, view: Option<&str>) {
+        if let Some(app) = self.view_app(view) {
+            let mut hidden = std::mem::take(&mut self.hide_closed);
+            hidden.forget(&app, |view| self.view_app(Some(view)));
+            self.hide_closed = hidden;
         }
     }
     /// Close the open groups whose view `keep` refuses.
@@ -514,6 +646,9 @@ mod tests {
         }
         fn dormant_ready(&self) -> bool {
             !self.owes
+        }
+        fn saved_state(&self) -> serde_json::Value {
+            serde_json::from_str(&self.store).unwrap_or_default()
         }
         fn outside_dismiss(&self) -> bool {
             !self.pinned
@@ -631,9 +766,11 @@ mod tests {
                 self.release_here(); // select_panel: the old view retires
                 self.resident.name = Some(view.into());
             }
+            let mut cold = false;
             if self.resident.runtime.is_none() {
                 let warm = self.warm.take(false, view);
-                self.factories += usize::from(warm.is_none());
+                cold = warm.is_none();
+                self.factories += usize::from(cold);
                 self.epochs += 1;
                 // start_panel: a warm source keeps its epoch.
                 self.resident.epoch = warm.as_ref().map_or(self.epochs, |entry| entry.epoch);
@@ -652,7 +789,7 @@ mod tests {
             self.resident.open = Some(protocols::PanelOpen {
                 epoch: self.resident.epoch,
                 requested: std::time::Instant::now(),
-                cold: false,
+                cold,
                 name: view.into(),
                 content: false,
                 resume_ms: 0.,
@@ -830,17 +967,43 @@ mod tests {
         /// `App::hide_groups`: each group `hides_with_shell` picks closes as `close_panel` leaves
         /// it (its worker hears the close; its motion is a draw's to move, and none comes), takes
         /// `hidden_close_pose` and stays in its slot. No surfaces: the settle is not modelled.
-        fn hide(&mut self) {
+        /// B0547: each open one is remembered (`closed_group`), with the keyboard order by view.
+        fn hide(&mut self) -> Hidden {
+            let mut hidden = Hidden {
+                groups: Vec::new(),
+                focus: focus_views(self.focus.order(), &self.slots),
+            };
             let groups = self.slots.iter().filter(|g| hides_with_shell(&g.panel));
             for id in groups.filter_map(Group::id).collect::<Vec<_>>() {
-                self.swapped(id, |desk| {
+                let closed = self.swapped(id, |desk| {
+                    let closed = closed_group(&desk.resident, "A".into());
                     let here = &mut desk.resident;
                     (here.target, here.open, here.dismiss) = (false, None, None);
                     let source = here.runtime.as_mut().unwrap();
                     source.stage(UiEvent::PanelVisibility(false)).unwrap();
-                    hidden_close_pose(&mut desk.resident);
+                    let pose = hidden_close_pose(&mut desk.resident);
+                    closed.map(|closed| Closed { pose, ..closed })
+                });
+                hidden.groups.extend(closed.flatten());
+            }
+            hidden
+        }
+        /// `App::show_groups`: each group the hide closed opens as an open does, then takes back
+        /// what `reopened` gives (a cold one hears its saved state); then the keyboard order.
+        fn show(&mut self, hidden: Hidden) {
+            for closed in hidden.groups {
+                let view = closed.view.clone();
+                self.in_view(&view, true, |desk| {
+                    desk.open_here(&view);
+                    if let Some(saved) = reopened(&mut desk.resident, closed) {
+                        let source = desk.resident.runtime.as_mut().unwrap();
+                        source.stage(UiEvent::Restore(saved)).unwrap();
+                    }
                 });
             }
+            let keys = focus_keys(hidden.focus, &self.resident, &self.slots).into_iter();
+            let order: Vec<_> = keys.map(|(key, _, pressed)| (key, (), pressed)).collect();
+            self.focus.restore(order);
         }
         /// The park grace `panel_close_settled` arms: a closed panel whose worker is dormant
         /// (`warm::charge`) is released and parks; otherwise it waits for the next grace.
@@ -1472,6 +1635,72 @@ mod tests {
         );
         desk.keep_alive(second);
         assert_eq!(desk.warm.stats().0, 1, "its own keep-alive parks it");
+    }
+
+    /// B0547, a model test (`App::hide_groups` and `App::show_groups` in miniature, sharing
+    /// `closed_group`, `hidden_close_pose`, `reopened`, `Hidden::forget` and the focus stack's
+    /// `order` and `restore`): the show reopens each group the hide closed as it was. It shows at
+    /// once (its open pose, as the resident does on show), warm with its state, or rebuilt cold
+    /// from the state it saved when its park is gone; the keyboard goes back to the panel that held
+    /// it. A group closed while hidden stays closed.
+    #[test]
+    fn a_show_reopens_the_groups_a_hide_closed_as_they_were() {
+        use serde_json::json;
+        let mut desk = Desk::new();
+        for view in APPS {
+            desk.open(view);
+        }
+        desk.stage("dashboard", UiEvent::Restore(json!({"tab": "media"})));
+        desk.stage("control", UiEvent::Restore(json!({"query": "wifi"})));
+        desk.press("dashboard"); // it holds the keyboard
+        for view in APPS {
+            desk.commit(view);
+        }
+        desk.now = 1.; // the reveals have run
+        let mut hidden = desk.hide();
+        assert!(APPS.iter().all(|view| !desk.shows(view)), "all closed");
+        // While hidden: `close launcher` (IPC) decides for its group; the others park warm.
+        hidden.forget("bottom", |view| app_of(view).map(str::to_owned));
+        for view in ["dashboard", "control"] {
+            desk.stage(view, UiEvent::Reload); // the worker answers the close
+            desk.park_grace(desk.epoch(view));
+        }
+        assert_eq!(desk.warm.stats().0, 2, "parked warm");
+        drop(desk.warm.take(false, "control")); // its park is gone by the show
+        let factories = desk.factories;
+        desk.show(hidden);
+        let pose = |desk: &Desk, view| {
+            let reveal = &desk.panel(view).unwrap().animations;
+            reveal.value(REVEAL, desk.now).map(|(v, _)| v)
+        };
+        for view in ["dashboard", "control"] {
+            assert!(desk.shows(view), "{view} reopens");
+            assert_eq!(pose(&desk, view), Some(1.), "{view} shows at once");
+        }
+        assert!(
+            !desk.shows("launcher"),
+            "closed while hidden: it stays closed"
+        );
+        assert_eq!(desk.factories, factories + 1, "only control starts cold");
+        assert!(
+            desk.summary("dashboard").contains(r#"{"tab":"media"}"#),
+            "warm"
+        );
+        assert!(
+            desk.summary("control").contains(r#"{"query":"wifi"}"#),
+            "its saved state"
+        );
+        let key = desk.panel("dashboard").and_then(|p| p.pearl).map(|i| i.id);
+        assert_eq!(
+            desk.focus.top(&()),
+            key,
+            "the keyboard is the dashboard's again"
+        );
+        let closed = PanelState::empty(0, Some("dashboard".into()), None);
+        assert!(
+            closed_group(&closed, "A".into()).is_none(),
+            "a closed group stays closed"
+        );
     }
 
     /// B0520 (c): no slot decides the shared GL's shutdown from inside.

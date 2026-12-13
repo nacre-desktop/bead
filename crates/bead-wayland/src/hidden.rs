@@ -26,8 +26,12 @@ impl App {
             self.hide_groups();
         }
         self.rebuild_surfaces();
-        // B0547: the show reopens the pearls a hide (or an unplug meanwhile) took, above the bars.
+        // B0547: the show reopens the pearls a hide (or an unplug meanwhile) took, above the bars,
+        // then the groups it closed.
         self.restore_pearls();
+        if !hidden {
+            self.show_groups();
+        }
     }
     /// A persistent "no bar" state, separate from the hide toggle: bar surfaces are
     /// not created while off, panel surfaces still are.

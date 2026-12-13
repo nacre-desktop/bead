@@ -466,6 +466,9 @@ impl App {
             if open && self.hidden {
                 return;
             }
+            if matches!(*event, UiEvent::CompanionVisibility(false)) {
+                self.forget_closed(Some(&view)); // B0547: a host's close while hidden stands
+            }
             let output = self
                 .active_output
                 .clone()
