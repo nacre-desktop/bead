@@ -237,7 +237,15 @@ fn prepare_images(payloads: &[Arc<ImagePayload>]) -> Result<()> {
             }
         });
     }
-    payloads.iter().try_for_each(|p| p.prepare())
+    // B0545: an image that cannot load is marked failed and draws nothing; only budget pressure
+    // fails the bake (the worker frees resources and bakes again).
+    payloads.iter().try_for_each(|p| match p.prepare() {
+        Err(error) if !error.to_string().contains("cache byte budget exceeded") => {
+            p.finish_request(Some(error.to_string()));
+            Ok(())
+        }
+        result => result,
+    })
 }
 #[cfg(test)]
 static BAKERS: std::sync::Mutex<BTreeMap<u64, std::thread::ThreadId>> =
@@ -2467,35 +2475,37 @@ impl TreeCache {
                     let key = source_key;
                     if let Some(payload) = self.image_payloads.get(&key).and_then(Weak::upgrade) {
                         Some(payload)
-                    } else {
-                        let encoded = scene
-                            .asset_data
-                            .get(path)
-                            .cloned()
-                            .map(Ok)
-                            .unwrap_or_else(|| crate::read_asset(path).map(Arc::from))?;
+                    } else if let Some(encoded) =
+                        scene.asset_data.get(path).cloned().or_else(|| {
+                            // B0545: a missing file or an unfilled icon slot gets no payload; its
+                            // raster (below) draws nothing.
+                            crate::read_asset(path).map(Arc::from).ok()
+                        })
+                    {
                         // The native decode skips `load_image`, so a tinted image never takes it.
                         let native_cover = *fit == crate::ImageFit::Cover
                             && clip_polygon.is_none()
                             && *radius == 0.
                             && tint.is_none()
                             && !path.extension().is_some_and(|e| e == "svg");
-                        let (width, height) = if native_cover {
-                            image::ImageReader::new(std::io::Cursor::new(encoded.as_ref()))
-                                .with_guessed_format()?
-                                .into_dimensions()?
-                        } else {
-                            crate::dimensions(rect(source), scale)
-                        };
                         let target = crate::dimensions(rect(source), scale);
-                        let native_cover = native_cover
-                            && u64::from(width) * u64::from(height)
-                                <= u64::from(target.0) * u64::from(target.1);
-                        let (width, height) = if native_cover {
-                            (width, height)
-                        } else {
-                            target
-                        };
+                        // B0545: a header that does not decode is no native cover; its bake fails
+                        // and it draws nothing.
+                        let native = native_cover
+                            .then(|| {
+                                image::ImageReader::new(std::io::Cursor::new(encoded.as_ref()))
+                                    .with_guessed_format()
+                                    .ok()?
+                                    .into_dimensions()
+                                    .ok()
+                            })
+                            .flatten()
+                            .filter(|(w, h)| {
+                                u64::from(*w) * u64::from(*h)
+                                    <= u64::from(target.0) * u64::from(target.1)
+                            });
+                        let native_cover = native.is_some();
+                        let (width, height) = native.unwrap_or(target);
                         let encoded = self.asset_lease(encoded)?;
                         let budget = self
                             .upload_budget
@@ -2537,6 +2547,8 @@ impl TreeCache {
                         });
                         self.image_payloads.insert(key, Arc::downgrade(&payload));
                         Some(payload)
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -2559,6 +2571,7 @@ impl TreeCache {
                 Some(payload) => {
                     if self.image_policy == ImagePolicy::UploadOnly
                         && !payload.hydrated.load(std::sync::atomic::Ordering::Acquire)
+                        && payload.failure().is_none()
                         && !bake.iter().any(|p| Arc::ptr_eq(p, &payload))
                     {
                         bake.push(payload.clone());
@@ -6827,9 +6840,10 @@ mod tests {
 
         let mut scene = changed_scene;
         scene.prepared.clear();
-        scene
-            .asset_data
-            .insert("proof.png".into(), Arc::from(&b"invalid replacement"[..]));
+        // B0545: an invalid asset draws nothing now, so an empty clip polygon is the failure.
+        if let Primitive::Image { clip_polygon, .. } = &mut scene.primitives[0] {
+            *clip_polygon = Some(Vec::new());
+        }
         let error = renderer.prepare_on_ui(&scene, 1.).unwrap_err();
         let request = error
             .downcast_ref::<CpuResourcesPending>()
@@ -9126,7 +9140,7 @@ mod tests {
         assert_eq!(gpu, cpu, "upload and dense paths clip identically");
     }
     #[test]
-    fn upload_frames_materialize_for_cpu_and_invalid_assets_keep_previous_frame() {
+    fn upload_frames_materialize_for_cpu_and_invalid_assets_draw_nothing() {
         let mut scene = scene();
         if let Primitive::Image { clip_polygon, .. } = &mut scene.primitives[0] {
             *clip_polygon = Some(vec![[0., 0.], [1., 0.], [0.5, 1.]]);
@@ -9153,8 +9167,10 @@ mod tests {
         scene
             .asset_data
             .insert("proof.png".into(), Arc::from(&b"invalid image"[..]));
-        assert!(worker.prepare(&scene, 1.5).is_err());
-        assert!(Arc::ptr_eq(&previous, worker.frame.as_ref().unwrap()));
+        // B0545: the bake goes on and the invalid image draws nothing; it kept the old frame before.
+        worker.prepare(&scene, 1.5).unwrap();
+        let item = &worker.frame.as_ref().unwrap().items[0];
+        assert!(item.image.as_ref().unwrap().failure().is_some());
     }
     #[test]
     fn prepared_frame_keeps_raster_charge_after_lookup_drop() {
@@ -10971,7 +10987,7 @@ mod tests {
         }
     }
     #[test]
-    fn a_bake_with_an_undecodable_image_among_valid_ones_fails_the_frame() {
+    fn a_bake_with_an_undecodable_image_among_valid_ones_fails_only_that_image() {
         let (mut scene, _) = bake_scene(&SMALL_STAGE, 0x300);
         let Some(Primitive::Image { path, .. }) = scene.primitives.get(3) else {
             unreachable!()
@@ -10980,7 +10996,16 @@ mod tests {
             .asset_data
             .insert(path.clone(), Arc::from(&b"not an image"[..]));
         let mut worker = TreeCache::default().with_image_policy(ImagePolicy::UploadOnly);
-        assert!(worker.prepare(&scene, 1.).is_err());
+        // B0545: it draws nothing; before, it failed the frame (and so the view).
+        worker.prepare(&scene, 1.).unwrap();
+        let frame = worker.frame.as_ref().unwrap();
+        let images: Vec<_> = frame
+            .items
+            .iter()
+            .filter_map(|i| i.image.as_ref())
+            .collect();
+        assert!(images.iter().all(|p| p.failure().is_some() == p.pending()));
+        assert_eq!(images.iter().filter(|p| p.pending()).count(), 1);
     }
     #[test]
     #[ignore = "timing, in release: the B0462 night checks print it"]
@@ -11320,6 +11345,39 @@ mod tests {
         )
         .unwrap();
         bytes
+    }
+    #[test]
+    fn an_image_that_cannot_load_draws_nothing_and_never_fails_the_view() {
+        // B0545: a launcher row's icon no host supplied and a corrupt cover, beside an image and a
+        // fill that load: every policy still prepares the view, and the CPU draws the rest.
+        let mut scene = scene();
+        for (path, fit) in [
+            ("@icon:no-such-app", crate::ImageFit::Fill),
+            ("broken.png", crate::ImageFit::Cover),
+        ] {
+            scene.primitives.push(Primitive::Image {
+                opacity: 1.,
+                blur: 0.,
+                fit,
+                clip_polygon: None,
+                bake_size: None,
+                radius: 0.,
+                tint: None,
+                rect: Rect::new(12., 2., 8., 8.),
+                path: path.into(),
+            });
+        }
+        scene.asset_data.insert(
+            "broken.png".into(),
+            Arc::from(&b"\x89PNG\r\n\x1a\nnot a png"[..]),
+        );
+        for policy in [ImagePolicy::UploadOnly, ImagePolicy::DeferredUpload] {
+            let mut cache = TreeCache::default().with_image_policy(policy);
+            cache.prepare(&scene, 1.).unwrap();
+        }
+        let pixels = render_image(&mut TreeCache::default(), &scene);
+        let alpha = |x: usize, y: usize| pixels[(y * 24 + x) * 4 + 3];
+        assert_eq!([alpha(4, 4), alpha(4, 13), alpha(14, 4)], [255, 255, 0]);
     }
     #[test]
     fn a_zero_opacity_image_waits_in_prefetch_and_never_holds_its_frame() {
@@ -12273,8 +12331,11 @@ mod tests {
         let scaled_key = snapshot.flattened.as_ref().unwrap().0;
         assert_snapshot_pixels_match_reference(&mut snapshot, &changed_clip, 1.5);
 
+        // B0545: a missing asset draws nothing now, so an empty clip polygon is the failure.
         let mut broken = changed_clip.clone();
-        broken.asset_data.remove(std::path::Path::new("proof.png"));
+        if let Primitive::Image { clip_polygon, .. } = &mut broken.primitives[0] {
+            *clip_polygon = Some(Vec::new());
+        }
         assert!(snapshot.prepare(&broken, 1.5).is_err());
         assert!(snapshot.snapshot_fingerprint.is_some());
         assert!(snapshot.cache.frame.is_none());

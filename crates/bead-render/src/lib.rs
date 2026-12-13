@@ -2127,14 +2127,22 @@ impl Renderer for CpuRenderer {
                     tint,
                     ..
                 } => {
-                    let pix = load_image(
+                    let pix = match load_image(
                         path,
                         *rect,
                         scale,
                         scene.asset_data.get(path).map(|data| data.as_ref()),
                         *fit,
                         *tint,
-                    )?;
+                    ) {
+                        Ok(pix) => pix,
+                        // B0545: an image that cannot be read or decoded (a missing file, an
+                        // unfilled icon slot) draws nothing; it never fails the view.
+                        Err(error) => {
+                            skip_file("IMAGE_SKIPPED", path, &error.to_string());
+                            Pixmap::new(1, 1).ok_or("skipped image placeholder")?
+                        }
+                    };
                     let mut pix = if *blur > 0. {
                         let size = tiny_skia::IntSize::from_wh(pix.width(), pix.height())
                             .ok_or("invalid blur dimensions")?;
