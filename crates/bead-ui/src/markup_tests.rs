@@ -2799,6 +2799,34 @@ fn keyboard_selection_preedit_commits_and_accessibility_survive_reload() {
     );
 }
 #[test]
+fn a_key_with_no_text_leaves_a_selection_alone() {
+    let f = fixture();
+    let mut session = session(&f);
+    let search = session
+        .view_nodes()
+        .iter()
+        .find(|n| n.input.is_some())
+        .unwrap()
+        .id
+        .clone();
+    let scene = session.focus_id(&search).unwrap().unwrap();
+    session.commit(scene);
+    let scene = session.key("keep", false).unwrap().unwrap();
+    session.commit(scene);
+    let scene = session
+        .edit_key(input::EditKey::SelectAll, false)
+        .unwrap()
+        .unwrap();
+    session.commit(scene);
+    // Shift, Ctrl or an F-key: no text, not Backspace (B0539).
+    assert!(session.key("", false).unwrap().is_none());
+    assert_eq!(
+        session.stores.get("query"),
+        Some(&Value::Text("keep".into()))
+    );
+    assert_eq!(session.selected_text().as_deref(), Some("keep"));
+}
+#[test]
 fn removing_focused_key_picks_a_visible_fallback_without_changing_search_scroll() {
     let f = fixture();
     let mut session = session(&f);
