@@ -42,7 +42,7 @@ struct LipDecl {
     length: f32,
     #[serde(default = "lip_thickness")]
     thickness: f32,
-    /// Depth of the docked tab's input band on the join side; default = thickness.
+    /// Depth of the docked tab's input band on the exposed side; default = thickness.
     docked_input_depth: Option<f32>,
 }
 fn lip_length() -> f32 {

@@ -2868,7 +2868,6 @@ impl App {
                         body,
                         progress,
                         origin,
-                        (dx, dy),
                         self.panel.target,
                         s.scale120,
                     );

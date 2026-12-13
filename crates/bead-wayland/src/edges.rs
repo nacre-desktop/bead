@@ -85,13 +85,13 @@ pub struct EdgeChrome {
     /// The host receives hover cues from another source. Bead keeps lip artwork as an
     /// input-less surface; click-only mode still keeps the stock click target.
     pub external_source: bool,
-    /// Per lip id: how deep (px, join side) the docked tab takes the pointer; absent = the lip's
+    /// Per lip id: how deep (px, exposed side) the docked tab takes the pointer; absent = the lip's
     /// whole thickness. A host whose tab art fills only a band of a thicker lip sets it.
     pub docked_input_depth: std::collections::BTreeMap<String, f32>,
 }
 impl EdgeChrome {
-    /// The docked tab's input band: the join side (against the panel body) of the lip's rect,
-    /// `docked_input_depth` deep, in the tab's own coordinates.
+    /// The docked tab's input band: the exposed side (facing the desktop) of the lip's rect,
+    /// `docked_input_depth` deep, in the tab's own coordinates (B0556: the tab sits inside the body).
     fn docked_input_band(&self, lip: &Lip) -> Rect {
         let (length, thickness) = (lip.length.max(0.), lip.thickness.max(0.));
         let depth = self
@@ -99,11 +99,11 @@ impl EdgeChrome {
             .get(&lip.id)
             .map_or(thickness, |d| d.clamp(0., thickness));
         match lip.edge {
-            // The docked tab touches the body with its side facing away from the screen edge.
-            Edge::Top => Rect::new(0., 0., length, depth),
-            Edge::Bottom => Rect::new(0., thickness - depth, length, depth),
-            Edge::Left => Rect::new(0., 0., depth, length),
-            Edge::Right => Rect::new(thickness - depth, 0., depth, length),
+            // The docked tab's exposed side is the one facing away from the screen edge.
+            Edge::Top => Rect::new(0., thickness - depth, length, depth),
+            Edge::Bottom => Rect::new(0., 0., length, depth),
+            Edge::Left => Rect::new(thickness - depth, 0., depth, length),
+            Edge::Right => Rect::new(0., 0., depth, length),
         }
     }
     /// The lip that docks as the tab of the local panel `name` on `edge`: ours or another process's.
@@ -320,7 +320,7 @@ impl Handover {
     pub(super) fn request(&mut self) {
         self.moved = None;
     }
-    /// A draw posed the tab; `visible`: it has left the lip's rest box (`tab_left_rest`). A lip
+    /// A draw posed the tab; `visible`: it lies inside the visible body (`tab_in_body`). A lip
     /// another process draws (`tab_lips`, B0309) has no pill here to hold, so its tab shows from the
     /// first frame.
     fn pose(&mut self, visible: bool, foreign: bool) {
@@ -380,45 +380,18 @@ fn bar_origin(edge: Edge, output: (i32, i32), thickness: f32) -> (f32, f32) {
         Edge::Right => (output.0 as f32 - thickness, 0.),
     }
 }
-/// Where the tab sits in panel-surface coordinates: flush against the posed body's inner edge, where
-/// the lip rests along the edge (`rest` on the output, `origin` = the surface's output position).
-/// A body inset from the screen edge would make the tab step at hand-over, so the tab starts at the
-/// free lip (`attach` 0) and eases onto the flush pose by `attach` 1. A reveal's inset easing is
-/// `inset x (1 - attach)`. A slide (`slide` = the scene's displacement, linear in `1 - attach`) follows
-/// the general rule `tab = flush_live + (rest - flush_at_start) x (1 - attach)`, which the linear slide
-/// reduces to `settled + (rest - settled) x (1 - attach)`: the lip is at rest at attach 0 even though
-/// the body starts off-screen, flush on the settled body at attach 1, continuous under reversal.
-fn tab_rect(
-    edge: Edge,
-    body: Rect,
-    rest: Rect,
-    origin: (i32, i32),
-    slide: (f32, f32),
-    attach: f32,
-) -> Rect {
+/// Where the tab sits in panel-surface coordinates (B0556): inside the posed body, flush with its
+/// inner edge (the edge facing the desktop), at the lip's rest place along the edge (`rest` on the
+/// output, `origin` = the surface's output position). A reveal's cut body and a slide's moved body
+/// are already the posed body, so the tab rides them with no easing of its own.
+fn tab_rect(edge: Edge, body: Rect, rest: Rect, origin: (i32, i32)) -> Rect {
     let (ox, oy) = (origin.0 as f32, origin.1 as f32);
-    let lag = 1. - attach.clamp(0., 1.);
-    let flush = |body: Rect| match edge {
-        Edge::Right => Rect::new(body.x - rest.w, rest.y - oy, rest.w, rest.h),
-        Edge::Left => Rect::new(body.x + body.w, rest.y - oy, rest.w, rest.h),
-        Edge::Top => Rect::new(rest.x - ox, body.y + body.h, rest.w, rest.h),
-        Edge::Bottom => Rect::new(rest.x - ox, body.y - rest.h, rest.w, rest.h),
-    };
-    let mut tab = flush(body);
-    if slide != (0., 0.) {
-        let settled = flush(body.translated(-slide.0, -slide.1));
-        tab.x = settled.x + (rest.x - ox - settled.x) * lag;
-        tab.y = settled.y + (rest.y - oy - settled.y) * lag;
-        return tab;
-    }
-    // Distance from the free lip's outer edge (the screen edge) in to the body's outer edge.
     match edge {
-        Edge::Right => tab.x += ((rest.x + rest.w) - (ox + body.x + body.w)).max(0.) * lag,
-        Edge::Left => tab.x -= ((ox + body.x) - rest.x).max(0.) * lag,
-        Edge::Top => tab.y -= ((oy + body.y) - rest.y).max(0.) * lag,
-        Edge::Bottom => tab.y += ((rest.y + rest.h) - (oy + body.y + body.h)).max(0.) * lag,
+        Edge::Right => Rect::new(body.x, rest.y - oy, rest.w, rest.h),
+        Edge::Left => Rect::new(body.x + body.w - rest.w, rest.y - oy, rest.w, rest.h),
+        Edge::Top => Rect::new(rest.x - ox, body.y + body.h - rest.h, rest.w, rest.h),
+        Edge::Bottom => Rect::new(rest.x - ox, body.y, rest.w, rest.h),
     }
-    tab
 }
 /// A layer surface's output position from its anchor, margins and size (unanchored axes centre).
 pub(super) fn surface_origin(
@@ -519,16 +492,26 @@ fn lip_docked(active: bool, attached: bool, docked_elsewhere: bool) -> bool {
 fn tab_shows(progress: f32) -> bool {
     progress > 0.
 }
-/// B0529: a posed tab (surface coordinates) has visibly left the free lip's rest box (output
-/// coordinates): by one physical pixel or more (B0537; was half a logical pixel, which left the tab,
-/// and kept the pill away, one frame after the body's last column at 0.9 px). Below that the body
-/// it rides shows no column either (a curve's first and last sub-pixel frames).
-fn tab_left_rest(tab: Rect, rest: Rect, origin: (i32, i32), scale120: u32) -> bool {
-    let (dx, dy) = (
-        tab.x - (rest.x - origin.0 as f32),
-        tab.y - (rest.y - origin.1 as f32),
-    );
-    dx.abs().max(dy.abs()) * scale120.max(120) as f32 >= 120.
+/// B0556 (replaces B0529's `tab_left_rest`): a posed tab (surface coordinates) lies wholly inside
+/// the visible body (along the edge too: the body must span the lip): the body's depth on screen (cut by a reveal, or moved past the screen edge by a
+/// slide; the lip's rest box ends at the screen edge) has reached the tab's own thickness. Before
+/// that the tab would show over the desktop or ahead of the body, so the pill stays; at that pose
+/// the tab is exactly the pill's box, and on close the pill comes back as the depth drops below it.
+fn tab_in_body(edge: Edge, tab: Rect, body: Rect, rest: Rect, origin: (i32, i32)) -> bool {
+    let (ox, oy) = (origin.0 as f32, origin.1 as f32);
+    const EPS: f32 = 1e-3;
+    let depth = match edge {
+        Edge::Right => tab.x + tab.w <= (body.x + body.w).min(rest.x + rest.w - ox) + EPS,
+        Edge::Left => tab.x >= body.x.max(rest.x - ox) - EPS,
+        Edge::Top => tab.y >= body.y.max(rest.y - oy) - EPS,
+        Edge::Bottom => tab.y + tab.h <= (body.y + body.h).min(rest.y + rest.h - oy) + EPS,
+    };
+    // Along the edge the tab keeps the lip's place: a body that does not span it leaves the tab on the desktop.
+    let across = match edge {
+        Edge::Left | Edge::Right => tab.y >= body.y - EPS && tab.y + tab.h <= body.y + body.h + EPS,
+        Edge::Top | Edge::Bottom => tab.x >= body.x - EPS && tab.x + tab.w <= body.x + body.w + EPS,
+    };
+    depth && across
 }
 /// B0517: the free lip counts as active (no pill) once its panel is open and no longer holds it.
 fn free_active(open: bool, held: bool) -> bool {
@@ -655,14 +638,13 @@ impl EdgeState {
         body: Rect,
         progress: f32,
         origin: (i32, i32),
-        slide: (f32, f32),
         active: bool,
         scale120: u32,
     ) {
         let Some(tab) = slot.as_mut() else {
             return;
         };
-        let rect = tab_rect(tab.lip.edge, body, tab.rest, origin, slide, progress);
+        let rect = tab_rect(tab.lip.edge, body, tab.rest, origin);
         tab.role
             .set_position(rect.x.round() as i32, rect.y.round() as i32);
         tab.posed = rect.translated(origin.0 as f32, origin.1 as f32);
@@ -670,7 +652,7 @@ impl EdgeState {
         tab.active = active;
         tab.scale120 = scale120;
         handover.pose(
-            tab_shows(progress) && tab_left_rest(rect, tab.rest, origin, scale120),
+            tab_shows(progress) && tab_in_body(tab.lip.edge, rect, body, tab.rest, origin),
             self.chrome.tab_lips.contains(&tab.lip),
         );
     }
@@ -2748,7 +2730,7 @@ mod tests {
         assert_eq!(odd.size, (1, 1));
     }
     #[test]
-    fn docked_tab_input_is_the_join_side_band() {
+    fn docked_tab_input_is_the_exposed_side_band() {
         let lip = |edge, thickness| Lip {
             id: "l".into(),
             edge,
@@ -2760,19 +2742,22 @@ mod tests {
         let top = lip(Edge::Top, 50.);
         assert_eq!(chrome.docked_input_band(&top), Rect::new(0., 0., 208., 50.));
         chrome.docked_input_depth.insert("l".into(), 32.);
-        // A top tab hangs under the body: its join side is its top.
-        assert_eq!(chrome.docked_input_band(&top), Rect::new(0., 0., 208., 32.));
+        // A top tab sits at the body's bottom edge: its exposed side is its bottom.
         assert_eq!(
-            chrome.docked_input_band(&lip(Edge::Bottom, 50.)),
+            chrome.docked_input_band(&top),
             Rect::new(0., 18., 208., 32.)
         );
         assert_eq!(
+            chrome.docked_input_band(&lip(Edge::Bottom, 50.)),
+            Rect::new(0., 0., 208., 32.)
+        );
+        assert_eq!(
             chrome.docked_input_band(&lip(Edge::Right, 50.)),
-            Rect::new(18., 0., 32., 208.)
+            Rect::new(0., 0., 32., 208.)
         );
         assert_eq!(
             chrome.docked_input_band(&lip(Edge::Left, 50.)),
-            Rect::new(0., 0., 32., 208.)
+            Rect::new(18., 0., 32., 208.)
         );
         // Deeper than the lip clamps; side lips (10 px) are unchanged.
         assert_eq!(chrome.docked_input_band(&lip(Edge::Right, 10.)).w, 10.);
@@ -3190,10 +3175,10 @@ mod tests {
         assert!(!opening_expired(3, 3, false), "already cleared");
     }
 
-    /// B0279: the tab sits flush against the posed body's inner edge, at the lip's place along the
-    /// edge, for every anchor edge; at progress 0 (body at its anchor) it is exactly the lip's rest.
+    /// B0556: the tab sits inside the posed body, flush with its inner edge, at the lip's place along
+    /// the edge, for every anchor edge, whatever the body's depth (open, closing, mid-slide).
     #[test]
-    fn tab_rides_the_posed_body_inner_edge_on_every_anchor() {
+    fn tab_sits_inside_the_posed_body_inner_edge_on_every_anchor() {
         let output = (1920., 1200.);
         let lip = |edge| Lip {
             id: "l".into(),
@@ -3202,7 +3187,13 @@ mod tests {
             thickness: 10.,
             opens: "p".into(),
         };
-        // A 400 x 1200 right dock, body flush with the screen edge, 32 px shadow margin inside.
+        let inside = |tab: Rect, body: Rect| {
+            tab.x >= body.x
+                && tab.y >= body.y
+                && tab.x + tab.w <= body.x + body.w
+                && tab.y + tab.h <= body.y + body.h
+        };
+        // A 400 x 1200 right dock, 32 px shadow margin inside; revealed (cut) or slid (moved) by p.
         let right = lip(Edge::Right);
         let rest = right.rect(output);
         let origin = surface_origin(
@@ -3212,32 +3203,30 @@ mod tests {
             (1920, 1200),
         );
         assert_eq!(origin, (1488, 0));
-        for p in [0., 0.3, 1.] {
-            let body = Rect::new(32. + 400. * (1. - p), 32., 400. * p, 1200.);
-            let tab = tab_rect(Edge::Right, body, rest, origin, (0., 0.), p);
-            assert_eq!(tab, Rect::new(body.x - 10., 528., 10., 144.), "right p={p}");
-            if p == 0. {
-                // In surface coordinates the tab is where the lip rests on the output.
-                assert_eq!(tab.x + origin.0 as f32, rest.x);
+        for p in [0.1, 0.3, 1.] {
+            let reveal = Rect::new(32. + 400. * (1. - p), 32., 400. * p, 1200.);
+            let slid = Rect::new(32. + 400. * (1. - p), 32., 400., 1200.);
+            for body in [reveal, slid] {
+                let tab = tab_rect(Edge::Right, body, rest, origin);
+                assert_eq!(tab, Rect::new(body.x, 528., 10., 144.), "right p={p}");
+                assert!(inside(tab, body), "right p={p}");
             }
         }
         let left = lip(Edge::Left);
         let body = Rect::new(32., 32., 400. * 0.5, 1200.);
-        assert_eq!(
-            tab_rect(Edge::Left, body, left.rect(output), (-32, 0), (0., 0.), 1.),
-            Rect::new(232., 528., 10., 144.)
-        );
+        let tab = tab_rect(Edge::Left, body, left.rect(output), (-32, 0));
+        assert_eq!(tab, Rect::new(222., 528., 10., 144.));
+        assert!(inside(tab, body));
         let top = lip(Edge::Top);
         let body = Rect::new(32., 32., 600., 300. * 0.25);
         // A top panel centred by the compositor (anchor TOP only).
         let origin = surface_origin(Anchor::TOP, [0; 4], (664, 364), (1920, 1200));
         assert_eq!(origin, (628, 0));
-        assert_eq!(
-            tab_rect(Edge::Top, body, top.rect(output), origin, (0., 0.), 1.),
-            Rect::new(1920. / 2. - 72. - 628., 107., 144., 10.)
-        );
+        let tab = tab_rect(Edge::Top, body, top.rect(output), origin);
+        assert_eq!(tab, Rect::new(1920. / 2. - 72. - 628., 97., 144., 10.));
+        assert!(inside(tab, body));
         let bottom = lip(Edge::Bottom);
-        let body = Rect::new(32., 32. + 300. * 0.5, 600., 150.);
+        let body = Rect::new(32., 32. + 300. * 0.5, 1000., 150.);
         let origin = surface_origin(
             Anchor::BOTTOM | Anchor::LEFT,
             [0, 0, 0, 100],
@@ -3245,32 +3234,24 @@ mod tests {
             (1920, 1200),
         );
         assert_eq!(origin, (100, 836));
-        assert_eq!(
-            tab_rect(
-                Edge::Bottom,
-                body,
-                bottom.rect(output),
-                origin,
-                (0., 0.),
-                1.
-            ),
-            Rect::new(888. - 100., 172., 144., 10.)
-        );
+        let tab = tab_rect(Edge::Bottom, body, bottom.rect(output), origin);
+        assert_eq!(tab, Rect::new(888. - 100., 182., 144., 10.));
+        assert!(inside(tab, body));
     }
 
-    /// B0287/B0289: a body inset N px from the screen edge, revealed or slid in (`None` = reveal, else the
-    /// slide distance): the tab is the free lip at attach 0, flush on the settled body at attach 1, and
-    /// never jumps more than the body's own travel in between (a slide moves it linearly from the lip to the flush pose).
+    /// B0556: on every edge, inset or flush, revealed or slid, open and close alike (the pose is a
+    /// pure function of progress), the tab shows only when it lies wholly inside the visible body and
+    /// inside the screen: never over the desktop, never ahead of the body; and where it first shows
+    /// on a flush body it is exactly the free lip's box (the pill hands over with no step).
     #[test]
-    fn tab_starts_on_the_free_lip_and_ends_flush_for_an_inset_body() {
+    fn the_tab_shows_only_inside_the_visible_body_on_every_edge() {
         let output = (1920., 1200.);
-        // Thickness 50 is a bar-hosted top lip (bar 40 + frame 10).
-        for (slide_distance, thickness) in [None, Some(400.), Some(32.), Some(300.)]
+        for (slide_distance, thickness) in [None, Some(400.), Some(32.)]
             .into_iter()
             .flat_map(|d| [(d, 10.), (d, 50.)])
         {
             for inset in [0., 10., 24.] {
-                for edge in [Edge::Left, Edge::Right, Edge::Top] {
+                for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
                     let lip = Lip {
                         id: "l".into(),
                         edge,
@@ -3283,78 +3264,71 @@ mod tests {
                     let full = match edge {
                         Edge::Left => Rect::new(inset, 0., 400., 1200.),
                         Edge::Right => Rect::new(1920. - inset - 400., 0., 400., 1200.),
-                        _ => Rect::new(0., inset, 1920., 400.),
+                        Edge::Top => Rect::new(0., inset, 1920., 400.),
+                        Edge::Bottom => Rect::new(0., 1200. - inset - 400., 1920., 400.),
                     };
-                    let outward = match edge {
+                    let out = match edge {
                         Edge::Left => (-1., 0.),
                         Edge::Right => (1., 0.),
-                        _ => (0., -1.),
+                        Edge::Top => (0., -1.),
+                        Edge::Bottom => (0., 1.),
                     };
                     let posed = |p: f32| match slide_distance {
-                        Some(d) => (
-                            full.translated(outward.0 * d * (1. - p), outward.1 * d * (1. - p)),
-                            (outward.0 * d * (1. - p), outward.1 * d * (1. - p)),
-                        ),
-                        None => (
+                        Some(d) => full.translated(out.0 * d * (1. - p), out.1 * d * (1. - p)),
+                        None => {
+                            let (cx, cy) = (full.w * (1. - p), full.h * (1. - p));
                             match edge {
                                 Edge::Left => Rect::new(full.x, full.y, full.w * p, full.h),
-                                Edge::Right => Rect::new(
-                                    full.x + full.w * (1. - p),
-                                    full.y,
-                                    full.w * p,
-                                    full.h,
-                                ),
-                                _ => Rect::new(full.x, full.y, full.w, full.h * p),
-                            },
-                            (0., 0.),
-                        ),
-                    };
-                    let at = |p: f32| {
-                        let (body, slide) = posed(p);
-                        tab_rect(edge, body, rest, (0, 0), slide, p)
+                                Edge::Right => Rect::new(full.x + cx, full.y, full.w * p, full.h),
+                                Edge::Top => Rect::new(full.x, full.y, full.w, full.h * p),
+                                Edge::Bottom => Rect::new(full.x, full.y + cy, full.w, full.h * p),
+                            }
+                        }
                     };
                     let tag =
                         format!("{edge:?} inset={inset} slide={slide_distance:?} t={thickness}");
-                    assert_eq!(at(0.), rest, "{tag}: attach 0 is the free lip");
-                    let flush = tab_rect(edge, full, rest, (0, 0), (0., 0.), 1.);
-                    assert_eq!(at(1.), flush, "{tag}: attach 1 is flush");
-                    let (mut prev, steps) = (at(0.), 60);
-                    for i in 1..=steps {
-                        let p = i as f32 / steps as f32;
-                        let now = at(p);
-                        let moved = (now.x - prev.x).abs().max((now.y - prev.y).abs());
-                        // Both move the tab at most the body's linear 400 px plus the inset easing.
-                        let body_travel = 400.;
-                        assert!(
-                            moved <= (body_travel + inset) / steps as f32 + 0.01,
-                            "{tag}: jump {moved}"
-                        );
-                        prev = now;
+                    // Open and close sample the same poses; 0.4 px steps cross every threshold.
+                    for i in 0..=1000 {
+                        let body = posed(i as f32 / 1000.);
+                        let tab = tab_rect(edge, body, rest, (0, 0));
+                        let shows = tab_in_body(edge, tab, body, rest, (0, 0));
+                        let body_in = body.intersect(Rect::new(0., 0., 1920., 1200.));
+                        let fits = |r: Rect, b: Rect| {
+                            r.x >= b.x - 1e-3
+                                && r.y >= b.y - 1e-3
+                                && r.x + r.w <= b.x + b.w + 1e-3
+                                && r.y + r.h <= b.y + b.h + 1e-3
+                        };
+                        assert_eq!(shows, fits(tab, body_in), "{tag} i={i}: {tab:?} {body:?}");
+                    }
+                    // A body that does not span the lip (a short panel off its centre) never shows it.
+                    for span in [100., 560.] {
+                        for i in 0..=100 {
+                            let b = posed(i as f32 / 100.);
+                            let b = match edge {
+                                Edge::Left | Edge::Right => Rect { h: span, ..b },
+                                _ => Rect { w: span, ..b },
+                            };
+                            let tab = tab_rect(edge, b, rest, (0, 0));
+                            assert!(
+                                !tab_in_body(edge, tab, b, rest, (0, 0)),
+                                "{tag} span={span}"
+                            );
+                        }
+                    }
+                    if inset == 0. && slide_distance.is_none_or(|d| d >= 400.) {
+                        // The first showing pose on a flush body, revealed or slid in whole, is the pill's box.
+                        let first = (0..=1000)
+                            .map(|i| posed(i as f32 / 1000.))
+                            .map(|b| (b, tab_rect(edge, b, rest, (0, 0))))
+                            .find(|(b, t)| tab_in_body(edge, *t, *b, rest, (0, 0)))
+                            .unwrap();
+                        let (dx, dy) = ((first.1.x - rest.x).abs(), (first.1.y - rest.y).abs());
+                        assert!(dx.max(dy) <= 0.5, "{tag}: step {dx} {dy}");
                     }
                 }
             }
         }
-    }
-
-    /// B0287: the tab is its own subsurface at the lip's own size, so a lip thicker than the panel's 32 px
-    /// shadow margin (a ~50 px top lip) extends past the parent surface and keeps its full rect.
-    #[test]
-    fn tab_thicker_than_the_shadow_margin_extends_past_the_parent() {
-        let output = (1920., 1200.);
-        let top = Lip {
-            id: "l".into(),
-            edge: Edge::Top,
-            length: 144.,
-            thickness: 50.,
-            opens: "p".into(),
-        };
-        let (surface_h, body) = (364., Rect::new(32., 32., 600., 300.));
-        let tab = tab_rect(Edge::Top, body, top.rect(output), (628, 0), (0., 0.), 1.);
-        assert_eq!((tab.y, tab.h), (332., 50.));
-        assert!(
-            tab.y + tab.h > surface_h,
-            "tab ends below the parent surface"
-        );
     }
 
     #[test]
@@ -3426,30 +3400,22 @@ mod tests {
         assert_eq!(log.iter().rposition(|pill| !pill), Some(8));
     }
     #[test]
-    fn a_tab_waits_for_the_bodys_first_visible_column() {
-        // B0529: a right-edge lip (rest box at x 1906, 16 x 150) and a panel surface at x 1400.
+    fn a_tab_waits_for_the_body_to_cover_it() {
+        // B0529/B0556: a right-edge lip (rest box at x 1906, 16 x 150) and a panel surface at x 1400;
+        // the body's outer edge is the screen edge (surface x 522).
         let rest = Rect::new(1906., 465., 16., 150.);
         let origin = (1400, 0);
-        let tab_at = |w: f32, p: f32| {
+        let shows = |w: f32| {
             let body = Rect::new(522. - w, 20., w, 600.);
-            tab_rect(Edge::Right, body, rest, origin, (0., 0.), p)
+            let tab = tab_rect(Edge::Right, body, rest, origin);
+            tab_in_body(Edge::Right, tab, body, rest, origin)
         };
-        assert!(
-            !tab_left_rest(tab_at(0., 0.), rest, origin, 120),
-            "closed: at rest"
-        );
-        assert!(
-            !tab_left_rest(tab_at(0.2, 0.0004), rest, origin, 120),
-            "a sub-pixel pose shows no column"
-        );
-        assert!(tab_left_rest(tab_at(1., 0.002), rest, origin, 120));
-        // B0537: one physical pixel. 0.9 px at scale 1 is the body's last column (the tab goes with
-        // it); at scale 2 it is 1.8 physical pixels.
-        assert!(!tab_left_rest(tab_at(0.9, 0.002), rest, origin, 120));
-        assert!(tab_left_rest(tab_at(0.9, 0.002), rest, origin, 240));
-        assert!(!tab_left_rest(tab_at(0.4, 0.001), rest, origin, 240));
-        // The handover: a sub-pixel frame keeps the pill; the tab comes with the first column and
-        // goes with the close's last one, before its progress reaches 0.
+        assert!(!shows(0.), "closed");
+        assert!(!shows(0.2), "a sub-pixel pose shows no column");
+        assert!(!shows(15.9), "the body is narrower than the tab");
+        assert!(shows(16.) && shows(400.));
+        // The handover: a frame the body does not cover keeps the pill; the tab comes with the first
+        // covering one and goes with the close's last, before its progress reaches 0.
         let mut h = Handover::default();
         h.request();
         h.pose(false, false);
