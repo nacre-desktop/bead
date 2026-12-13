@@ -4059,7 +4059,7 @@ mod tests {
     #[test]
     fn a_row_resample_is_images_resize_to_the_bit() {
         // B0551: Fill's `resample` against `image`'s own resize, for each 8-bit layout and both
-        // filters Fill takes: down, up and at the same size.
+        // filters Fill takes: down, up, and at the same size (identical either way).
         use image::imageops::FilterType::{CatmullRom, Lanczos3};
         let source = image::RgbaImage::from_fn(61, 37, |x, y| {
             let shade = |a: u32, b: u32| (x * a + y * b) as u8;

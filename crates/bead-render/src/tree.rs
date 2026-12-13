@@ -282,8 +282,7 @@ fn decode_scratch(encoded: &[u8], fit: crate::ImageFit) -> Result<usize> {
         u8::from(cover && channels == 3)
     };
     let buffers = match format {
-        // zune-jpeg keeps 2 bytes a sample for the whole scan: up to 6 a pixel at 4:4:4.
-        Some(image::ImageFormat::Jpeg) if progressive_jpeg(encoded) => 6,
+        Some(image::ImageFormat::Jpeg) => progressive_jpeg(encoded),
         // Lossy WebP with alpha peaks near 10.5 bytes a pixel, lossless RGB near 7.
         Some(image::ImageFormat::WebP) if channels == 4 => 7,
         Some(image::ImageFormat::WebP) => 3,
@@ -296,16 +295,34 @@ fn decode_scratch(encoded: &[u8], fit: crate::ImageFit) -> Result<usize> {
         .and_then(|bytes| bytes.checked_add(encoded.len()))
         .ok_or_else(|| "image source dimensions overflow".into())
 }
-/// B0551: whether a JPEG's frame is progressive (SOF2, 6, 10 or 14), read from its markers.
-fn progressive_jpeg(bytes: &[u8]) -> bool {
+/// B0551: the bytes a pixel zune-jpeg keeps for a progressive JPEG's whole scan, 2 a sample (3 at
+/// 4:2:0, 6 at 4:4:4), from its frame header; 0 for a baseline JPEG.
+fn progressive_jpeg(bytes: &[u8]) -> u8 {
     let mut at = 2;
-    while let Some(&[0xFF, marker, high, low]) = bytes.get(at..at + 4) {
-        if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
-            return matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+    loop {
+        // 0xFF fill bytes may pad a marker.
+        while bytes.get(at + 1) == Some(&0xFF) {
+            at += 1;
         }
-        at += 2 + usize::from(u16::from_be_bytes([high, low]));
+        let Some(&[0xFF, marker, high, low]) = bytes.get(at..at + 4) else {
+            return 0;
+        };
+        let len = usize::from(u16::from_be_bytes([high, low]));
+        if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+            if !matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE) {
+                return 0;
+            }
+            // Past precision, height, width and count: each component's id, H << 4 | V, table.
+            let components = bytes.get(at + 10..at + 2 + len).unwrap_or_default();
+            let (mut samples, mut h, mut v) = (0, 1, 1);
+            for hv in components.as_chunks::<3>().0.iter().map(|c| c[1]) {
+                let (ch, cv) = (u32::from(hv >> 4), u32::from(hv & 15));
+                (samples, h, v) = (samples + ch * cv, h.max(ch), v.max(cv));
+            }
+            return (2 * samples).div_ceil(h * v).min(u32::from(u8::MAX)) as u8;
+        }
+        at += 2 + len;
     }
-    false
 }
 #[cfg(test)]
 static BAKERS: std::sync::Mutex<BTreeMap<u64, std::thread::ThreadId>> =
@@ -6821,6 +6838,11 @@ mod tests {
         let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
         jpeg[sof + 1] = 0xC2;
         assert_eq!(decode_scratch(&jpeg, Fill).unwrap(), jpeg.len() + 9 * px);
+        // 4:2:0 keeps half the samples (3 bytes a pixel); a fill byte before the marker hides
+        // nothing.
+        jpeg[sof + 11] = 0x22;
+        jpeg.insert(sof, 0xFF);
+        assert_eq!(progressive_jpeg(&jpeg), 3);
         let mut webp = Vec::new();
         image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
             .write_image(&[90; 64 * 32 * 4], 64, 32, image::ExtendedColorType::Rgba8)

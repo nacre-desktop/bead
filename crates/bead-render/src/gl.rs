@@ -2456,7 +2456,13 @@ impl Renderer for GlRenderer {
                 let budget = self.group_budget.get_or_insert_with(|| {
                     bead_core::cache::Budget::new("native-gl-composite", 64 * bead_core::cache::MIB)
                 });
-                self.group_charge = Some(budget.reserve(w as usize * h as usize * 4 + 64)?);
+                // B0551: a refusal says which cap refused it, so one at the process limit waits.
+                let need = w as usize * h as usize * 4 + 64;
+                let refused = |_| TextureBudgetRefused {
+                    need,
+                    cap: budget.refusal(need).1,
+                };
+                self.group_charge = Some(budget.reserve(need).map_err(refused)?);
                 self.group = Some((
                     canvas.create_image_empty(
                         w as usize,
@@ -3009,12 +3015,16 @@ mod texture_budget_tests {
             return true;
         }
         let test = format!("gl::texture_budget_tests::{name}");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--test-threads=1", "--nocapture"])
             .env("B0551_ALONE", "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "{name} failed alone");
+        // Written past the test harness's capture, so the child's lines reach the log.
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), &child.stdout);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &child.stderr);
+        let ran = String::from_utf8_lossy(&child.stdout).contains("1 passed");
+        assert!(child.status.success() && ran, "{name} did not pass alone");
         false
     }
     #[test]

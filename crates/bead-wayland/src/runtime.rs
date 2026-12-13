@@ -279,6 +279,20 @@ fn superseded_frames(frames: &[WallpaperFrame], ready: &[bool]) -> Vec<bool> {
         .collect()
 }
 
+/// B0551: one line per kind and output for a wallpaper it cannot show (a host's own frame caps
+/// failed silently), not one per retry or output update. True when it printed.
+fn log_wallpaper_once(kind: &str, output: &str, detail: &str) -> bool {
+    static LOGGED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let first = logged.insert((kind.to_owned(), output.to_owned()));
+    if first {
+        eprintln!("{kind} output={output} {detail}");
+    }
+    first
+}
 /// Whether `install_wallpaper` takes `frame` on a surface of `size` instead of dropping it: its
 /// size, a revision, a sane raster. B0543: only such a frame is ready, so it alone supersedes.
 fn wallpaper_frame_installs(size: (u32, u32), frame: &WallpaperFrame) -> bool {
@@ -1014,16 +1028,18 @@ impl App {
         else {
             return;
         };
-        if width <= 0
-            || height <= 0
-            || width as u32 > MAX_WALLPAPER_DIMENSION
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if width as u32 > MAX_WALLPAPER_DIMENSION
             || height as u32 > MAX_WALLPAPER_DIMENSION
             || (width as usize)
                 .checked_mul(height as usize)
                 .and_then(|pixels| pixels.checked_mul(4))
                 .is_none_or(|bytes| bytes > MAX_WALLPAPER_RGBA_BYTES)
         {
-            eprintln!("WALLPAPER_OUTPUT_TOO_LARGE output={name} size={width}x{height}");
+            let size = format!("size={width}x{height}");
+            log_wallpaper_once("WALLPAPER_OUTPUT_TOO_LARGE", &name, &size);
             return;
         }
         if let Some(index) = self
@@ -1203,7 +1219,11 @@ impl App {
                             crate::WallpaperFrameEvent::Confirmation(confirmation),
                         ));
                     }
-                    _ => {
+                    (result, ..) => {
+                        if let Err(reason) = result {
+                            let reason = format!("reason={reason}");
+                            log_wallpaper_once("WALLPAPER_PREPARE_FAILED", &name, &reason);
+                        }
                         let _ = sender.send(UiEvent::WallpaperFailed(failed_name));
                     }
                 }
@@ -1217,7 +1237,9 @@ impl App {
                             crate::WallpaperFrameEvent::Ready(std::sync::Arc::new(frame)),
                         ));
                     }
-                    Err(_) => {
+                    Err(reason) => {
+                        let reason = format!("reason={reason}");
+                        log_wallpaper_once("WALLPAPER_PREPARE_FAILED", &name, &reason);
                         let _ = sender.send(UiEvent::WallpaperFailed(failed_name));
                     }
                 }
@@ -3312,6 +3334,15 @@ mod palette_barrier_tests {
         }
     }
 
+    #[test]
+    fn a_wallpaper_that_cannot_show_is_logged_once_per_output() {
+        // B0551: a provider's failure reason was dropped; now one line per output and kind.
+        let failed = |output| super::log_wallpaper_once("WALLPAPER_PREPARE_FAILED", output, "x");
+        assert_eq!(
+            [failed("B0551-1"), failed("B0551-1"), failed("B0551-2")],
+            [true, false, true]
+        );
+    }
     #[test]
     fn an_8k_output_installs_its_wallpaper_frame() {
         // B0551: 7680x4320 RGBA (126.6 MiB) was over the 64 MiB frame cap, so an 8K output never

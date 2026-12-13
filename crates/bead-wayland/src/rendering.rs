@@ -543,8 +543,32 @@ pub(super) fn prepare_pending_images(
 fn refusal_retry(draws: u32) -> Option<Duration> {
     (draws <= 8).then(|| Duration::from_millis(8 << draws))
 }
+/// B0551: a texture the process-wide cache limit refused (another owner's transient scratch, such
+/// as a large photo's bake) is drawn again with B0545's backoff; only its own budget's refusal
+/// moves a panel to the CPU, and neither fails the shell.
+#[cfg(feature = "native-gl")]
+fn waits_for_process_budget(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<bead_render::gl::TextureBudgetRefused>()
+        .is_some_and(|refused| refused.cap == bead_core::cache::PROCESS_LIMIT)
+}
 #[cfg(test)]
 mod refusal_retry_tests {
+    #[cfg(feature = "native-gl")]
+    #[test]
+    fn a_texture_refused_at_the_process_limit_waits_and_its_own_cap_falls_back() {
+        use bead_render::gl::TextureBudgetRefused;
+        let process = TextureBudgetRefused {
+            need: 64,
+            cap: bead_core::cache::PROCESS_LIMIT,
+        };
+        let own = TextureBudgetRefused {
+            need: 64,
+            cap: 64 * bead_core::cache::MIB,
+        };
+        assert!(super::waits_for_process_budget(&process));
+        assert!(!super::waits_for_process_budget(&own));
+    }
     #[test]
     fn a_refused_image_is_asked_for_again_8_times_backing_off_then_left() {
         let waits: Vec<_> = (1..=9)
@@ -4684,6 +4708,16 @@ impl App {
         }
         if let Err(e) = result {
             if self.prepare_surface_images(index, e.as_ref()) {
+                return;
+            }
+            #[cfg(feature = "native-gl")]
+            if waits_for_process_budget(e.as_ref()) {
+                let s = &mut self.surfaces[index];
+                s.refused_draws = s.refused_draws.saturating_add(1);
+                if let Some(delay) = refusal_retry(s.refused_draws) {
+                    s.visual_damage = Default::default();
+                    self.arm_resources_retry(index, delay);
+                }
                 return;
             }
             #[cfg(any(feature = "native-gl", feature = "wgpu"))]
