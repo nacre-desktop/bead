@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Actor state, worker transactions and per-surface drawing lifecycle.
 use super::*;
-const MAX_WALLPAPER_RGBA_BYTES: usize = 64 * 1024 * 1024;
+/// B0551: an 8K output's frame (7680x4320, 126.6 MiB) fits; at 64 MiB it got no wallpaper.
+const MAX_WALLPAPER_RGBA_BYTES: usize = 160 * 1024 * 1024;
 const MAX_WALLPAPER_DIMENSION: u32 = 16_384;
 pub(super) struct App {
     pub(super) scrolls: scroll::State,
@@ -1022,6 +1023,7 @@ impl App {
                 .and_then(|pixels| pixels.checked_mul(4))
                 .is_none_or(|bytes| bytes > MAX_WALLPAPER_RGBA_BYTES)
         {
+            eprintln!("WALLPAPER_OUTPUT_TOO_LARGE output={name} size={width}x{height}");
             return;
         }
         if let Some(index) = self
@@ -1973,6 +1975,19 @@ impl App {
                 wallpaper_frame_installs((surface.width, surface.height), &frame)
             })
         else {
+            // B0551: a frame that cannot install (over the caps, or for another size) is never
+            // dropped silently; the output keeps what it shows.
+            eprintln!(
+                "WALLPAPER_FRAME_REJECTED output={} size={}x{} bytes={}",
+                frame.output,
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            );
+            if let Some(provider) = &self.options.wallpaper {
+                provider.discarded(&frame.output, frame.revision);
+            }
+            self.clear_staged_wallpaper_frame(&frame);
             return;
         };
         #[cfg(feature = "native-gl")]
@@ -3295,6 +3310,25 @@ mod palette_barrier_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn an_8k_output_installs_its_wallpaper_frame() {
+        // B0551: 7680x4320 RGBA (126.6 MiB) was over the 64 MiB frame cap, so an 8K output never
+        // had a wallpaper. A frame over the 160 MiB cap still does not install (it is rejected).
+        let frame = |width: u32, height: u32| super::WallpaperFrame {
+            output: "DP-1".into(),
+            revision: 1,
+            width,
+            height,
+            rgba: vec![0; width as usize * height as usize * 4],
+            previous_rgba: None,
+            palette: bead_render::Palette(Arc::new(Default::default())),
+            commit_token: Arc::new(()),
+            maps: None,
+        };
+        assert!(wallpaper_frame_installs((7680, 4320), &frame(7680, 4320)));
+        assert!(!wallpaper_frame_installs((8192, 8192), &frame(8192, 8192)));
     }
 
     #[test]
