@@ -164,9 +164,10 @@ pub(super) fn key_edits(keysym: Keysym, utf8: Option<&str>) -> bool {
 }
 
 /// B0539: on a non-Latin layout a shortcut (Ctrl+С on Russian) takes the key's keysym in the first
-/// layout that gives it a Latin one, as other toolkits do. `layouts`: its keysym per layout.
+/// layout that gives it a Latin one, as other toolkits do. `layouts`: its level-one keysym per layout.
 pub(super) fn shortcut_keysym(active: Keysym, layouts: &[Keysym]) -> Keysym {
-    if active.key_char().is_none_or(|c| c.is_ascii()) {
+    // A shifted or level-three symbol (Ctrl+Shift+С, AltGr+X as ź on Polish) keeps its own keysym.
+    if active.key_char().is_none_or(|c| c.is_ascii()) || !layouts.contains(&active) {
         return active;
     }
     (layouts.iter().copied())
@@ -1100,6 +1101,11 @@ mod key_command_tests {
             shortcut_keysym(Keysym::Cyrillic_es, &only),
             Keysym::Cyrillic_es
         );
+        // A shifted or level-three symbol stays: Ctrl+Shift+С, and Ctrl+AltGr+X (ź) on "pl".
+        let shifted = shortcut_keysym(Keysym::Cyrillic_ES, &ru);
+        assert_eq!(shifted, Keysym::Cyrillic_ES);
+        let pl = shortcut_keysym(Keysym::zacute, &[Keysym::x]);
+        assert_eq!(key_command(pl, true), None);
     }
 
     #[test]
