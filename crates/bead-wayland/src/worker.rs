@@ -1190,7 +1190,7 @@ impl SceneSource for Source {
                             if baked
                                 .as_ref()
                                 .err()
-                                .is_some_and(|error| error.contains("cache byte budget exceeded"))
+                                .is_some_and(|error| budget_refusal(error))
                                 && image_policy != bead_render::tree::ImagePolicy::Dense
                             {
                                 // Retire textures, never the last presented compositor buffer.
@@ -1460,7 +1460,13 @@ impl SceneSource for Source {
     }
     fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
         if let UiEvent::ResourcesPrepared(result) = event {
-            result.map_err(|error| -> Box<dyn Error> { error.into() })?;
+            // B0553: a candidate whose image a budget refused stages without it; its draw asks
+            // again (B0545). Before, an error scene, and a resuming panel restarted cold.
+            if let Err(error) = result
+                && !budget_refusal(&error)
+            {
+                return Err(error.into());
+            }
             self.preparation_retry = false;
             return Ok(self.candidate.clone());
         }
@@ -2298,6 +2304,19 @@ mod tests {
             source.wakeup_at().is_none(),
             "settled idle view has no more callback work"
         );
+    }
+
+    /// B0553: a refusal of a staged candidate's image stages the candidate (it draws without the
+    /// image and asks again); any other preparation error is still an error.
+    #[test]
+    fn a_refused_image_stages_its_candidate_and_a_failure_does_not() {
+        let mut source = Source::new(Box::new(|| Err("unused".into())), scene());
+        (source.candidate, source.preparation_retry) = (Some(scene()), true);
+        let prepared = |error: &str| UiEvent::ResourcesPrepared(Err(error.into()));
+        let staged = source.stage(prepared("retained cache byte budget exceeded"));
+        assert!(staged.unwrap().is_some());
+        assert!(!source.preparation_retry_pending());
+        assert!(source.stage(prepared("CPU snapshot failed")).is_err());
     }
 
     #[test]

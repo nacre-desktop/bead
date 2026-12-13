@@ -636,7 +636,6 @@ impl App {
         if let UiEvent::ResourcesPrepared(result) = event {
             match result {
                 Ok(()) => self.overlay_draw(),
-                Err(error) if worker::budget_refusal(&error) => {} // B0553: no draw error
                 Err(error) => eprintln!("OVERLAY_DRAW_ERROR {error}"),
             }
             return;
