@@ -2351,7 +2351,12 @@ impl App {
 
     pub(super) fn add_output(&mut self, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.ensure_wallpaper(&output, qh);
-        if self.hidden {
+        // B0552: hidden, it makes only the surface an xdg toplevel in place starts from (a window,
+        // a native pearl): no bar, session or layer of the shell's own.
+        let kind = self.panel.pearl.map(|info| info.kind);
+        let xdg = kind == Some(pearls::Kind::Pearl) && self.xdg_pearls();
+        let hidden = self.hidden;
+        if pearls::groups::hidden_skips(hidden, pearls::toplevel(kind, xdg)) {
             return;
         }
         let output_id = self
@@ -2362,7 +2367,7 @@ impl App {
         let eligible = self.options.output.as_ref().is_none_or(|name| {
             self.output.info(&output).and_then(|i| i.name).as_ref() == Some(name)
         });
-        let per_output = self.options.primary_factory.is_some() && eligible;
+        let per_output = self.options.primary_factory.is_some() && eligible && !hidden;
         let primary = eligible;
         if per_output
             && let Some(previous) = self
@@ -2481,7 +2486,7 @@ impl App {
         // With the bar off its surfaces are never created but still counted, so the
         // next surface on this output is recognised as the panel's.
         let count = self.surfaces.iter().filter(|s| s.output == output).count()
-            + if primary && !self.bar_off {
+            + if primary && !self.bar_off && !hidden {
                 0
             } else {
                 self.options.surface_count

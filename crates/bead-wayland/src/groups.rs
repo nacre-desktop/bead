@@ -164,6 +164,16 @@ pub(crate) fn restores_now(restore: Restore, own: bool, any: bool, settled: bool
         Restore::Skip => true,
     }
 }
+/// B0552: under a hidden shell only an xdg toplevel comes back, as an app window would: a window
+/// form, or a pearl while pearls are native xdg toplevels (`xdg`). A layer pearl (a promoted one
+/// too) waits for the show, with the shell's own layers.
+pub(crate) fn restores_hidden(restore: Restore, xdg: bool) -> bool {
+    match restore {
+        Restore::Window => true,
+        Restore::Pearl => xdg,
+        Restore::Skip => false,
+    }
+}
 pub(crate) const RESTORE_SETTLE: Duration = Duration::from_secs(1);
 /// B0533: an open window form is remembered; a docked or closed group is not.
 pub(crate) fn remembered(panel: &PanelState) -> bool {
@@ -2177,6 +2187,22 @@ mod tests {
         let navigate = |desk: &mut Desk| desk.resident.name = Some("dashboard".into());
         assert!(desk.in_view("dashboard-media", false, navigate));
         assert_eq!(desk.saved, ["dashboard"], "a navigation (panel_navigated)");
+    }
+
+    /// B0552: an output replugged under a hidden shell brings back its windows and native pearls
+    /// at once; a layer pearl, also a promoted one, waits for the show.
+    #[test]
+    fn under_a_hidden_shell_a_replug_brings_back_only_toplevels() {
+        // (entry, pearls are native xdg toplevels, comes back while hidden)
+        for (restore, xdg, back) in [
+            (Restore::Window, false, true),
+            (Restore::Window, true, true),
+            (Restore::Pearl, true, true),
+            (Restore::Pearl, false, false),
+            (Restore::Skip, true, false),
+        ] {
+            assert_eq!(restores_hidden(restore, xdg), back, "{restore:?} xdg={xdg}");
+        }
     }
 
     /// B0550: a group that restarts in place (a `view.open` inside it), in any form, is never the

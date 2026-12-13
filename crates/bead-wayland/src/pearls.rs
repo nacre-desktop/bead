@@ -848,6 +848,15 @@ impl App {
                 .as_ref()
                 .is_some_and(|options| options.native.is_some())
     }
+    /// B0552: a pearl opens as an xdg toplevel of its own (native, and not a promoted layer).
+    pub(super) fn xdg_pearls(&self) -> bool {
+        let native = self
+            .options
+            .pearls
+            .as_ref()
+            .is_some_and(|p| p.native.is_some());
+        native && !self.compositor_promotion_enabled()
+    }
     pub(super) fn compositor_promotion_enabled(&self) -> bool {
         self.layer_promotion_manager.is_some()
     }
@@ -2598,12 +2607,12 @@ impl App {
     }
     /// Open the remembered pearls of every output that is now ready.
     pub(super) fn restore_pearls(&mut self) {
-        if self.pending_pearls.is_empty() || self.hidden {
+        if self.pending_pearls.is_empty() {
             return;
         }
         let ready: Vec<String> = self.monitors().into_iter().map(|m| m.name).collect();
         let pearls = self.pearls_on();
-        let settled = self.restore_settled;
+        let (settled, hidden, xdg) = (self.restore_settled, self.hidden, self.xdg_pearls());
         let restore = |app: &App, view: &str| {
             let panels = app.options.panels.as_ref();
             groups::restore_as(panels.and_then(|p| Some(p.resolve(Some(view)).ok()?.1)))
@@ -2616,6 +2625,7 @@ impl App {
                 let own = ready.contains(&e.origin);
                 let restore = restore(self, &e.kind);
                 (pearls || restore != Restore::Pearl)
+                    && (!hidden || groups::restores_hidden(restore, xdg))
                     && groups::restores_now(restore, own, !ready.is_empty(), settled)
             });
         self.pending_pearls = later;
