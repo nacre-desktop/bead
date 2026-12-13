@@ -1450,10 +1450,12 @@ impl PointerHandler for App {
                 continue;
             }
             // B0048: a held Super+drag belongs to the gesture, wherever the panel is now.
-            if self.gesture_owns(&event.surface) {
-                if let PointerEventKind::Release { button: 0x110, .. } = event.kind {
-                    self.gesture_release();
-                }
+            let owned = self.gesture_owns(&event.surface);
+            self.end_gesture_if(matches!(
+                event.kind,
+                PointerEventKind::Release { button: 0x110, .. }
+            ));
+            if owned {
                 continue;
             }
             let button_serial = match &event.kind {

@@ -264,6 +264,12 @@ fn same_output(anchor: pearl::Rect, rect: pearl::Rect, monitors: &[Monitor]) -> 
     of(anchor).is_some() && of(anchor) == of(rect)
 }
 
+/// B0539: a held Super-drag ends on a left-button release wherever it lands, or once its surface
+/// is gone (an output unplug, a hide, a dead worker), as no release reaches a dead surface.
+fn gesture_ends(alive: bool, left_release: bool) -> bool {
+    !alive || left_release
+}
+
 /// A pearl slot: its panel's whole state and its companion surfaces.
 pub(crate) struct Group {
     panel: PanelState,
@@ -2855,7 +2861,15 @@ impl App {
     pub(super) fn gesture_owns(&self, surface: &wl_surface::WlSurface) -> bool {
         self.gesture.as_ref().is_some_and(|g| &g.surface == surface)
     }
+    /// Ends a held Super-drag on a left-button release or once its surface is gone (B0539).
+    pub(super) fn end_gesture_if(&mut self, left_release: bool) {
+        if (self.gesture.as_ref()).is_some_and(|g| gesture_ends(g.surface.is_alive(), left_release))
+        {
+            self.gesture_release();
+        }
+    }
     pub(super) fn gesture_relative_motion(&mut self, dx: f64, dy: f64) {
+        self.end_gesture_if(false);
         let monitors = self.monitors();
         let Some(gesture) = self.gesture.as_ref() else {
             return;
@@ -3728,7 +3742,8 @@ impl App {
                 });
             }
         }
-        self.guide_ids.clear();
+        // B0539: the guides on the other outputs live on; a forgotten one would never end.
+        (self.guide_ids).retain(|_, id| self.slots.iter().any(|g| g.id() == Some(*id)));
         self.guide_last.clear();
         drop(gone);
         self.release_pearl_watch_if_idle();
@@ -3738,6 +3753,16 @@ impl App {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn a_super_drag_ends_on_any_release_or_with_its_surface() {
+        // A release on its own surface, or on another one after its surface went away.
+        assert!(gesture_ends(true, true) && gesture_ends(false, true));
+        // Its surface gone (an unplug, a hide, a dead worker): the next pointer event ends it.
+        assert!(gesture_ends(false, false));
+        // A live drag carries on through motion.
+        assert!(!gesture_ends(true, false));
+    }
 
     #[test]
     fn pearl_window_ids_come_from_the_application_configuration() {
