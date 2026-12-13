@@ -629,11 +629,13 @@ fn main() {
     }
 }
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
+    // B0539: a folder need not be UTF-8, and a non-UTF-8 word is an error, never a panic.
+    let mut args = std::env::args_os().skip(1);
     let Some(cmd) = args.next() else {
         eprintln!("{}", usage());
         std::process::exit(2)
     };
+    let cmd = cmd.to_string_lossy();
     if cmd == "--help" || cmd == "-h" {
         println!("{}", usage());
         return Ok(());
@@ -651,13 +653,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             let n = args
                 .next()
                 .ok_or("missing --seconds value")?
+                .to_string_lossy()
                 .parse::<f64>()?;
             if !n.is_finite() || n <= 0. {
                 return Err("--seconds must be finite and positive".into());
             }
             seconds = Some(n)
         } else {
-            return Err(format!("unexpected argument {a}").into());
+            return Err(format!("unexpected argument {}", a.display()).into());
         }
     }
     let app = App::load(Path::new(&folder))?;

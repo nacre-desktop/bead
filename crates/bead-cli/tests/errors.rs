@@ -21,3 +21,25 @@ fn errors_print_readable_multiline_text_and_exit_one() {
         "{stderr}"
     );
 }
+
+#[test]
+fn a_non_utf8_argument_is_an_error_not_a_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let word = std::ffi::OsStr::from_bytes(b"\xff");
+    for args in [
+        vec![word],
+        vec!["check".as_ref(), word],
+        vec!["check".as_ref(), ".".as_ref(), word],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bead"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // B0539: 101 is a panic; a bad word exits 1 or 2 with a message.
+        assert!(
+            matches!(out.status.code(), Some(1 | 2)),
+            "{args:?}: {stderr}"
+        );
+    }
+}
