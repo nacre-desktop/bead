@@ -47,9 +47,13 @@ fn records(table: &Table, what: &str, max: usize) -> mlua::Result<Vec<Table>> {
             "GraphCanvas supports at most {max} {what}"
         )));
     }
-    table
-        .sequence_values::<Table>()
-        .map(|item| item.map_err(|_| mlua::Error::runtime(format!("graph {what} must be records"))))
+    // B0541: every index up to the length (a border), like `ui.track`: a nil inside it is an error.
+    (1..=table.raw_len())
+        .map(|i| {
+            table
+                .raw_get::<Table>(i)
+                .map_err(|_| mlua::Error::runtime(format!("graph {what} must be records")))
+        })
         .collect()
 }
 impl GraphResource {
@@ -237,6 +241,9 @@ mod tests {
             r#"return {{id="a"}}, {{from="a",to="b"}}"#,
             r#"return {1}, {}"#,
             r#"return {{id=""}}, {}"#,
+            // B0541: a hole in nodes or edges is an error, not a silent end of the list.
+            r#"return {{id="a"},nil,{id="c"}}, {}"#,
+            r#"return {{id="a"}}, {nil,{from="a",to="a"}}"#,
         ] {
             assert!(parse(&lua, source).is_err(), "{source}");
         }

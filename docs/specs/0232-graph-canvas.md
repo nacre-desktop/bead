@@ -205,7 +205,7 @@ What exists (after the follow-up simplicity pass):
 - `bead_ui::graph_data`: `ui.graph(nodes, edges)` walks the Luau tables once into one
   `GraphResource` (ids and labels as `Box<str>`, `f32` weight, `Arc<[[u32; 2]]>` edges, an
   id-sorted index and a weight-sorted label priority; 20k nodes / 100k edges caps; duplicate ids,
-  missing edge ends and negative or non-finite weights rejected) and returns a handle that
+  missing edge ends and negative or non-finite weights rejected; B0541: so is a nil inside either list's length, as in the literal `{a, nil, c}`, like `ui.track`; the length is a border, so a hole made by assignment can still end the list) and returns a handle that
   serializes into the view tree as a token, so the materialized JSON never holds the graph. Equal
   content keeps its token, so an unchanged view still patches in place. Hand-over is native time,
   excluded from the 50 ms markup budget like text measurement, and a build that handed over new
