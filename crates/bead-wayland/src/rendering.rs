@@ -259,6 +259,16 @@ fn missed_callback_delay(damage_px: u64, in_progress: bool, refresh: u32) -> Opt
     (damage_px == 0 && in_progress).then_some(wait)
 }
 
+/// B0540: per-surface frame samples are read only at exit (`METRICS`, the report), so a surface
+/// keeps the newest `FRAME_SAMPLES` of each (up to twice that between trims, so a frame never
+/// shifts the whole vector).
+const FRAME_SAMPLES: usize = 4096;
+fn keep_newest(samples: &mut Vec<f64>, n: usize) {
+    if samples.len() >= 2 * n {
+        samples.drain(..samples.len() - n);
+    }
+}
+
 /// B0420b: niri ignores damage off its output, so per axis the surface centre clamped onto it.
 fn visible_feedback_point(origin: i32, size: u32, span: i32, buffer: i32) -> u32 {
     let (lo, hi) = (origin.max(0), (origin + size as i32).min(span) - 1);
@@ -310,8 +320,23 @@ mod ahead_tests {
 
 #[cfg(test)]
 mod missed_callback_tests {
-    use super::{draw_waits_for_callback, missed_callback_delay, visible_feedback_point};
+    use super::{
+        draw_waits_for_callback, keep_newest, missed_callback_delay, visible_feedback_point,
+    };
     use std::time::Duration;
+
+    #[test]
+    fn frame_samples_keep_the_newest_and_stay_bounded() {
+        let mut samples = Vec::new();
+        for i in 0..100 {
+            samples.push(f64::from(i));
+            keep_newest(&mut samples, 8);
+            assert!(samples.len() < 16, "bounded at {}", samples.len());
+        }
+        let newest: Vec<_> = (100 - samples.len()..100).map(|i| i as f64).collect();
+        assert!(samples.len() >= 8);
+        assert_eq!(samples, newest, "the newest, in order");
+    }
 
     const REFRESH: u32 = 16_666_667;
 
@@ -4482,9 +4507,21 @@ impl App {
                     frame_started.elapsed().as_secs_f64() * 1000.
                 );
             }
-            self.surfaces[index]
-                .frame_ms
+            let s = &mut self.surfaces[index];
+            s.frame_ms
                 .push(frame_started.elapsed().as_secs_f64() * 1000.);
+            // B0540: every sample vector grows by about one per committed frame: bound them here.
+            for samples in [
+                &mut s.render_ms,
+                &mut s.frame_ms,
+                &mut s.acquire_ms,
+                &mut s.swap_ms,
+                &mut s.activate_ms,
+                &mut s.callbacks_ms,
+                &mut s.presented_ms,
+            ] {
+                keep_newest(samples, FRAME_SAMPLES);
+            }
         }
         let companion = self.surfaces[index].companion;
         let s = &self.surfaces[index];

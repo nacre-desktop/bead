@@ -45,6 +45,7 @@ Medians of 3 alternating rounds, CPU path, same container, 60 s idle (`ab-before
 Fix 3 is the Bead half of the closed-panel keep-alive: the host pauses by reacting to the existing `UiEvent::PanelVisibility` that every closed, kept-alive source already receives (no new trait method). A host that owns its own subscriptions (Nacre's adapter: store subscriptions, daemon leases such as the `dashboard.system` process listing, the seconds clock) must do the same in its `SceneSource::stage` on `PanelVisibility(false)` and re-subscribe with a fresh snapshot on `true`. The folder host's clock lease is process-wide (shared with the bar), so it stays. Not done: releasing a closed panel's decoded images before the 120 s release; with `retain_when_closed` the CPU snapshot already frees them at 1.5 s, but without it they live until release (UI-side `release_prepared` of the companion scene plus the worker cache, needs a reopen-latency measurement on the image-heavy Nacre dashboard).
 
 Not changed: markup VMs of kept-alive or parked panels (warm panels spend that memory on purpose, B0270/N0231); the 120 s `PANEL_KEEP_ALIVE`. Nacre gets fixes 1 and 2 at its next pin bump; fix 3 needs the adapter change above.
+B0540: a surface's frame samples (render, frame, callback, presentation, and GL acquire, swap and activate), read only at exit by the `METRICS` lines and the report, keep the newest 4096 of each (up to twice that between trims); before, each grew by about one per committed frame for the life of the process.
 
 ## Budget overruns degrade (B0318)
 
