@@ -656,11 +656,7 @@ impl App {
                             self.wallpaper_panel_palette_settled(epoch, palette, accepted);
                         }
                     }
-                    if self
-                        .panel
-                        .pearl
-                        .is_some_and(|info| info.kind == pearls::Kind::Pearl)
-                    {
+                    if self.panel.pearl.is_some_and(|info| info.kind.stored()) {
                         self.schedule_pearl_save();
                     }
                 }

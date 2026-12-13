@@ -217,6 +217,11 @@ impl Kind {
     pub(crate) fn floats(self) -> bool {
         matches!(self, Kind::Pearl | Kind::Lifted)
     }
+    /// B0553: kept in the store with its view's own state (a tab, a query), so its worker's
+    /// packets schedule the store's debounced save; a window's state waited for another save.
+    pub(crate) fn stored(self) -> bool {
+        matches!(self, Kind::Pearl | Kind::Window)
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Info {
@@ -3825,6 +3830,15 @@ impl App {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    /// B0553: a window's packets save the store as a pearl's do; the other kinds are not in it.
+    #[test]
+    fn a_window_and_a_pearl_save_the_store_on_their_packets() {
+        use Kind::*;
+        let kinds = [Pearl, Guide, Docked, Window, Lifted, Retiring];
+        let stored: Vec<_> = kinds.into_iter().filter(|k| k.stored()).collect();
+        assert_eq!(stored, [Pearl, Window]);
+    }
 
     #[test]
     fn a_super_drag_ends_on_any_release_or_with_its_surface() {
