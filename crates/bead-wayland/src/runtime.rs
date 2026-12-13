@@ -151,7 +151,8 @@ pub(super) struct App {
     /// B0547: the docked groups a hide closed, for the show to reopen.
     pub(super) hide_closed: pearls::groups::Hidden,
     pub(super) pearl_watch: Option<Box<dyn Send>>,
-    pub(super) pearl_save_pending: bool,
+    /// The first and the latest request of the store's pending save (B0553: a debounce).
+    pub(super) pearl_save_pending: Option<(Instant, Instant)>,
     pub(super) pending_promotion_dock: Option<(u32, Option<String>)>,
     pub(super) pearl_saved: Option<bead_core::pearl::Layout>,
     /// B0533: the restore's settle timer has fired, so a window may take another output.
@@ -521,7 +522,7 @@ pub fn run_runtime(
         pending_pearls: Vec::new(),
         hide_closed: Default::default(),
         pearl_watch: None,
-        pearl_save_pending: false,
+        pearl_save_pending: None,
         pending_promotion_dock: None,
         pearl_saved: None,
         restore_settled: false,

@@ -303,6 +303,11 @@ fn shelve(slots: &mut Vec<Group>) {
 
 /// A floating pearl as the store, an unplug and a hide remember it: its view on `origin`, the state
 /// it saved and its exact place.
+/// B0553: the store's save waits for 300 ms without a request (one write per burst of typing, not
+/// one every 300 ms), but never more than 2 s after the burst's first request.
+fn pearl_save_due(first: Instant, last: Instant) -> Instant {
+    (last + Duration::from_millis(300)).min(first + Duration::from_secs(2))
+}
 fn pearl_entry(panel: &PanelState, origin: String) -> Option<pearl::Entry> {
     let info = panel.pearl.filter(|i| i.kind == Kind::Pearl)?;
     let initial = panel.runtime.as_ref().map(|source| source.saved_state());
@@ -2521,25 +2526,30 @@ impl App {
     // ---- persistence ---------------------------------------------------------
 
     pub(super) fn schedule_pearl_save(&mut self) {
-        if self.pearl_save_pending
-            || self
-                .options
-                .pearls
-                .as_ref()
-                .is_none_or(|p| p.store.is_none())
-        {
+        if (self.options.pearls.as_ref()).is_none_or(|p| p.store.is_none()) {
             return;
         }
-        self.pearl_save_pending = true;
+        let now = Instant::now();
+        if let Some((_, last)) = &mut self.pearl_save_pending {
+            *last = now;
+            return;
+        }
+        self.pearl_save_pending = Some((now, now));
         if let Err(error) = self.loop_handle.insert_source(
             Timer::from_duration(Duration::from_millis(300)),
             |_, _, app| {
-                app.pearl_save_pending = false;
+                let due = (app.pearl_save_pending).map(|(first, last)| pearl_save_due(first, last));
+                if let Some(wait) = due.map(|due| due.saturating_duration_since(Instant::now()))
+                    && !wait.is_zero()
+                {
+                    return TimeoutAction::ToDuration(wait);
+                }
+                app.pearl_save_pending = None;
                 app.save_pearls();
                 TimeoutAction::Drop
             },
         ) {
-            self.pearl_save_pending = false;
+            self.pearl_save_pending = None;
             eprintln!("PEARL_SAVE_ERROR {error}");
         }
     }
@@ -3830,6 +3840,17 @@ impl App {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    /// B0553: a burst of save requests (a window's typing) writes the store once, after 300 ms
+    /// without one, and a long burst still writes 2 s after its first.
+    #[test]
+    fn a_burst_of_store_saves_writes_once_and_within_2_s() {
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + std::time::Duration::from_millis(n);
+        assert_eq!(pearl_save_due(t0, t0), ms(300), "a lone request");
+        assert_eq!(pearl_save_due(t0, ms(250)), ms(550), "pushed on");
+        assert_eq!(pearl_save_due(t0, ms(1900)), ms(2000), "capped");
+    }
 
     /// B0553: a window's packets save the store as a pearl's do; the other kinds are not in it.
     #[test]
