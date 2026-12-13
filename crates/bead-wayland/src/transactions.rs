@@ -749,7 +749,10 @@ impl App {
                 .is_some_and(|source| source.preparation_retry_pending())
         {
             if let Err(error) = result {
-                eprintln!("UI_ERROR resource preparation: {error}");
+                // B0545: a budget refusal is retried by the draw that meets it; no error to report.
+                if !error.contains("cache byte budget exceeded") {
+                    eprintln!("UI_ERROR resource preparation: {error}");
+                }
             } else if !self.processing_panel {
                 let qh = self.qh.clone();
                 for index in 0..self.surfaces.len() {

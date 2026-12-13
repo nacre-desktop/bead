@@ -538,6 +538,24 @@ pub(super) fn prepare_pending_images(
     Ok(true)
 }
 
+/// B0545: the wait before the `draws`th draw in a row that left out a refused image asks for it
+/// again: 16 ms, doubling, then none after 8 (a later unrelated draw still asks).
+fn refusal_retry(draws: u32) -> Option<Duration> {
+    (draws <= 8).then(|| Duration::from_millis(8 << draws))
+}
+#[cfg(test)]
+mod refusal_retry_tests {
+    #[test]
+    fn a_refused_image_is_asked_for_again_8_times_backing_off_then_left() {
+        let waits: Vec<_> = (1..=9)
+            .map(|draws| super::refusal_retry(draws).map(|wait| wait.as_millis()))
+            .collect();
+        let backing_off = [16, 32, 64, 128, 256, 512, 1024, 2048].map(Some);
+        assert_eq!(waits[..8], backing_off);
+        assert_eq!(waits[8], None, "then left to unrelated draws");
+    }
+}
+
 /// Hidden content never requests a keyboard, including retained warm panels.
 /// B0532: an opening panel asks for the keyboard with its first buffer. Its first frames commit at
 /// opacity about 0 (the motion clock starts at the first committed frame), and tying the keyboard to
@@ -1223,6 +1241,10 @@ impl App {
         match prepare_pending_images(error, source.as_mut()) {
             Ok(true) => {
                 self.surfaces[index].redraw = true;
+                // B0545: GL found them pending inside its draw, after the frame's damage was taken.
+                if error.is::<bead_render::tree::ResourcesPending>() {
+                    self.surfaces[index].visual_damage = Default::default();
+                }
                 self.arm_resources_retry(index, Duration::from_millis(8));
                 true
             }
@@ -1236,8 +1258,6 @@ impl App {
     /// Draw `index` again after `delay`: once its pending images are prepared, or (B0545) to ask
     /// again for images a budget refused. One timer at a time.
     fn arm_resources_retry(&mut self, index: usize, delay: Duration) {
-        // B0545: in full, as the draw that found them pending or refused took the frame's damage.
-        self.surfaces[index].visual_damage = Default::default();
         if self.surfaces[index].resources_retry_pending {
             return;
         }
@@ -4555,16 +4575,26 @@ impl App {
                 TimeoutAction::Drop
             });
         }
-        let refusal_retry = if companion {
+        let refused = if companion {
             self.panel
                 .companion
                 .as_mut()
-                .and_then(|(_, r, _)| r.take_refusal_retry())
+                .and_then(|(_, r, _)| r.take_refused())
         } else {
-            self.renderer.take_refusal_retry()
+            self.renderer.take_refused()
         };
-        if let Some(delay) = refusal_retry {
-            self.arm_resources_retry(index, delay);
+        if let Some(refused) = refused {
+            let s = &mut self.surfaces[index];
+            s.refused_draws = if refused {
+                s.refused_draws.saturating_add(1)
+            } else {
+                0
+            };
+            if let Some(delay) = refused.then(|| refusal_retry(s.refused_draws)).flatten() {
+                // In full: the draw that left the images out took the frame's damage.
+                s.visual_damage = Default::default();
+                self.arm_resources_retry(index, delay);
+            }
         }
         let arm_transient = if companion {
             self.panel

@@ -2100,7 +2100,9 @@ impl TreeCache {
                 || (!owned[index] && !unowned_id())
                 || (matches!(primitive, Primitive::Image { .. })
                     && item.raster.as_ref().is_some_and(|raster| {
-                        raster.key != signature(scene, primitive, scale, &mut asset_keys)
+                        // B0545: a failed image's blank is keyed `!signature`.
+                        let key = signature(scene, primitive, scale, &mut asset_keys);
+                        raster.key != key && raster.key != !key
                     }))
                 // B0419: a plane that starts or stops moving needs other rasters.
                 || (matches!(primitive, Primitive::Image { .. } | Primitive::Text { .. })
@@ -2838,8 +2840,7 @@ impl TreeCache {
                     // key, so a later prepare tries it again (`load_image`'s caller paces that).
                     let failed = match primitive {
                         Primitive::Image { path, .. } => {
-                            !scene.asset_data.contains_key(path)
-                                && crate::image_failed(path).is_some()
+                            !scene.asset_data.contains_key(path) && crate::image_failed(path)
                         }
                         _ => false,
                     };
@@ -11406,8 +11407,8 @@ mod tests {
     }
     #[test]
     fn a_file_that_failed_to_load_shows_once_it_is_written_and_retries_are_paced() {
-        // B0545: the blank is not kept under the file's key; a prepare 2 s after the failure reads
-        // the file again, and none sooner.
+        // B0545: the blank is not kept under the file's key. A new revision reads the file again at
+        // once; within one revision a prepare 2 s after the failure does, and none sooner.
         let dir = std::env::temp_dir().join(format!("bead-b0545-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("late.png");
@@ -11417,20 +11418,28 @@ mod tests {
         if let Primitive::Image { path: image, .. } = &mut scene.primitives[0] {
             *image = path.clone();
         }
-        let mut cache = TreeCache::default();
-        let alpha = |cache: &mut TreeCache| render_image(cache, &scene)[(4 * 24 + 4) * 4 + 3];
-        assert_eq!(alpha(&mut cache), 0);
         let mut image = Pixmap::new(8, 8).unwrap();
         image.fill(tiny_skia::Color::from_rgba8(20, 40, 80, 255));
-        std::fs::write(&path, image.encode_png().unwrap()).unwrap();
-        assert_eq!(alpha(&mut cache), 0, "paced: not read again yet");
-        for (known, at) in crate::skipped().iter_mut() {
+        let png = image.encode_png().unwrap();
+        let mut cache = TreeCache::default();
+        let mut alpha = |revision: u64| {
+            scene.resource_revision = revision;
+            render_image(&mut cache, &scene)[(4 * 24 + 4) * 4 + 3]
+        };
+        assert_eq!(alpha(1), 0);
+        std::fs::write(&path, &png).unwrap();
+        assert_eq!(alpha(1), 0, "paced: not read again yet");
+        assert_eq!(alpha(2), 255, "a new revision reads it at once");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(alpha(3), 0);
+        std::fs::write(&path, &png).unwrap();
+        for (known, _, at) in crate::failed_images().iter_mut() {
             if *known == path {
                 *at -= std::time::Duration::from_secs(3);
             }
         }
-        assert_eq!(alpha(&mut cache), 255);
-        assert!(crate::image_failed(&path).is_none());
+        assert_eq!(alpha(3), 255, "2 s on, the same revision reads it");
+        assert!(!crate::image_failed(&path));
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

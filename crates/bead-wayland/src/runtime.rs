@@ -2733,6 +2733,7 @@ impl App {
                 },
                 scale_relayout_pending: false,
                 resources_retry_pending: false,
+                refused_draws: 0,
             })
         })();
         match result {

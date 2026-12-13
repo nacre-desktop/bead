@@ -1753,10 +1753,8 @@ pub struct GlRenderer {
     gpu: GpuTimer,
     /// B0419: the scroll planes' shifts the next paints apply (empty: paint as baked).
     shifts: Vec<Shift>,
-    /// B0545: draws in a row that left out an image a budget refused, and whether the last one
-    /// still has to ask for a retry.
-    refusals: u32,
-    refusal_retry: bool,
+    /// B0545: whether the last draw left out an image a budget refused (None: no draw since).
+    refused: Option<bool>,
 }
 /// B0338: one `native-gl-images` budget per renderer: its textures live and die with its canvas.
 const TEXTURE_LIMIT: usize = 64 * bead_core::cache::MIB;
@@ -2362,10 +2360,8 @@ impl Renderer for GlRenderer {
             self.images.len() + usize::from(self.group.is_some()),
         )
     }
-    fn take_refusal_retry(&mut self) -> Option<std::time::Duration> {
-        // 16 ms, doubling up to about 1 s while the refusals last.
-        std::mem::take(&mut self.refusal_retry)
-            .then(|| std::time::Duration::from_millis(8 << self.refusals.min(7)))
+    fn take_refused(&mut self) -> Option<bool> {
+        self.refused.take()
     }
     fn take_texture_peak(&mut self) -> usize {
         let held = self
@@ -2513,12 +2509,7 @@ impl Renderer for GlRenderer {
             // B0545: the group lacks the refused images; build it again once they load.
             group.3 = 0;
         }
-        self.refusals = if refused {
-            self.refusals.saturating_add(1)
-        } else {
-            0
-        };
-        self.refusal_retry = refused;
+        self.refused = Some(refused);
         self.gpu.end();
         // A non-fading motion never samples an opacity group. A renderer reused
         // from a fading view must not keep that view's full-size target alive.

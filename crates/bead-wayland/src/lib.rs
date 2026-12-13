@@ -1205,6 +1205,8 @@ struct Surface {
     last_submitted_ui_serial: u64,
     scale_relayout_pending: bool,
     resources_retry_pending: bool,
+    /// B0545: draws in a row that left out an image a budget refused.
+    refused_draws: u32,
 }
 impl Surface {
     fn wl_surface(&self) -> &wl_surface::WlSurface {
