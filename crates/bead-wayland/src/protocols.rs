@@ -1886,19 +1886,35 @@ impl KeyboardHandler for App {
     ) {
         use xkbcommon::xkb;
         // SCTK exposes only the keymap text: read the per-key repeat flag from a private copy.
-        self.non_repeating = xkb::Keymap::new_from_string(
+        let map = xkb::Keymap::new_from_string(
             &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             keymap.as_string(),
             xkb::KEYMAP_FORMAT_TEXT_V1,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .map(|map| {
-            (map.min_keycode().raw()..=map.max_keycode().raw())
-                .filter(|code| !map.key_repeats(xkb::Keycode::new(*code)))
-                .map(|code| code.saturating_sub(8))
-                .collect()
-        })
-        .unwrap_or_default();
+        );
+        let codes = |map: &xkb::Keymap| map.min_keycode().raw()..=map.max_keycode().raw();
+        self.non_repeating = (map.as_ref())
+            .map(|map| {
+                codes(map)
+                    .filter(|code| !map.key_repeats(xkb::Keycode::new(*code)))
+                    .map(|code| code.saturating_sub(8))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.layout_keysyms = (map.as_ref())
+            .map(|map| {
+                codes(map)
+                    .map(|code| {
+                        let key = xkb::Keycode::new(code);
+                        let syms: Vec<_> = (0..map.num_layouts_for_key(key))
+                            .filter_map(|layout| map.key_get_syms_by_level(key, layout, 0).first())
+                            .copied()
+                            .collect();
+                        (code.saturating_sub(8), syms)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
     fn update_modifiers(
         &mut self,
@@ -1970,9 +1986,14 @@ impl App {
         qh: &QueueHandle<Self>,
         keyboard: &wl_keyboard::WlKeyboard,
         serial: u32,
-        event: KeyEvent,
+        mut event: KeyEvent,
     ) {
         self.last_input_serial = serial;
+        if self.modifiers.ctrl {
+            let layouts = self.layout_keysyms.get(&event.raw_code);
+            event.keysym =
+                window::shortcut_keysym(event.keysym, layouts.map_or(&[][..], Vec::as_slice));
+        }
         if bead_core::profile::enabled() {
             println!(
                 "INPUT_RECEIVED monotonic_ns={} cpu_ns={}",

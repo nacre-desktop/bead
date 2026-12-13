@@ -157,6 +157,17 @@ pub(super) fn key_command(keysym: Keysym, ctrl: bool) -> Option<&'static str> {
     })
 }
 
+/// B0539: on a non-Latin layout a shortcut (Ctrl+С on Russian) takes the key's keysym in the first
+/// layout that gives it a Latin one, as other toolkits do. `layouts`: its keysym per layout.
+pub(super) fn shortcut_keysym(active: Keysym, layouts: &[Keysym]) -> Keysym {
+    if active.key_char().is_none_or(|c| c.is_ascii()) {
+        return active;
+    }
+    (layouts.iter().copied())
+        .find(|sym| sym.key_char().is_some_and(|c| c.is_ascii_graphic()))
+        .unwrap_or(active)
+}
+
 impl WindowHandler for App {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
         if self.cancel_prepared_window(window) {
@@ -1048,7 +1059,27 @@ mod configured_size_tests {
 
 #[cfg(test)]
 mod key_command_tests {
-    use super::{Keysym, key_command};
+    use super::{Keysym, key_command, shortcut_keysym};
+
+    #[test]
+    fn a_shortcut_on_a_non_latin_layout_takes_the_first_latin_keysym() {
+        // Ctrl+С on "ru,us" and Ctrl+Ψ on "gr,us" copy.
+        let ru = [Keysym::Cyrillic_es, Keysym::c];
+        assert_eq!(shortcut_keysym(Keysym::Cyrillic_es, &ru), Keysym::c);
+        let gr = shortcut_keysym(Keysym::Greek_psi, &[Keysym::Greek_psi, Keysym::c]);
+        assert_eq!(key_command(gr, true), Some("clipboard-copy"));
+        // A Latin or an editing keysym stays, and so does a key with no Latin layout.
+        assert_eq!(
+            shortcut_keysym(Keysym::x, &[Keysym::Cyrillic_che]),
+            Keysym::x
+        );
+        assert_eq!(shortcut_keysym(Keysym::Delete, &ru), Keysym::Delete);
+        let only = [Keysym::Cyrillic_es];
+        assert_eq!(
+            shortcut_keysym(Keysym::Cyrillic_es, &only),
+            Keysym::Cyrillic_es
+        );
+    }
 
     #[test]
     fn maps_page_keys_for_scroll_commands() {

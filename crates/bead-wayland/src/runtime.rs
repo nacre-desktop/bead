@@ -16,6 +16,8 @@ pub(super) struct App {
     pub(super) repeat_token: Option<calloop::RegistrationToken>,
     pub(super) repeat_info: (u32, u32),
     pub(super) non_repeating: Vec<u32>,
+    /// B0539: each raw code's level-one keysym per layout, for shortcuts on non-Latin layouts.
+    pub(super) layout_keysyms: std::collections::BTreeMap<u32, Vec<Keysym>>,
     /// B0332: the key now delivered is a repeat (own or SCTK), which a worker may drop.
     pub(super) repeating_key: bool,
     pub(super) event_sender: Option<calloop::channel::Sender<UiEvent>>,
@@ -379,6 +381,7 @@ pub fn run_runtime(
         repeat_token: None,
         repeat_info: (600, 40),
         non_repeating: Vec::new(),
+        layout_keysyms: Default::default(),
         repeating_key: false,
         event_sender: None,
         hidden: false,
