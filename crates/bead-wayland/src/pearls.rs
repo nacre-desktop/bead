@@ -270,6 +270,31 @@ fn gesture_ends(alive: bool, left_release: bool) -> bool {
     !alive || left_release
 }
 
+/// B0547: an xdg toplevel (a window form, B0534; a native pearl) keeps drawing and taking input
+/// under a hidden shell, like any app window.
+pub(crate) fn toplevel(kind: Option<Kind>, native: bool) -> bool {
+    kind == Some(Kind::Window) || native
+}
+/// B0547: what a shell hide takes until the show: a pearl in a layer (a promoted one too, still a
+/// layer role) and a layer on its way out. Docked and lifted groups close (`hides_with_shell`), a
+/// guide ends with its drag.
+pub(crate) fn goes_at_hide(kind: Option<Kind>, native: bool) -> bool {
+    matches!(kind, Some(Kind::Pearl | Kind::Retiring)) && !toplevel(kind, native)
+}
+
+/// A floating pearl as the store, an unplug and a hide remember it: its view on `origin`, the state
+/// it saved and its exact place.
+fn pearl_entry(panel: &PanelState, origin: String) -> Option<pearl::Entry> {
+    let info = panel.pearl.filter(|i| i.kind == Kind::Pearl)?;
+    let initial = panel.runtime.as_ref().map(|source| source.saved_state());
+    Some(pearl::Entry {
+        kind: panel.name.clone()?,
+        origin,
+        initial: initial.unwrap_or_default(),
+        placement: Some(pearl::Placement::exact(info.rect)),
+    })
+}
+
 /// A pearl slot: its panel's whole state and its companion surfaces.
 pub(crate) struct Group {
     panel: PanelState,
@@ -2493,24 +2518,10 @@ impl App {
         let mut layout = pearl::Layout::default();
         // Pearls whose output has not appeared yet are kept, not forgotten.
         layout.windows.extend(self.pending_pearls.iter().cloned());
-        for g in self.slots.iter().filter(|g| g.is_pearl()) {
-            if let (Some(i), Some(name)) = (g.panel.pearl, &g.panel.name) {
-                layout.windows.push(pearl::Entry {
-                    kind: name.clone(),
-                    origin: g
-                        .surfaces
-                        .first()
-                        .map(|s| s.output_name.clone())
-                        .unwrap_or_default(),
-                    initial: g
-                        .panel
-                        .runtime
-                        .as_ref()
-                        .map_or(serde_json::Value::Null, |source| source.saved_state()),
-                    placement: Some(pearl::Placement::exact(i.rect)),
-                });
-            }
-        }
+        let origin = |g: &Group| g.surfaces.first().map(|s| s.output_name.clone());
+        let pearls = (self.slots.iter())
+            .filter_map(|g| pearl_entry(&g.panel, origin(g).unwrap_or_default()));
+        layout.windows.extend(pearls);
         // Configure callbacks can save while their slot is swapped in. Include
         // that live group as well, otherwise resizing forgets the current pearl.
         if let (Some(info), Some(name), Some(source)) = (
@@ -3669,6 +3680,10 @@ impl Group {
     pub(crate) fn is_pearl(&self) -> bool {
         self.panel.pearl.is_some_and(|i| i.kind == Kind::Pearl)
     }
+    /// A pearl an unplug or a hide takes, on the output its surface was on.
+    fn remembered(&self) -> Option<pearl::Entry> {
+        pearl_entry(&self.panel, self.surfaces.first()?.output_name.clone())
+    }
 }
 impl App {
     pub(super) fn resident_body_rect(&self) -> Option<pearl::Rect> {
@@ -3726,25 +3741,31 @@ impl App {
                 }
             }
         }
-        for g in gone.iter().filter(|g| g.is_pearl()) {
-            if let (Some(i), Some(name), Some(s)) =
-                (g.panel.pearl, &g.panel.name, g.surfaces.first())
-            {
-                self.pending_pearls.push(pearl::Entry {
-                    kind: name.clone(),
-                    origin: s.output_name.clone(),
-                    initial: g
-                        .panel
-                        .runtime
-                        .as_ref()
-                        .map_or(serde_json::Value::Null, |source| source.saved_state()),
-                    placement: Some(pearl::Placement::exact(i.rect)),
-                });
-            }
-        }
+        self.pending_pearls
+            .extend(gone.iter().filter_map(Group::remembered));
         // B0539: the guides on the other outputs live on; a forgotten one would never end.
         (self.guide_ids).retain(|_, id| self.slots.iter().any(|g| g.id() == Some(*id)));
         self.guide_last.clear();
+        drop(gone);
+        self.release_pearl_watch_if_idle();
+    }
+    /// B0547: a shell hide. A drag ends first, as its release would (and a compositor dock it
+    /// asked for lands now). The slots `goes_at_hide` picks go as on an unplug: each pearl is
+    /// remembered in its order, and the show reopens it where and as it was (`restore_pearls`).
+    pub(super) fn hide_pearls(&mut self) {
+        self.gesture_release();
+        if let Some((id, output)) = self.pending_promotion_dock.take()
+            && let Err(error) = self.dock_pearl_local(id, output.as_deref(), false)
+        {
+            eprintln!("PEARL_DOCK_ERROR {error}");
+        }
+        let native = |g: &Group| g.surfaces.iter().any(|s| s.native.is_some());
+        let goes = |g: &Group| goes_at_hide(g.panel.pearl.map(|i| i.kind), native(g));
+        let (gone, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.slots).into_iter().partition(goes);
+        self.slots = kept;
+        self.pending_pearls
+            .extend(gone.iter().filter_map(Group::remembered));
         drop(gone);
         self.release_pearl_watch_if_idle();
     }
@@ -3762,6 +3783,116 @@ mod placement_tests {
         assert!(gesture_ends(false, false));
         // A live drag carries on through motion.
         assert!(!gesture_ends(true, false));
+    }
+
+    /// B0547: under a hidden shell an xdg toplevel draws and takes input, like any app window; a
+    /// pearl in a layer (a promoted one too) and a layer on its way out go until the show. Docked
+    /// and lifted groups close instead (`hides_with_shell`, B0540); a guide ends with its drag.
+    #[test]
+    fn under_a_hidden_shell_toplevels_draw_and_layer_pearls_go() {
+        // (kind, an xdg toplevel surface, draws while hidden, goes at the hide)
+        for (kind, native, draws, goes) in [
+            (Kind::Window, true, true, false),
+            (Kind::Window, false, true, false), // its toplevel not made yet (B0534)
+            (Kind::Pearl, true, true, false),   // a native pearl
+            (Kind::Pearl, false, false, true),  // a layer pearl, or one the compositor promoted
+            (Kind::Retiring, false, false, true),
+            (Kind::Docked, false, false, false),
+            (Kind::Lifted, false, false, false),
+            (Kind::Guide, false, false, false),
+        ] {
+            let top = toplevel(Some(kind), native);
+            assert_eq!(!groups::hidden_skips(true, top), draws, "{kind:?}");
+            assert!(!groups::hidden_skips(false, top), "a shown shell draws it");
+            assert_eq!(goes_at_hide(Some(kind), native), goes, "{kind:?}");
+        }
+        assert!(
+            !goes_at_hide(None, false),
+            "the resident: its surfaces are rebuilt"
+        );
+    }
+
+    /// A view whose saved state is the last one a `Restore` gave it.
+    struct Saved(serde_json::Value);
+    impl SceneSource for Saved {
+        fn watch(
+            &mut self,
+            _: Box<dyn Fn(Result<(), String>) + Send>,
+        ) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+            if let UiEvent::Restore(state) = event {
+                self.0 = state;
+            }
+            Ok(None)
+        }
+        fn validate(&self) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn state_summary(&self) -> String {
+            String::new()
+        }
+        fn saved_state(&self) -> serde_json::Value {
+            self.0.clone()
+        }
+        fn commit(&mut self) -> bool {
+            true
+        }
+        fn error_scene(&mut self, _: String) -> Scene {
+            Scene::empty(1., 1.)
+        }
+    }
+
+    /// B0547, a model test (`App::hide_pearls` and `restore_pearls` in miniature, sharing
+    /// `goes_at_hide` and `pearl_entry`; a slot's output is its surface's, which needs a live App):
+    /// the hide takes the layer pearls in their order (their stacking) and remembers each as an
+    /// unplug does; the show reopens each where it was on its output, with its state. A window
+    /// stays as it is.
+    #[test]
+    fn a_hidden_layer_pearl_comes_back_where_and_as_it_was() {
+        use serde_json::json;
+        let slot = |view: &str, kind, rect, state| {
+            let mut g = Group::empty(0, Some(view.into()), None);
+            g.panel.pearl = Some(Info { id: 0, kind, rect });
+            g.panel.runtime = Some(Box::new(Saved(state)));
+            g
+        };
+        let clock = (
+            pearl::Rect::new(1400., 80., 320., 200.),
+            json!({"zone": "UTC"}),
+        );
+        let notes = (pearl::Rect::new(200., 600., 500., 400.), json!({"page": 3}));
+        let slots = vec![
+            slot("clock", Kind::Pearl, clock.0, clock.1.clone()),
+            slot("launcher", Kind::Window, Default::default(), json!(null)),
+            slot("notes", Kind::Pearl, notes.0, notes.1.clone()),
+        ];
+        let goes = |g: &Group| goes_at_hide(g.panel.pearl.map(|i| i.kind), false);
+        let (gone, kept): (Vec<_>, Vec<_>) = slots.into_iter().partition(goes);
+        let kept: Vec<_> = kept.iter().map(|g| g.panel.name.as_deref()).collect();
+        assert_eq!(kept, [Some("launcher")]);
+        let remembered = gone
+            .iter()
+            .filter_map(|g| pearl_entry(&g.panel, "A".into()));
+        let remembered: Vec<_> = remembered.collect();
+        drop(gone); // their workers and layers go
+        let monitor = pearl::Rect::new(0., 0., 1920., 1200.);
+        let shown: Vec<_> = (remembered.into_iter())
+            .map(|entry| {
+                assert_eq!(entry.origin, "A", "its own output");
+                let rect = entry.placement.map(|p| p.rect());
+                let rect = pearl::recover(rect, (1., 1.), &monitor, &Default::default());
+                let mut source = Saved(json!(null)); // a fresh worker
+                source.stage(UiEvent::Restore(entry.initial)).unwrap();
+                (entry.kind, rect, source.saved_state())
+            })
+            .collect();
+        let expected = [("clock", clock), ("notes", notes)];
+        let expected: Vec<_> = (expected.into_iter())
+            .map(|(view, (rect, state))| (view.to_owned(), rect, state))
+            .collect();
+        assert_eq!(shown, expected, "in order, in place, with their state");
     }
 
     #[test]

@@ -2229,9 +2229,11 @@ impl App {
         } else {
             "draw"
         });
-        // B0534: a window form stays open while the shell is hidden, so it keeps drawing.
-        let companion = self.surfaces[index].companion;
-        if pearls::groups::hidden_skips(self.hidden, self.panel.windowed() && companion) {
+        // B0534, B0547: an xdg toplevel (a window form, a native pearl) keeps drawing while hidden.
+        let s = &self.surfaces[index];
+        let kind = self.panel.pearl.map(|i| i.kind);
+        let toplevel = s.companion && pearls::toplevel(kind, s.native.is_some());
+        if pearls::groups::hidden_skips(self.hidden, toplevel) {
             return;
         }
         if self.surfaces[index].companion

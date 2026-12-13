@@ -15,6 +15,10 @@ impl App {
         if self.hidden == hidden {
             return;
         }
+        if hidden {
+            // B0547: a drag ends as its release would, then the layer pearls go.
+            self.hide_pearls();
+        }
         self.hidden = hidden;
         if hidden {
             self.release_overlay();
@@ -22,6 +26,8 @@ impl App {
             self.hide_groups();
         }
         self.rebuild_surfaces();
+        // B0547: the show reopens the pearls a hide (or an unplug meanwhile) took, above the bars.
+        self.restore_pearls();
     }
     /// A persistent "no bar" state, separate from the hide toggle: bar surfaces are
     /// not created while off, panel surfaces still are.
@@ -42,6 +48,10 @@ impl App {
         // ones in a layer, and a lip must sit above the bar's frame tiles.
         self.edge_surfaces.clear();
         if self.hidden {
+            // B0547: the layer a pearl docked at the hide left covers a resident that draws no more.
+            if let Some((_, cover)) = &mut self.panel.cover {
+                cover.clear();
+            }
             return;
         }
         let keyboard_dismiss = self.panel.target
