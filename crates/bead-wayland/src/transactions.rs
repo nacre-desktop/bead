@@ -595,7 +595,7 @@ impl App {
                 // The epoch prevents an old worker from closing its replacement.
                 if matches!(&*event, UiEvent::CompanionVisibility(false)) {
                     // B0547: a group's view that retired itself stays closed on show.
-                    if self.panel.grouped() {
+                    if pearls::groups::retire_decides(&self.panel) {
                         let view = self.panel.name.clone();
                         drop((self.hide_closed).take(|c| Some(&c.view) == view.as_ref()));
                     }

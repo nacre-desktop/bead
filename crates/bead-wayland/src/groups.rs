@@ -261,6 +261,11 @@ impl Hidden {
 pub(crate) fn offer_withdrawn(closed: &Closed, view: &str) -> bool {
     closed.ambient && closed.view == view
 }
+/// B0555: a group's view asking to retire is the user's decision only while the group is open. A
+/// view the hide just closed asks the same on hearing its close, and the show still reopens it.
+pub(crate) fn retire_decides(panel: &PanelState) -> bool {
+    panel.grouped() && panel.target
+}
 /// B0547: an open docked group a hide closed.
 pub(crate) struct Closed {
     pub(crate) view: String,
@@ -1809,6 +1814,33 @@ mod tests {
         desk.show(hidden);
         assert!(!desk.shows("dashboard"), "its offer is gone");
         assert!(desk.shows("control"), "the user's open stands");
+    }
+
+    /// B0555, a model test (sharing `retire_decides` with the worker-event path): a view hearing the
+    /// hide's close asks to retire, as any closing view may (B0414). That is not the user's
+    /// decision, so the show reopens it; a retire from an open group, and an IPC close while
+    /// hidden, still decide.
+    #[test]
+    fn the_hides_own_close_never_cancels_the_reopen() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.open("control");
+        desk.open("launcher");
+        assert!(
+            retire_decides(desk.panel("control").unwrap()),
+            "open: it decides"
+        );
+        let mut hidden = desk.hide();
+        for view in ["dashboard", "control", "launcher"] {
+            let closed = desk.panel(view).unwrap();
+            if retire_decides(closed) {
+                drop(hidden.take(|c| c.view == view)); // the echo of the hide's close
+            }
+        }
+        drop(hidden.take(|c| app_of(&c.view) == Some("bottom"))); // `close launcher` while hidden
+        desk.show(hidden);
+        assert!(desk.shows("dashboard") && desk.shows("control"), "reopened");
+        assert!(!desk.shows("launcher"), "a real close while hidden stands");
     }
 
     /// B0520 (c): no slot decides the shared GL's shutdown from inside.
