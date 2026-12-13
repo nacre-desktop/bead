@@ -38,11 +38,12 @@ pub(crate) fn serve(here: Option<&str>, app: Option<&str>, slots: &[Group]) -> S
     }
 }
 
-/// What a group's host hears when its (open, view) changed. `window`: it is a window now.
+/// What a group's host hears when its (open, view) changed. `window`: (it was a window, it is one
+/// now).
 pub(crate) fn group_events(
     before: (bool, Option<&str>),
     after: (bool, Option<&str>),
-    window: bool,
+    window: (bool, bool),
 ) -> Vec<UiEvent> {
     let mut events = Vec::new();
     if before != after {
@@ -51,15 +52,33 @@ pub(crate) fn group_events(
         }
         if let (true, Some(view)) = after {
             // B0549: a window that switched views while open is still one (an open as a window
-            // has its form from `move_form`).
-            if window && before.0 {
-                let (view, window) = (view.into(), true);
-                events.push(UiEvent::PanelForm { view, window });
+            // has its form from `move_form`). B0554: it says it switched; a docked group that
+            // opened another view as a window did not (`move_form` told its host).
+            if window == (true, true) && before.0 {
+                events.push(UiEvent::PanelForm {
+                    view: view.into(),
+                    window: true,
+                    switched: true,
+                });
             }
             events.push(UiEvent::PanelOpened { view: view.into() });
         }
     }
     events
+}
+/// B0554: what the host hears when a group's form moves (`form_changed`: an open as a window, a
+/// restore, a detach, a dock): a created window, never a switch of views (`group_events`).
+pub(crate) fn moved_form(view: String, window: bool) -> UiEvent {
+    UiEvent::PanelForm {
+        view,
+        window,
+        switched: false,
+    }
+}
+/// B0554: a `window` request for another view of an open window switches its view: the host
+/// hears that switch (`group_events`), not a moved form.
+pub(crate) fn switches_window(panel: &PanelState, same_view: bool) -> bool {
+    panel.target && panel.windowed() && !same_view
 }
 /// B0552: a window whose (open, view) changed saves the store, so a restart brings back the view
 /// it shows: a navigation or an in-place restart moves no form, so `form_changed` never saved it.
@@ -451,11 +470,16 @@ impl App {
         }
     }
     /// With a group in place: tell its host what it shows now. True when that changed.
-    pub(crate) fn group_shown(&mut self, (target, name): (bool, Option<String>)) -> bool {
+    /// `was_window`: it was a window before.
+    pub(crate) fn group_shown(
+        &mut self,
+        (target, name): (bool, Option<String>),
+        was_window: bool,
+    ) -> bool {
         let before = (target, name.as_deref());
         let after = (self.panel.target, self.panel.name.as_deref());
         let window = self.panel.windowed();
-        for event in group_events(before, after, window) {
+        for event in group_events(before, after, (was_window, window)) {
             self.notify_panel_owner(event);
         }
         let changed = before != after;
@@ -762,12 +786,13 @@ mod tests {
             let at = self.slots.iter().position(|g| g.id() == Some(id))?;
             let mut g = self.slots.remove(at);
             let before = (g.panel.target, g.panel.name.clone());
+            let was_window = g.panel.windowed();
             swap_panel(&mut self.resident, &mut self.surfaces, &mut g);
             let result = f(self);
             let before = (before.0, before.1.as_deref());
             let after = (self.resident.target, self.resident.name.as_deref());
             let window = self.resident.windowed();
-            for event in group_events(before, after, window) {
+            for event in group_events(before, after, (was_window, window)) {
                 self.heard.push(format!("{event:?}"));
             }
             let save = saves_store(before, after, window);
@@ -896,7 +921,9 @@ mod tests {
         fn form_here(&mut self, method: &str, view: &str, style: FormStyle) -> Result<(), String> {
             let here = &mut self.resident;
             let same = here.name.as_deref() == Some(view);
-            match form_move(method, form_of(here, same))? {
+            let moved = form_move(method, form_of(here, same))?;
+            let switch = moved == FormMove::Open && switches_window(here, same);
+            match moved {
                 FormMove::Stay => {}
                 FormMove::Open => {
                     here.pearl.as_mut().unwrap().kind = Kind::Window;
@@ -917,6 +944,11 @@ mod tests {
                     let reveal = &mut self.resident.animations;
                     reveal.open_to(REVEAL, true, now, 0.36, Curve::Standard);
                 }
+            }
+            if moved != FormMove::Stay && !switch {
+                // form_changed: the host hears the form.
+                let event = moved_form(view.into(), self.resident.windowed());
+                self.heard.push(format!("{event:?}"));
             }
             Ok(())
         }
@@ -2125,35 +2157,63 @@ mod tests {
     #[test]
     fn group_events_name_each_change_once() {
         let open = |view| (true, Some(view));
-        assert!(group_events(open("a"), open("a"), true).is_empty());
+        assert!(group_events(open("a"), open("a"), (true, true)).is_empty());
         assert!(
-            group_events((false, None), (false, Some("a")), false).is_empty(),
+            group_events((false, None), (false, Some("a")), (false, false)).is_empty(),
             "prepared"
         );
         let names = |events: Vec<UiEvent>| format!("{events:?}");
         assert_eq!(
-            names(group_events((false, Some("a")), open("a"), false)),
+            names(group_events((false, Some("a")), open("a"), (false, false))),
             r#"[PanelOpened { view: "a" }]"#
         );
         assert_eq!(
-            names(group_events((false, Some("a")), open("a"), true)),
+            names(group_events((false, Some("a")), open("a"), (true, true))),
             r#"[PanelOpened { view: "a" }]"#,
             "an open as a window has its form from move_form"
         );
         assert_eq!(
-            names(group_events(open("a"), open("b"), false)),
+            names(group_events(open("a"), open("b"), (false, false))),
             r#"[PanelClosed { view: "a" }, PanelOpened { view: "b" }]"#
         );
         assert_eq!(
-            names(group_events(open("a"), (false, Some("a")), false)),
+            names(group_events(open("a"), (false, Some("a")), (false, false))),
             r#"[PanelClosed { view: "a" }]"#
         );
     }
 
     /// B0549: a window that shows another view of its app (a navigation, an in-place restart)
     /// tells its host that view is a window before it opens; a docked group's switch has no form.
+    /// B0554: that form says it switched; an open as a window's does not.
     #[test]
     fn a_window_that_switches_views_tells_its_host_the_new_view_is_a_window() {
+        for window in [false, true] {
+            let mut desk = Desk::new();
+            if window {
+                desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+                let form = r#"PanelForm { view: "dashboard", window: true, switched: false }"#;
+                let opened = format!(r#"{form} PanelOpened {{ view: "dashboard" }}"#);
+                assert_eq!(desk.heard.join(" "), opened, "an open as a window");
+            } else {
+                desk.open("dashboard");
+            }
+            desk.heard.clear();
+            desk.open("dashboard-media");
+            let form = if window { "window" } else { "dock" };
+            assert_eq!(desk.form_of("dashboard-media"), Some(form));
+            let form = r#"PanelForm { view: "dashboard-media", window: true, switched: true } "#;
+            let heard = format!(
+                r#"PanelClosed {{ view: "dashboard" }} {}PanelOpened {{ view: "dashboard-media" }}"#,
+                if window { form } else { "" }
+            );
+            assert_eq!(desk.heard.join(" "), heard, "window: {window}");
+        }
+    }
+
+    /// B0554: a `window` request for another view of an open group sends one form: a docked
+    /// group's window is a created one, an open window's is a switch of views.
+    #[test]
+    fn a_window_request_for_another_view_sends_one_form() {
         for window in [false, true] {
             let mut desk = Desk::new();
             if window {
@@ -2162,15 +2222,13 @@ mod tests {
                 desk.open("dashboard");
             }
             desk.heard.clear();
-            desk.open("dashboard-media");
-            let form = if window { "window" } else { "dock" };
-            assert_eq!(desk.form_of("dashboard-media"), Some(form));
-            let form = r#"PanelForm { view: "dashboard-media", window: true } "#;
-            let heard = format!(
-                r#"PanelClosed {{ view: "dashboard" }} {}PanelOpened {{ view: "dashboard-media" }}"#,
-                if window { form } else { "" }
-            );
-            assert_eq!(desk.heard.join(" "), heard, "window: {window}");
+            desk.form("window", "dashboard-media", FormStyle::Slide)
+                .unwrap();
+            assert_eq!(desk.form_of("dashboard-media"), Some("window"));
+            let heard = desk.heard.join(" ");
+            assert_eq!(heard.matches("PanelForm").count(), 1, "{heard}");
+            let form = r#"PanelForm { view: "dashboard-media", window: true, switched: "#;
+            assert!(heard.contains(&format!("{form}{window} }}")), "{heard}");
         }
     }
 

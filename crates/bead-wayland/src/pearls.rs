@@ -539,15 +539,19 @@ impl App {
         let result = f(self);
         // B0521: a window whose source restarted in place (another view of its app, a rejected
         // resume) got a layer surface from that start: it becomes its toplevel again.
-        if self.panel.windowed()
+        let rewindowed = self.panel.windowed()
             && self.panel.runtime.is_some()
-            && (self.surfaces.iter()).any(|s| s.companion && s.native.is_none())
-            && let Err(error) = self.become_window()
-        {
+            && (self.surfaces.iter()).any(|s| s.companion && s.native.is_none());
+        if rewindowed && let Err(error) = self.become_window() {
             eprintln!("PANEL_WINDOW_ERROR {error}");
             self.park_here();
         }
-        let shown = shown.is_some_and(|shown| self.group_shown(shown));
+        let shown = shown.is_some_and(|shown| self.group_shown(shown, kind == Some(Kind::Window)));
+        // B0554: restarted on its own view (a rejected resume), the new toplevel is a created
+        // window; one that switched views told its host the switch.
+        if rewindowed && !shown && self.panel.windowed() {
+            self.form_changed(true);
+        }
         // A form switch frees or takes the lip and the frame join, like an open or a close.
         let changed = shown || kind != self.panel.pearl.map(|i| i.kind);
         self.swap_group(&mut g);
@@ -3238,7 +3242,7 @@ impl App {
             "PANEL_FORM view={view} form={}",
             groups::form_name(&self.panel)
         );
-        self.notify_panel_owner(UiEvent::PanelForm { view, window });
+        self.notify_panel_owner(groups::moved_form(view, window));
         self.save_pearls(); // B0533: the windows to bring back at the next start
     }
     /// B0533: the store entry of an open window form: its view and output, and the view's own
@@ -3281,6 +3285,7 @@ impl App {
                 }
                 // Before anything retires: a missing output leaves what is open as it is.
                 self.validate_panel_output(output)?;
+                let switch = groups::switches_window(&self.panel, same);
                 if self.panel.runtime.is_some() && same {
                     // Closed but still alive: its closing layer goes, and the request below
                     // reopens the source as any open does (visibility, resume).
@@ -3299,7 +3304,8 @@ impl App {
                     .request_panel_at(view, output, true, None)
                     .and_then(|()| self.become_window());
                 match opened {
-                    Ok(()) => self.form_changed(true),
+                    Ok(()) if !switch => self.form_changed(true),
+                    Ok(()) => {}
                     Err(_) => self.park_here(),
                 }
                 opened
