@@ -1821,6 +1821,8 @@ impl KeyboardHandler for App {
     ) {
         self.stop_key_repeat();
         self.keyboard_surface = None;
+        // Modifiers reach only the focused client and come again after every enter (B0539).
+        self.modifiers = Modifiers::default();
         if let Some(bridge) = &mut self.accessibility {
             bridge.adapter.update_window_focus_state(false);
         }

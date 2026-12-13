@@ -35,7 +35,7 @@ A `Scroll` keeps its content's extent inside itself (B0525): an ancestor `Scroll
 
 Keyboard focus scrolls into view (B0526): when Tab, a host `focus_id` or a host model write of `bead.focused` moves the focus, every ancestor `Scroll` moves by the least that shows the focused box, innermost first; a box already in view moves nothing, and pointer focus never scrolls.
 
-Horizontal reach (B0526): a wheel with Shift held moves the `axis="x"` `Scroll` under the pointer, and Left/Right move the `axis="x"` `Scroll` around the focus (or under the pointer) by a line; a focused TextInput or range keeps its arrows. An `axis="x"` `Scroll` still draws no scrollbar.
+Horizontal reach (B0526): a wheel with Shift held moves the `axis="x"` `Scroll` under the pointer, and Left/Right move the `axis="x"` `Scroll` around the focus (or under the pointer) by a line; a focused TextInput or range keeps its arrows. An `axis="x"` `Scroll` still draws no scrollbar. Shift counts only while Bead has the keyboard: the modifiers are cleared when the keyboard leaves (B0539).
 
 `overscan` (0..3 viewports, default 1) is how far past its viewport a `Scroll` rasters its content while the host names it in `bead.scrolling`; `0` keeps the viewport only. See [scroll planes](../specs/0286-scroll-planes.md).
 
