@@ -357,7 +357,8 @@ pub enum UiEvent {
         view: String,
     },
     /// B0521: an app's group moved to its window form (`window`) or back to the dock. A group that
-    /// opens straight as a window sends it before its `PanelOpened`; a closed group has no form.
+    /// opens straight as a window, or a window that switches views (B0549), sends it before its
+    /// `PanelOpened`; a closed group has no form.
     PanelForm {
         view: String,
         window: bool,

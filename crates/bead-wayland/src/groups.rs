@@ -38,10 +38,11 @@ pub(crate) fn serve(here: Option<&str>, app: Option<&str>, slots: &[Group]) -> S
     }
 }
 
-/// What a group's host hears when its (open, view) changed.
+/// What a group's host hears when its (open, view) changed. `window`: it is a window now.
 pub(crate) fn group_events(
     before: (bool, Option<&str>),
     after: (bool, Option<&str>),
+    window: bool,
 ) -> Vec<UiEvent> {
     let mut events = Vec::new();
     if before != after {
@@ -49,6 +50,12 @@ pub(crate) fn group_events(
             events.push(UiEvent::PanelClosed { view: view.into() });
         }
         if let (true, Some(view)) = after {
+            // B0549: a window that switched views while open is still one (an open as a window
+            // has its form from `move_form`).
+            if window && before.0 {
+                let (view, window) = (view.into(), true);
+                events.push(UiEvent::PanelForm { view, window });
+            }
             events.push(UiEvent::PanelOpened { view: view.into() });
         }
     }
@@ -427,7 +434,7 @@ impl App {
     /// With a group in place: tell its host what it shows now. True when that changed.
     pub(crate) fn group_shown(&mut self, (target, name): (bool, Option<String>)) -> bool {
         let after = (self.panel.target, self.panel.name.as_deref());
-        let events = group_events((target, name.as_deref()), after);
+        let events = group_events((target, name.as_deref()), after, self.panel.windowed());
         for event in events {
             self.notify_panel_owner(event);
         }
@@ -731,7 +738,8 @@ mod tests {
             swap_panel(&mut self.resident, &mut self.surfaces, &mut g);
             let result = f(self);
             let after = (self.resident.target, self.resident.name.as_deref());
-            for event in group_events((before.0, before.1.as_deref()), after) {
+            let window = self.resident.windowed();
+            for event in group_events((before.0, before.1.as_deref()), after, window) {
                 self.heard.push(format!("{event:?}"));
             }
             swap_panel(&mut self.resident, &mut self.surfaces, &mut g);
@@ -2079,23 +2087,52 @@ mod tests {
     #[test]
     fn group_events_name_each_change_once() {
         let open = |view| (true, Some(view));
-        assert!(group_events(open("a"), open("a")).is_empty());
+        assert!(group_events(open("a"), open("a"), true).is_empty());
         assert!(
-            group_events((false, None), (false, Some("a"))).is_empty(),
+            group_events((false, None), (false, Some("a")), false).is_empty(),
             "prepared"
         );
         let names = |events: Vec<UiEvent>| format!("{events:?}");
         assert_eq!(
-            names(group_events((false, Some("a")), open("a"))),
+            names(group_events((false, Some("a")), open("a"), false)),
             r#"[PanelOpened { view: "a" }]"#
         );
         assert_eq!(
-            names(group_events(open("a"), open("b"))),
+            names(group_events((false, Some("a")), open("a"), true)),
+            r#"[PanelOpened { view: "a" }]"#,
+            "an open as a window has its form from move_form"
+        );
+        assert_eq!(
+            names(group_events(open("a"), open("b"), false)),
             r#"[PanelClosed { view: "a" }, PanelOpened { view: "b" }]"#
         );
         assert_eq!(
-            names(group_events(open("a"), (false, Some("a")))),
+            names(group_events(open("a"), (false, Some("a")), false)),
             r#"[PanelClosed { view: "a" }]"#
         );
+    }
+
+    /// B0549: a window that shows another view of its app (a navigation, an in-place restart)
+    /// tells its host that view is a window before it opens; a docked group's switch has no form.
+    #[test]
+    fn a_window_that_switches_views_tells_its_host_the_new_view_is_a_window() {
+        for window in [false, true] {
+            let mut desk = Desk::new();
+            if window {
+                desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+            } else {
+                desk.open("dashboard");
+            }
+            desk.heard.clear();
+            desk.open("dashboard-media");
+            let form = if window { "window" } else { "dock" };
+            assert_eq!(desk.form_of("dashboard-media"), Some(form));
+            let form = r#"PanelForm { view: "dashboard-media", window: true } "#;
+            let heard = format!(
+                r#"PanelClosed {{ view: "dashboard" }} {}PanelOpened {{ view: "dashboard-media" }}"#,
+                if window { form } else { "" }
+            );
+            assert_eq!(desk.heard.join(" "), heard, "window: {window}");
+        }
     }
 }
