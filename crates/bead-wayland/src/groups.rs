@@ -632,14 +632,16 @@ mod tests {
                 self.resident.name = Some(view.into());
             }
             if self.resident.runtime.is_none() {
-                self.epochs += 1;
-                self.resident.epoch = self.epochs;
                 let warm = self.warm.take(false, view);
                 self.factories += usize::from(warm.is_none());
+                self.epochs += 1;
+                // start_panel: a warm source keeps its epoch.
+                self.resident.epoch = warm.as_ref().map_or(self.epochs, |entry| entry.epoch);
                 let cold = || Box::<Source>::default() as Box<dyn SceneSource>;
                 self.resident.runtime = Some(warm.map_or_else(cold, |entry| entry.source));
             }
             self.resident.target = true;
+            self.resident.next_close(&mut self.epochs);
             self.resident.close_heard = false;
             // A panel that takes the keyboard: its catcher record, and on top of the focus stack.
             self.resident.output = Some(self.output.clone());
@@ -664,6 +666,7 @@ mod tests {
             let now = self.now;
             self.resident.dismiss = None;
             self.resident.target = false;
+            self.resident.next_close(&mut self.epochs);
             self.resident.open = None;
             self.resident.close_heard = true;
             let reveal = &mut self.resident.animations;
@@ -846,6 +849,14 @@ mod tests {
                 let source = desk.resident.runtime.as_deref();
                 let dormant = source.is_some_and(|s| warm::charge(s, 0, 1 << 20).is_some());
                 if !desk.resident.target && dormant {
+                    desk.release_here();
+                }
+            });
+        }
+        /// The keep-alive `close_panel` arms: it releases its panel only while that close stands.
+        fn keep_alive(&mut self, (epoch, token): (u64, u64)) {
+            self.with_epoch(epoch, |desk| {
+                if !desk.resident.target && desk.resident.close_epoch == token {
                     desk.release_here();
                 }
             });
@@ -1431,6 +1442,36 @@ mod tests {
         assert!(desk.fallback_baked(token), "it lands in its group");
         desk.close("dashboard");
         assert!(!desk.fallback_baked(token), "a closed group drops it");
+    }
+
+    /// B0546, a model test (`PanelState::next_close` is shared with `start_panel` and
+    /// `close_panel`): a group parked and reopened warm takes its old epoch in a new slot. Its
+    /// close tokens restarted there, so the keep-alive of the close before the park matched the
+    /// next close and released the reopened group early.
+    #[test]
+    fn an_earlier_close_timer_never_releases_a_group_reopened_warm() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.close("dashboard");
+        let token = |desk: &Desk| desk.panel("dashboard").map(|p| (p.epoch, p.close_epoch));
+        let first = token(&desk).unwrap();
+        desk.park_grace(first.0);
+        assert!(
+            desk.panel("dashboard").is_none() && desk.warm.stats().0 == 1,
+            "parked"
+        );
+        desk.open("dashboard");
+        assert_eq!(desk.epoch("dashboard"), first.0, "warm: its old epoch");
+        desk.close("dashboard");
+        let second = token(&desk).unwrap();
+        desk.keep_alive(first);
+        assert_eq!(
+            token(&desk),
+            Some(second),
+            "the first close's keep-alive finds nothing"
+        );
+        desk.keep_alive(second);
+        assert_eq!(desk.warm.stats().0, 1, "its own keep-alive parks it");
     }
 
     /// B0520 (c): no slot decides the shared GL's shutdown from inside.

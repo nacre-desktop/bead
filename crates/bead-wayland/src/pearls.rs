@@ -3327,7 +3327,7 @@ impl App {
             motion.open = false;
         }
         self.panel.target = false;
-        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        self.panel.next_close(&mut self.epoch_seq);
         self.draw_companions();
         close
     }
@@ -3530,7 +3530,7 @@ impl App {
     fn attach_here(&mut self) -> Result<(), String> {
         let output = self.panel.output.clone();
         let output = output.ok_or("panel output not available")?;
-        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        self.panel.next_close(&mut self.epoch_seq);
         self.panel.target = true;
         self.panel.frame_until = None;
         self.panel.slide_reported = None;

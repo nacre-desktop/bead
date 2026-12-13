@@ -101,6 +101,13 @@ impl PanelState {
         use pearls::Kind::{Docked, Lifted, Window};
         (self.pearl).is_some_and(|info| matches!(info.kind, Docked | Window | Lifted))
     }
+    /// B0546: a new close token from the App-wide epoch sequence `seq`, so none repeats: a group
+    /// reopened warm takes its old epoch in a new slot, where a count restarted at 0 matched the
+    /// keep-alive and park timers of a close before it.
+    pub(super) fn next_close(&mut self, seq: &mut u64) {
+        *seq += 1;
+        self.close_epoch = *seq;
+    }
     /// No panel: the state the resident starts with, and a new slot before its panel starts.
     pub(super) fn empty(epoch: u64, name: Option<String>, spec: Option<PanelSpec>) -> Self {
         Self {

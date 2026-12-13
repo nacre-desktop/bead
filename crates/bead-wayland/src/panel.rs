@@ -899,7 +899,7 @@ impl App {
                 viewport.1
             );
         }
-        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        self.panel.next_close(&mut self.epoch_seq);
         self.panel.target = open;
         self.panel.handover.request();
         if open && spec.keyboard_focus && !self.panel.detached() {
@@ -1552,7 +1552,7 @@ impl App {
         if let Err(error) = self.sync_all_decorations() {
             self.fail(error);
         }
-        self.panel.close_epoch = self.panel.close_epoch.wrapping_add(1);
+        self.panel.next_close(&mut self.epoch_seq);
         let token = self.panel.close_epoch;
         if let Some((scene, _, _)) = &mut self.panel.companion
             && let Some(motion) = &mut scene.motion
