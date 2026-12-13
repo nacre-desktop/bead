@@ -1327,7 +1327,8 @@ impl App {
             return;
         };
         // The source keys on the IME's surface reach (B0539). A panel commit holds the bar's
-        // runtime aside, and a slot sees no bar: the bar's own commit syncs it then.
+        // runtime aside, and a slot can't see the resident panel (swap_panel moves only the
+        // panel's surfaces): that target's own commit syncs it then.
         let source = match self.input_target_of(self.ime_surface.as_ref()) {
             None => return,
             Some(InputTarget::Slot(id)) => (self.slots.iter())

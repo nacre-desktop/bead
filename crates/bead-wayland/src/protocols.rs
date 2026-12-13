@@ -1973,6 +1973,13 @@ impl App {
                 .map(|s| s.companion),
         )
     }
+    /// The output of this panel's own surface: a bar's session is picked by it.
+    fn own_surface_output(&self, surface: Option<&wl_surface::WlSurface>) -> Option<String> {
+        let surface = surface?;
+        (self.surfaces.iter())
+            .find(|s| s.wl_surface() == surface)
+            .map(|s| s.output_name.clone())
+    }
     /// IME preedit and commits go where keys on the IME's surface go (B0539).
     fn deliver_ime(&mut self, event: UiEvent) {
         match self.input_target_of(self.ime_surface.as_ref()) {
@@ -1980,7 +1987,11 @@ impl App {
                 self.in_slot(id, |app| app.deliver_ime(event));
             }
             Some(InputTarget::Window) => self.window_ui(event),
-            Some(target) => self.view_event(target == InputTarget::Panel, event),
+            Some(target) => {
+                // The pointer moves it on every event, as deliver_key resets it for keys.
+                self.active_input_output = self.own_surface_output(self.ime_surface.as_ref());
+                self.view_event(target == InputTarget::Panel, event)
+            }
             None => {}
         }
     }
@@ -2034,12 +2045,7 @@ impl App {
             return;
         }
         if input.is_some() {
-            self.active_input_output = self.keyboard_surface.as_ref().and_then(|surface| {
-                self.surfaces
-                    .iter()
-                    .find(|s| s.wl_surface() == surface)
-                    .map(|s| s.output_name.clone())
-            });
+            self.active_input_output = self.own_surface_output(self.keyboard_surface.as_ref());
             let panel = input == Some(InputTarget::Panel);
             if panel {
                 self.edge_panel_pin();
@@ -2229,11 +2235,7 @@ impl Dispatch<ZwpTextInputV3, ()> for App {
     ) {
         match event {
             zwp_text_input_v3::Event::Enter { surface } => {
-                state.active_input_output = state
-                    .surfaces
-                    .iter()
-                    .find(|s| s.wl_surface() == &surface)
-                    .map(|s| s.output_name.clone());
+                state.active_input_output = state.own_surface_output(Some(&surface));
                 state.ime_surface = Some(surface);
                 state.sync_ime();
             }
@@ -2348,7 +2350,7 @@ mod key_repeat_tests {
         assert_eq!(input_target(None, true, Some(false)), Some(T::Window));
         assert_eq!(input_target(None, false, Some(true)), Some(T::Panel));
         assert_eq!(input_target(None, false, Some(false)), Some(T::Bar));
-        // A surface no one here owns (the bar, seen from inside a slot) takes nothing.
+        // A surface no one here owns (the resident panel's, seen from inside a slot) takes nothing.
         assert_eq!(input_target(None, false, None), None);
     }
     fn key(raw_code: u32) -> KeyEvent {
