@@ -281,6 +281,7 @@ Measured on dev-1 (headless sway, 2880x1800 at scale 1.5, Mesa llvmpipe through 
 ### Staged frames (B0314)
 
 A host with `primary_factory` stages wallpaper frames in steady state (`prepare_staged`, applied on its confirmation). While a fade runs, a staged frame whose palette differs waits for the confirmation without building the palette group and, once accepted, installs through the tween (`install_with_palette_tween`): image fade and the palette steps together. A rejected confirmation installs nothing and calls `discarded`; the palette is unchanged. Outputs of the same change tween once together; frames of an older change still waiting, a palette group, reduced motion, a failed GL setup or no fade keep the fence (`tween_route`). A tween waits without a staged CPU buffer, which the fade would throw away.
+(B0543) A settled palette fence installs only each output's newest queued frame that is ready (its palette, confirmed, current, and at its surface's size with a sane raster, so `install_wallpaper` takes it); an older one is `discarded` without presenting, so a parked frame and a refresh's re-prepare of the same revision commit once instead of a cut and then a fade between identical pixels (at login, that fade set up GL before any panel opened).
 `WALLPAPER_TRANSITION` ends with `palette_steps=<n>`: the tween steps applied while that fade ran (0 for an unchanged palette or the fence).
 
 ### Fade frames and palette steps (B0315)

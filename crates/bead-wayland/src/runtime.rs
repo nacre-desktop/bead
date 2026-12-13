@@ -262,6 +262,35 @@ fn frame_is_unconfirmed(
     })
 }
 
+/// B0543: the frames a palette commit would install (`ready`) that a newer ready frame for the
+/// same output, queued behind them, supersedes. Only the newest presents; an older one would show
+/// and then fade to it (at login, a refresh's re-prepared revision faded between identical pixels).
+fn superseded_frames(frames: &[WallpaperFrame], ready: &[bool]) -> Vec<bool> {
+    (0..frames.len())
+        .map(|index| {
+            ready[index]
+                && (index + 1..frames.len())
+                    .any(|newer| ready[newer] && frames[newer].output == frames[index].output)
+        })
+        .collect()
+}
+
+/// Whether `install_wallpaper` takes `frame` on a surface of `size` instead of dropping it: its
+/// size, a revision, a sane raster. B0543: only such a frame is ready, so it alone supersedes.
+fn wallpaper_frame_installs(size: (u32, u32), frame: &WallpaperFrame) -> bool {
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    size == (frame.width, frame.height)
+        && frame.revision != 0
+        && frame.width <= MAX_WALLPAPER_DIMENSION
+        && frame.height <= MAX_WALLPAPER_DIMENSION
+        && expected == Some(frame.rgba.len())
+        && expected.is_some_and(|bytes| bytes <= MAX_WALLPAPER_RGBA_BYTES)
+        && frame.width != 0
+        && frame.height != 0
+}
+
 fn has_unconfirmed_palette_frame(
     frames: &[WallpaperFrame],
     unconfirmed: &[crate::WallpaperFrameConfirmation],
@@ -1575,8 +1604,25 @@ impl App {
         palette: &std::collections::BTreeMap<String, [u8; 4]>,
     ) {
         let frames = std::mem::take(&mut self.wallpaper_pending_frames);
+        let ready: Vec<bool> = frames
+            .iter()
+            .map(|frame| {
+                frame_matches_palette(frame, palette)
+                    && !frame_is_unconfirmed(frame, &self.wallpaper_unconfirmed)
+                    && self.wallpaper_surfaces.iter().any(|surface| {
+                        surface.name == frame.output
+                            && wallpaper_frame_installs((surface.width, surface.height), frame)
+                    })
+                    && self
+                        .options
+                        .wallpaper
+                        .as_ref()
+                        .is_none_or(|provider| provider.is_current(frame))
+            })
+            .collect();
+        let superseded = superseded_frames(&frames, &ready);
         let mut keep = Vec::new();
-        for frame in frames {
+        for (frame, superseded) in frames.into_iter().zip(superseded) {
             let same = frame
                 .palette
                 .0
@@ -1593,7 +1639,7 @@ impl App {
                 .wallpaper
                 .as_ref()
                 .is_none_or(|provider| provider.is_current(&frame));
-            if same && current {
+            if same && current && !superseded {
                 if frame_is_unconfirmed(&frame, &self.wallpaper_unconfirmed) {
                     keep.push(frame);
                     continue;
@@ -1918,30 +1964,13 @@ impl App {
             .wallpaper_surfaces
             .iter()
             .position(|surface| surface.name == frame.output)
+            .filter(|&index| {
+                let surface = &self.wallpaper_surfaces[index];
+                wallpaper_frame_installs((surface.width, surface.height), &frame)
+            })
         else {
             return;
         };
-        if (
-            self.wallpaper_surfaces[index].width,
-            self.wallpaper_surfaces[index].height,
-        ) != (frame.width, frame.height)
-            || frame.revision == 0
-        {
-            return;
-        }
-        if frame.width > MAX_WALLPAPER_DIMENSION || frame.height > MAX_WALLPAPER_DIMENSION {
-            return;
-        }
-        let expected = (frame.width as usize)
-            .checked_mul(frame.height as usize)
-            .and_then(|n| n.checked_mul(4));
-        if expected != Some(frame.rgba.len())
-            || expected.is_none_or(|bytes| bytes > MAX_WALLPAPER_RGBA_BYTES)
-            || frame.width == 0
-            || frame.height == 0
-        {
-            return;
-        }
         #[cfg(feature = "native-gl")]
         let frame = match self.start_wallpaper_fade(index, frame) {
             Ok(()) => return,
@@ -3036,8 +3065,8 @@ mod palette_barrier_tests {
     use super::{
         PendingPalette, StagedWallpaperBuffer, aborted_palette_retry_outputs,
         accepted_palette_waits_for_confirmation, frame_interval_from_refresh_millihz,
-        frame_is_unconfirmed, has_unconfirmed_palette_frame, stage_wanted,
-        wallpaper_palette_group_ready,
+        frame_is_unconfirmed, has_unconfirmed_palette_frame, stage_wanted, superseded_frames,
+        wallpaper_frame_installs, wallpaper_palette_group_ready,
     };
     use std::sync::Arc;
 
@@ -3256,6 +3285,59 @@ mod palette_barrier_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn a_fenced_frame_superseded_by_a_newer_one_for_its_output_never_installs() {
+        // B0543: the parked login frame and a refresh's re-prepare of the same revision (another
+        // token) met in the palette fence; both installed, the second as a fade.
+        let frame = |output: &str, revision: u64| super::WallpaperFrame {
+            output: output.into(),
+            revision,
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+            previous_rgba: None,
+            palette: bead_render::Palette(Arc::new(Default::default())),
+            commit_token: Arc::new(()),
+            maps: None,
+        };
+        let parked = [frame("DP-1", 1), frame("DP-1", 1)];
+        assert_eq!(superseded_frames(&parked, &[true, true]), [true, false]);
+        // Another output, or a newer frame that does not install now (another palette,
+        // unconfirmed, not current), leaves a ready frame alone.
+        let mixed = [frame("DP-1", 1), frame("DP-2", 1), frame("DP-1", 2)];
+        assert_eq!(
+            superseded_frames(&mixed, &[true, true, false]),
+            [false, false, false]
+        );
+        // A newer revision supersedes too; a frame that does not install is never superseded.
+        assert_eq!(
+            superseded_frames(&mixed, &[true, true, true]),
+            [true, false, false]
+        );
+        assert_eq!(
+            superseded_frames(&mixed, &[false, true, true]),
+            [false, false, false]
+        );
+        // A newer frame install_wallpaper would drop (prepared while the output had another
+        // size, or revision 0) is not ready: it supersedes nothing and the parked frame presents.
+        let resized = [
+            frame("DP-1", 1),
+            super::WallpaperFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+                ..frame("DP-1", 1)
+            },
+            frame("DP-1", 0),
+        ];
+        let ready: Vec<bool> = resized
+            .iter()
+            .map(|queued| wallpaper_frame_installs((1, 1), queued))
+            .collect();
+        assert_eq!(ready, [true, false, false]);
+        assert_eq!(superseded_frames(&resized, &ready), [false, false, false]);
     }
 
     #[test]
