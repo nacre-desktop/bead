@@ -436,6 +436,8 @@ struct Fragment {
     bytes: usize,
     raw: RawNode,
     reads: BTreeMap<String, Value>,
+    /// The `ui.animate`/`ui.animated`/`ui.pulse` keys its render touched: a hit keeps their motions.
+    animations: BTreeSet<String>,
     _charge: Option<bead_core::cache::Charge>,
 }
 fn expand_fragments(
@@ -500,6 +502,8 @@ struct ScalarMotion {
 struct Animations {
     states: BTreeMap<String, ScalarMotion>,
     seen: BTreeSet<String>,
+    /// B0541: the keys each `ui.memo` render in progress touched (innermost last), kept on its fragment.
+    memo_keys: Vec<BTreeSet<String>>,
     frame_interval: Duration,
     /// When the last build sampled the motions: the next deadline is the frame after it.
     armed: Option<Instant>,
@@ -591,6 +595,13 @@ impl Animations {
             .values()
             .any(|motion| !motion.sampled && Self::active(motion, now))
     }
+    /// B0541: one of a memo fragment's `keys` is a running `ui.animate`, whose number the fragment
+    /// baked in: it is stale next frame, so it is neither reused nor cached.
+    fn eager_in(&self, keys: &BTreeSet<String>, now: Instant) -> bool {
+        keys.iter()
+            .filter_map(|key| self.states.get(key))
+            .any(|m| !m.sampled && Self::active(m, now))
+    }
     fn restore(&mut self, snapshot: AnimationSnapshot) {
         let frame_interval = self.frame_interval();
         let mut restored = snapshot.0;
@@ -599,6 +610,13 @@ impl Animations {
     }
     fn begin_build(&mut self) {
         self.seen.clear();
+    }
+    /// The key is in this build (and in every open memo render, which a later hit re-marks).
+    fn mark(&mut self, key: &str) {
+        self.seen.insert(key.to_owned());
+        for keys in &mut self.memo_keys {
+            keys.insert(key.to_owned());
+        }
     }
     fn animate_as(
         &mut self,
@@ -631,7 +649,7 @@ impl Animations {
         if !self.states.contains_key(&key) && self.states.len() >= 1024 {
             return Err("a view may animate at most 1024 scalar values");
         }
-        self.seen.insert(key.clone());
+        self.mark(&key);
         let motion = self.states.entry(key).or_insert(ScalarMotion {
             from: if reduced { hi } else { lo },
             to: hi,
@@ -671,7 +689,7 @@ impl Animations {
         if !self.states.contains_key(&key) && self.states.len() >= 1024 {
             return Err("a view may animate at most 1024 scalar values");
         }
-        self.seen.insert(key.clone());
+        self.mark(&key);
         let current = self.states.get(&key).map(|motion| motion.value(now));
         if reduced
             || duration == 0.
@@ -1512,18 +1530,37 @@ impl LuauFrontEnd {
                             return render.call::<mlua::Value>(inputs);
                         }
                         let key = (name, inputs_key);
-                        let cached = self.fragments.borrow().get(&key).cloned();
+                        let now = build_instant(&self.animations);
+                        let fresh =
+                            |f: &Fragment| !self.animations.borrow().eager_in(&f.animations, now);
+                        // A fragment holding a running `ui.animate` value is a miss.
+                        let cached = self
+                            .fragments
+                            .borrow()
+                            .get(&key)
+                            .cloned()
+                            .filter(|cached| fresh(cached));
                         let fragment = if let Some(cached) = cached.filter(|cached| {
                             cached
                                 .reads
                                 .iter()
                                 .all(|(name, value)| resolve(name).is_ok_and(|next| next == *value))
                         }) {
+                            for key in &cached.animations {
+                                self.animations.borrow_mut().mark(key);
+                            }
                             cached
                         } else {
                             scopes.borrow_mut().push(BTreeMap::new());
+                            self.animations.borrow_mut().memo_keys.push(BTreeSet::new());
                             let result = render.call::<mlua::Value>(inputs);
                             let observed = scopes.borrow_mut().pop().expect("memo read scope");
+                            let animations = self
+                                .animations
+                                .borrow_mut()
+                                .memo_keys
+                                .pop()
+                                .expect("memo animation scope");
                             let mut raw: RawNode = lua.from_value(result?)?;
                             let mut remaining = 8 * bead_core::cache::MIB;
                             expand_fragments(&mut raw, &fragments.borrow(), &mut remaining)?;
@@ -1535,7 +1572,8 @@ impl LuauFrontEnd {
                                     .map(|(k, v)| {
                                         k.capacity() + 64 + bead_core::cache::value_bytes(v)
                                     })
-                                    .sum::<usize>();
+                                    .sum::<usize>()
+                                + animations.iter().map(|k| k.capacity() + 64).sum::<usize>();
                             self.fragments.borrow_mut().remove(&key);
                             let charge = loop {
                                 match self.fragment_budget.reserve(bytes) {
@@ -1551,9 +1589,10 @@ impl LuauFrontEnd {
                                 bytes,
                                 raw,
                                 reads: observed,
+                                animations,
                                 _charge: charge,
                             });
-                            if fragment._charge.is_some() {
+                            if fragment._charge.is_some() && fresh(&fragment) {
                                 let metadata = key.0.capacity() + key.1.capacity() + 128;
                                 let _ = self.fragments.borrow_mut().insert(
                                     key,

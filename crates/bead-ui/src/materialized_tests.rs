@@ -1774,12 +1774,16 @@ fn track_view(to: u32, memo: bool) -> String {
     )
 }
 fn box_x(scene: &Scene) -> f32 {
+    primary_box(scene).x
+}
+/// The rect of the scene's `primary` box.
+fn primary_box(scene: &Scene) -> Rect {
     match scene
         .primitives
         .iter()
         .find(|p| matches!(p, Primitive::Rounded { fill, .. } if fill == &[138, 180, 248, 255]))
     {
-        Some(Primitive::Rounded { rect, .. }) => rect.x,
+        Some(Primitive::Rounded { rect, .. }) => *rect,
         _ => panic!("no box"),
     }
 }
@@ -1849,6 +1853,64 @@ fn memo_tracks_sample_on_every_rebuild() {
         assert!((box_x(&set_n(&mut session, n)) - 40.).abs() < 0.3, "n={n}");
     }
     crate::layout::PINNED_CLOCK.set(None);
+}
+
+/// B0541: motions in a reused `ui.memo` fragment survive the build: the hit re-marks their keys,
+/// so its `ui.pulse` keeps pacing frames and the next miss animates its `ui.animated` from the
+/// current value instead of snapping to the target.
+#[test]
+fn a_memo_hit_keeps_its_motion_state() {
+    let view = "local ui=require('bead.ui')\nlocal _=ui.resolve_for_check(ui.bind('n'))\nlocal t=ui.resolve_for_check(ui.bind('t'))\nreturn ui.Row{id='root',width=300,height=120,fill='surface',ui.memo('m',{t=t},function(q) return ui.Row{id='m',width=300,height=40,ui.Box{id='b',width=ui.animated('w',q.t,10,'linear'),height=40,fill='primary'},ui.Box{id='p',width=10,height=10,fill='surface',opacity=ui.pulse('p',1,.5,1)}} end)}";
+    let (_f, mut session) =
+        interaction_fixture(view, "return {stores={n=0,t=100},actions={},computed={}}");
+    // n: the memo hits; t: it misses and retargets the motion.
+    for (name, value) in [("n", 1.), ("t", 200.)] {
+        let update = BTreeMap::from([(name.into(), Value::Number(value))]);
+        if let Some(scene) = session.update(update).unwrap() {
+            session.commit(scene);
+        }
+        assert!(
+            session.preview_deadline().is_some(),
+            "{name}: the pulse runs"
+        );
+    }
+    let w = primary_box(&session.current).w;
+    assert!(
+        w < 150.,
+        "the box animates from 100, not snapped to 200: {w}"
+    );
+}
+
+/// B0541: an eager `ui.animate` in a `ui.memo` re-renders while it runs (a fragment holding its
+/// running value is neither reused nor cached), draws its target once settled, then stops building.
+#[test]
+fn an_eager_animate_in_a_memo_settles_on_its_target() {
+    let view = "local ui=require('bead.ui')\nlocal on=ui.resolve_for_check(ui.bind('s'))\nreturn ui.Row{id='root',width=300,height=120,fill='surface',ui.memo('m',{on=on},function(q) return ui.Box{id='b',width=ui.animate('k',q.on and 200 or 100,0.05,'linear'),height=40,fill='primary'} end)}";
+    let (_f, mut session) =
+        interaction_fixture(view, "return {stores={s=false},actions={},computed={}}");
+    let flip = BTreeMap::from([("s".into(), Value::Bool(true))]);
+    // The flip's first frame draws the motion's start, 100: the same scene as before.
+    if let Some(scene) = session.update(flip).unwrap() {
+        session.commit(scene);
+    }
+    // The host's frame loop: a build at each deadline until none is due.
+    let mut frames = 0;
+    while let Some(deadline) = session.preview_deadline() {
+        frames += 1;
+        assert!(frames < 100, "the motion keeps the view rebuilding");
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        if let Some(scene) = session.update_model(BTreeMap::new()).unwrap() {
+            session.commit(scene);
+        }
+    }
+    assert_eq!(primary_box(&session.current).w, 200.);
+    frontend::reset_eval_calls();
+    for _ in 0..3 {
+        if let Some(scene) = session.update_model(BTreeMap::new()).unwrap() {
+            session.commit(scene);
+        }
+    }
+    assert_eq!(frontend::eval_calls(), 0, "a settled view runs no Luau");
 }
 
 #[test]
