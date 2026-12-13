@@ -453,6 +453,27 @@ already band-only (`clip_difference`, `grown_band`).
   why each full compose over a flat region had no copy: `why_first` (none saved), `why_key` (layer
   key changed), `why_colour` (flat colour changed), `why_off` (damage off the flat region),
   `why_short` (damage the copy does not reach). Test: `a_later_smaller_damage_rect_keeps_the_larger_slide_copy`.
+- B0544: a full-depth slide (the content riding the growing edge of a fill body grown out of its
+  frame with fillet parts, no art) copied only inside the posed body inset 48 px on every side, the
+  band an art body's growing edge needs (`EDGE_INSIDE`); a fill has none. So 35-60 % of each damage
+  rect composed every call, full-width bands through the fill's masked repair (2-3.5 ns/px, the copy
+  0.07). A fill's flat region is now its rect less its radius along the slide, inside the posed body
+  past a neighbour's 4 px pad (a fillet's), found at the body's middle so it copies from its first
+  frames (else the 48 px inset, as for art); and the damage composes around that region apart from
+  the region's own uncopied rows, the slide's ends spanning only the copied rect across it, so a
+  joined end inside the fill paints directly (art still splits only around the copy). A later body
+  item's reach pads by its antialiasing and half its border or stroke, as `paint_items` does.
+  Pixels equal one whole compose of each damage rect (the tests' reference turns the flat region
+  off). Bench (the downstream's frame-cost bench on its main, 4 panels open+close, frames × total
+  p50, release, a build host): pinned 352-373 ms, B0544 243-244 ms; paint p50 per frame dashboard
+  1.59-1.65 → 0.97-1.02 ms open, 0.92 → 0.61-0.62 close; launcher 2.44-2.51 → 1.22-1.26 open,
+  1.00-1.04 → 0.63-0.64 close; control 1.32-1.35 → 0.93-0.94 open, 0.69-0.70 → 0.72-0.73 close;
+  calendar 0.19 → 0.25-0.26 open, 0.12-0.13 → 0.16-0.19 close (owed share unchanged: 1.46-1.49
+  open, 0.24-0.38 close). The calendar, a small fill, is slower: its small damage rects split into
+  pieces that each pay the guard below. What remains is the edge bands (the leading edge with its
+  corners, the sides): each piece goes through the fill's repair scratch with its curve guard
+  (radius × scale + 4 px on every side, 3-10 × a thin band's own area). Test:
+  `a_full_depth_fill_slide_copies_after_its_first_frame_and_equals_a_full_compose`.
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

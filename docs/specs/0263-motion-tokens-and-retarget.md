@@ -147,7 +147,8 @@ static-body open/close; making it the default needs the compositor side and is n
   `sliding_reveal_close_plan_is_the_reversed_open`, `sliding_reveal_close_sends_a_visible_contour_once`.
 - B0442: on the CPU path a sliding reveal's frame keeps, where its content layer lies over one flat
   opaque colour (the posed body inset 48 px, past the growing edge's band, inside the window), last frame's composite and copies it
-  moved by the layer's whole-pixel delta; only the damage around it composes (spec 0245, B0442).
+  moved by the layer's whole-pixel delta; only the damage around it composes (spec 0245, B0442). B0544: a fill body's flat
+  region is its own interior less its corners, so a full-depth slide copies all but thin bands at its edges (spec 0245).
 
 
 ## Slide pacing and terminal pose (B0283)

@@ -4155,6 +4155,9 @@ pub struct TreeCpuRenderer {
     slide_why: [u32; 5],
     /// B0442: the body raster (key, region) last checked for one flat colour, and the colour.
     flat_under: Option<((u64, Damage), Option<Flat>)>,
+    /// B0544: a test reference composes each damage rect in one piece, with no flat region.
+    #[cfg(test)]
+    whole: bool,
 }
 /// B0442: one flat opaque colour, and whether it is a raster texel (else a fill).
 type Flat = (bool, [u8; 4]);
@@ -5021,41 +5024,89 @@ impl TreeCpuRenderer {
             }
             Ok(())
         };
-        // B0442: where this frame is one flat colour ⊕ the layer: the posed body inset 48 px in
-        // `over`, if the last body item reaching it paints one opaque colour there (a raster is
-        // checked once over the open body's inset, cached by its key).
+        // B0442: where this frame is one flat colour ⊕ the layer, in `over`: the flat part of the last
+        // body item at the posed body's middle, if it paints one opaque colour there and no later body
+        // item reaches it. An art raster is flat past its growing edge's band: the posed body inset
+        // 48 px (checked once over the open body's inset, cached by its key). B0544: a fill is flat
+        // to within a few px of its sides, so a full-depth slide copies all but thin bands.
         let at = scene.offset;
         let px = |c: Rect| c.translated(at.0, at.1).pixels(scale, width, height);
-        // Past the growing edge's band (`EDGE_INSIDE`), which is not the flat body.
+        // Past the growing edge's band (`EDGE_INSIDE`), which is not the flat art.
         let m = EDGE_INSIDE + 4.;
-        let inset = |b: Rect| px(Rect::new(b.x + m, b.y + m, b.w - 2. * m, b.h - 2. * m));
+        let inset = |b: Rect, (x, y): (f32, f32)| {
+            px(Rect::new(b.x + x, b.y + y, b.w - 2. * x, b.h - 2. * y))
+        };
         let posed = scene.posed_body().map(|b| b.translated(-at.0, -at.1));
-        let r = intersection(over, posed.map_or(Damage::full(0, 0), inset));
+        let r = intersection(over, posed.map_or(Damage::full(0, 0), |b| inset(b, (m, m))));
         let flat = (|| {
-            // As painted: a raster's texels, else the padded rect; `drawn` inside the item's clip.
+            // As painted: a raster's texels, else the rect padded past its antialiasing and half its
+            // border or stroke (`paint_items`); `drawn` inside the item's clip.
             let bounds = |item: &Item| {
                 let (p, full) = (rect(&item.primitive), Damage::full(width, height));
                 let Some(t) = &item.raster else {
-                    return px(Rect::new(p.x - 4., p.y - 4., p.w + 8., p.h + 8.));
+                    let d = 4.
+                        + match &item.primitive {
+                            Primitive::Rounded { border, .. } => {
+                                border.map_or(0., |(_, w)| w / 2.) + 2. / scale
+                            }
+                            Primitive::Arc { stroke_width, .. }
+                            | Primitive::Polyline { stroke_width, .. } => stroke_width / 2.,
+                            _ => 0.,
+                        };
+                    return px(Rect::new(p.x - d, p.y - d, p.w + 2. * d, p.h + 2. * d));
                 };
                 placed(raster_at(p, t, at, scale), t.extent(p, scale), full)
             };
             let drawn = |i: &Item| i.clip.map_or(bounds(i), |c| intersection(bounds(i), px(c)));
-            let reaches = |i: &&Item| intersection(drawn(i), r).w * intersection(drawn(i), r).h > 0;
-            let item = body.iter().rfind(reaches)?;
-            if intersection(drawn(item), r) != r {
+            let under = |r: Damage| {
+                let reaches = |i: &Item| intersection(drawn(i), r).w * intersection(drawn(i), r).h;
+                body.iter().rposition(|i| reaches(i) > 0)
+            };
+            // The middle: a line while the body is under 2 × 48 px deep.
+            let (b, edge) = (posed?, scene.motion.as_ref()?.edge);
+            let mid = m.min(b.w.min(b.h) / 2. - 1.);
+            let found = under(intersection(over, inset(b, (mid, mid))))?;
+            let item = &body[found];
+            let fits = |r: Damage| {
+                r.w * r.h > 0 && under(r) == Some(found) && intersection(drawn(item), r) == r
+            };
+            let Some(raster) = &item.raster else {
+                // B0544: a fill is flat inside its rect less its radius along the slide, and inside the
+                // posed body past a neighbour's 4 px pad (`bounds`: a fillet's); else as art.
+                let Primitive::Rounded {
+                    rect,
+                    radius,
+                    border,
+                    ..
+                } = &item.primitive
+                else {
+                    return None;
+                };
+                let aa = border.map_or(0., |(_, w)| w / 2.) + 3. / scale;
+                let k = radius.max(0.).min(rect.w.min(rect.h) / 2.) + aa;
+                let along = if edge.inward().0 == 0. {
+                    (aa, k)
+                } else {
+                    (k, aa)
+                };
+                let fill = intersection(inset(*rect, along), inset(b, (4. + aa, 4. + aa)));
+                return [intersection(over, fill), r]
+                    .into_iter()
+                    .filter(|&r| fits(r))
+                    .find_map(|r| flat_colour(item, r, at, scale).map(|colour| (r, colour)));
+            };
+            if !fits(r) {
                 return None;
             }
-            let Some(raster) = &item.raster else {
-                return flat_colour(item, r, at, scale).map(|colour| (r, colour));
-            };
-            let whole = intersection(inset(scene.reveal_body()?), bounds(item));
+            let whole = intersection(inset(scene.reveal_body()?, (m, m)), bounds(item));
             if self.flat_under.as_ref().map(|(key, _)| *key) != Some((raster.key, whole)) {
                 self.flat_under = Some(((raster.key, whole), flat_colour(item, whole, at, scale)));
             }
             let colour = self.flat_under.as_ref()?.1?;
             (intersection(whole, r) == r).then_some((r, colour))
         })();
+        #[cfg(test)]
+        let flat = flat.filter(|_| !self.whole);
         // What the copy holds of this frame (its layer moved by the pose delta) is copied.
         let miss = flat.and_then(|(_, under)| match &copy {
             None => Some(0),
@@ -5086,20 +5137,39 @@ impl TreeCpuRenderer {
             let off = intersection(r, damage).w * intersection(r, damage).h == 0;
             self.slide_why[miss.unwrap_or(3 + usize::from(!off))] += 1;
         }
-        // The damage around what was copied composes as before.
-        let (d, cut) = (damage, |x, y, w, h| Damage { x, y, w, h });
-        let m = if copied {
-            moved
-        } else {
-            cut(d.x, d.y + d.h, d.w, 0)
+        // The damage around the flat region composes as before, and the flat region around what was
+        // copied apart (B0544: no piece spans both the body's edges, painted through a mask, and its
+        // flat middle, which a fill paints directly; the slide's two ends span only the inner rect
+        // across it, so a joined end inside a fill paints directly too).
+        let vertical = scene
+            .motion
+            .as_ref()
+            .is_some_and(|m| m.edge.inward().0 == 0.);
+        let around = |d: Damage, m: Damage| {
+            let cut = |x, y, w, h| Damage { x, y, w, h };
+            let m = if m.w * m.h > 0 {
+                m
+            } else {
+                cut(d.x, d.y + d.h, d.w, 0)
+            };
+            let (o, i) = if vertical { (m, d) } else { (d, m) };
+            [
+                cut(o.x, d.y, o.w, m.y - d.y),
+                cut(o.x, m.y + m.h, o.w, d.y + d.h - m.y - m.h),
+                cut(d.x, i.y, m.x - d.x, i.h),
+                cut(m.x + m.w, i.y, d.x + d.w - m.x - m.w, i.h),
+            ]
         };
-        let rest = [
-            cut(d.x, d.y, d.w, m.y - d.y),
-            cut(d.x, m.y + m.h, d.w, d.y + d.h - m.y - m.h),
-            cut(d.x, m.y, m.x - d.x, m.h),
-            cut(m.x + m.w, m.y, d.x + d.w - m.x - m.w, m.h),
-        ];
-        for region in rest.into_iter().filter(|r| r.w > 0 && r.h > 0) {
+        // Art splits only around the copy (B0442): more pieces, each a mask and a walk of the body,
+        // would cost more than its texel blits.
+        let inside = match flat {
+            Some((r, (false, _))) => intersection(r, damage),
+            _ => moved,
+        };
+        let rest = around(damage, inside)
+            .into_iter()
+            .chain(around(inside, moved));
+        for region in rest.filter(|r| r.w > 0 && r.h > 0) {
             compose(&mut *bytes, region, &mut self.repair_scratch)?;
         }
         let Some((r, under)) = flat else {
@@ -8096,9 +8166,7 @@ mod tests {
             let frame = renderer.prepared_frame().unwrap();
             let started = std::time::Instant::now();
             for region in damage.update(&frame, scene.offset, 1., w, h).unwrap() {
-                if full {
-                    renderer.slide_copy = None;
-                }
+                renderer.whole = full;
                 let target = ShmTarget {
                     bytes: &mut bytes,
                     width: w,
@@ -8205,9 +8273,7 @@ mod tests {
                     scene.panel_offset(f32::from(step) / 13., true);
                     renderer.prepare_on_ui(&scene, scale).unwrap();
                     for region in [Damage::full(w, h), small] {
-                        if full {
-                            renderer.slide_copy = None;
-                        }
+                        renderer.whole = full;
                         let target = ShmTarget {
                             bytes: &mut bytes,
                             width: w,
@@ -8247,6 +8313,139 @@ mod tests {
             assert!(copied == full, "s{scale}");
             assert_eq!(renderer.slide_steps[0], 0, "s{scale}: nothing is copied");
             assert!(renderer.slide_steps[2] > 0, "s{scale}: the art is unproven");
+        }
+    }
+    /// B0544: a panel grown out of its frame as one shape: a fill reaching its radius behind the
+    /// joined edge, clipped 1 px behind it, with fillet parts outside its joined corners; its
+    /// content (`art_slide`'s) slides the body's whole depth, its far side riding the growing edge.
+    fn fill_slide(
+        edge: bead_core::Edge,
+        (w, h): (f32, f32),
+        scale: f32,
+        border: Option<([u8; 4], f32)>,
+    ) -> Scene {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        let (radius, f) = (16., 12.);
+        let behind = |d: f32| match edge {
+            Top => Rect::new(0., -d, w, h + d),
+            Bottom => Rect::new(0., 0., w, h + d),
+            Left => Rect::new(-d, 0., w + d, h),
+            Right => Rect::new(0., 0., w + d, h),
+        };
+        let fillets = match edge {
+            Top => [(-f, 0.), (w, 0.)],
+            Bottom => [(-f, h - f), (w, h - f)],
+            Left => [(0., -f), (0., h)],
+            Right => [(w - f, -f), (w - f, h)],
+        };
+        let mut scene = art_slide(edge, (w, h), true, scale);
+        let fill = [30, 30, 40, 255];
+        scene.primitives[0] = Primitive::Rounded {
+            rect: behind(radius),
+            radius,
+            fill,
+            border,
+            radial: None,
+        };
+        let parts = fillets.map(|(x, y)| Primitive::Polyline {
+            rect: Rect::new(x, y, f, f),
+            points: vec![[0., 0.], [1., 0.], [1., 1.]],
+            closed: true,
+            stroke_width: 0.,
+            color: [0; 4],
+            round_caps: false,
+            fill: Some(fill),
+        });
+        scene.primitives.splice(1..1, parts);
+        scene.clips = BTreeMap::from([(0, behind(1.))]);
+        (scene.asset_data, scene.prepared) = Default::default();
+        let motion = scene.motion.as_mut().unwrap();
+        motion.art = None;
+        motion.parts = (0..3).map(|i| (i, scene.primitives[i].clone())).collect();
+        let mut worker = TreeCache::default();
+        worker.prepare(&scene, scale).unwrap();
+        scene
+            .prepared
+            .insert(scale.to_bits(), worker.frame.unwrap());
+        scene
+    }
+    #[test]
+    fn a_full_depth_fill_slide_copies_after_its_first_frame_and_equals_a_full_compose() {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        // An opening that turns back after frame 7 (`turn`), and a fill with a border.
+        let (open, close, turn, border) = ((true, false), (false, false), (true, true), true);
+        for (edge, scale, (open, turn), border) in [
+            (Top, 1.5, open, false),
+            (Top, 1., close, false),
+            (Right, 1.5, open, false),
+            (Right, 1.25, close, false),
+            (Bottom, 1.75, open, false),
+            (Bottom, 1.5, close, false),
+            (Left, 1., open, false),
+            (Left, 1.75, close, false),
+            (Top, 1.25, turn, false),
+            (Right, 1.75, turn, false),
+            (Bottom, 1.25, open, border),
+            (Left, 1.5, close, border),
+        ] {
+            let border = border.then_some(([90, 90, 110, 255], 2.));
+            let base = fill_slide(edge, (560., 400.), scale, border);
+            let (w, h) = (
+                (base.bounds.w * scale) as u32,
+                (base.bounds.h * scale) as u32,
+            );
+            // Each frame owes its damage and the last frame's (a buffer back), as presented.
+            let run = |full: bool| {
+                let (mut renderer, mut damage) = (
+                    TreeCpuRenderer::default(),
+                    crate::damage::FrameDamage::default(),
+                );
+                let (mut bytes, mut last) = (vec![7u8; (w * h * 4) as usize], Vec::new());
+                let (mut shown, mut served) = (Vec::new(), Vec::new());
+                for step in 1..=12u16 {
+                    let (opening, p) = match (open, turn && step > 7) {
+                        (_, true) => (false, f32::from(14 - step) / 13.),
+                        (true, _) => (true, f32::from(step) / 13.),
+                        (false, _) => (false, 1. - f32::from(step) / 13.),
+                    };
+                    let mut scene = base.clone();
+                    scene.panel_offset(p, opening);
+                    renderer.prepare_on_ui(&scene, scale).unwrap();
+                    let frame = renderer.prepared_frame().unwrap();
+                    let regions = damage.update(&frame, scene.offset, 1., w, h).unwrap();
+                    let before = (renderer.slide_steps[0], renderer.slide_why[3]);
+                    for &region in regions.iter().chain(&last) {
+                        renderer.whole = full;
+                        let target = ShmTarget {
+                            bytes: &mut bytes,
+                            width: w,
+                            height: h,
+                            scale,
+                            format: PixelFormat::Bgra,
+                        };
+                        renderer.render(&scene, target, region).unwrap();
+                    }
+                    // Copied, or the damage missed the flat region (`why_off`): none of it composed.
+                    served.push((renderer.slide_steps[0], renderer.slide_why[3]) != before);
+                    shown.push(bytes.clone());
+                    last = regions;
+                }
+                (renderer, shown, served)
+            };
+            let (renderer, shown, served) = run(false);
+            let case = format!("{edge:?} s{scale} open={open} turn={turn} {border:?}");
+            for (step, (a, b)) in shown.iter().zip(&run(true).1).enumerate() {
+                assert!(
+                    a == b,
+                    "{case} frame {}: differs from a full compose",
+                    step + 1
+                );
+            }
+            assert_eq!(renderer.slide_steps[2], 0, "{case}: the fill is flat");
+            // The first frame has no copy yet; every later one (31 px deep or more) copies the flat
+            // region it repaints.
+            assert_eq!(renderer.slide_why[0], 1, "{case}: {:?}", renderer.slide_why);
+            assert_eq!(served[1..], [true; 11], "{case}: {served:?}");
         }
     }
     #[test]
