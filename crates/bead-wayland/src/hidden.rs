@@ -19,7 +19,13 @@ impl App {
         if hidden {
             self.release_overlay();
             // B0518: app groups close (and park) rather than survive a hide in their own layers.
-            self.close_groups(|_| false);
+            // B0540: at once: a hidden shell draws no close motion, so a closing layer would stay.
+            for id in self.groups_where(pearls::groups::parks_on_hide) {
+                self.in_slot(id, |app| {
+                    app.close_panel();
+                    app.release_panel();
+                });
+            }
         }
         self.rebuild_surfaces();
     }

@@ -180,6 +180,12 @@ pub(crate) fn hover_allowed<'a>(
 pub(crate) fn hidden_skips(hidden: bool, window: bool) -> bool {
     hidden && !window
 }
+/// B0540: a shell hide closes a docked group and releases it at once, so it parks warm. A hidden
+/// shell never draws its close motion (`hidden_skips`), and its last frame would stay on screen. A
+/// window stays open; a retiring layer goes on its own timer.
+pub(crate) fn parks_on_hide(panel: &PanelState) -> bool {
+    panel.docked() && panel.grouped()
+}
 /// B0534: a host transaction for `view` is heard by its app's group in any form (a window as the
 /// docked group), and by any other panel only while it shows the view.
 pub(crate) fn hears_view(panel: &PanelState, view: &str) -> bool {
@@ -381,7 +387,7 @@ impl App {
             })
             .collect()
     }
-    /// Close the open groups whose view `keep` refuses (all of them on a shell hide).
+    /// Close the open groups whose view `keep` refuses.
     pub(crate) fn close_groups(&mut self, keep: impl Fn(&str) -> bool) {
         let ids = self.groups_where(|p| p.target && !p.name.as_deref().is_some_and(&keep));
         for id in ids {
@@ -773,6 +779,24 @@ mod tests {
         }
         fn close(&mut self, view: &str) {
             self.in_view(view, false, |desk| desk.close_here());
+        }
+        /// `App::set_hidden(true)`: each group a hide parks closes and is released in its slot.
+        fn hide(&mut self) {
+            let hides = |g: &&Group| parks_on_hide(&g.panel);
+            let ids: Vec<_> = self
+                .slots
+                .iter()
+                .filter(hides)
+                .filter_map(Group::id)
+                .collect();
+            for id in ids {
+                self.swapped(id, |desk| {
+                    if desk.resident.target {
+                        desk.close_here();
+                    }
+                    desk.release_here();
+                });
+            }
         }
         /// IPC `toggle`: closes the view's own panel when it shows `view`, else opens it there.
         fn toggle(&mut self, view: &str) {
@@ -1255,6 +1279,26 @@ mod tests {
             !closes_with_output(&PanelState::empty(0, None, None), true),
             "not a slot"
         );
+    }
+
+    /// B0540: a hide releases every docked group at once, open or closing, so none keeps its last
+    /// frame mapped under a hidden shell; each parks warm and its host hears it close.
+    #[test]
+    fn a_shell_hide_releases_every_docked_group_and_a_window_stays() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.open("control");
+        desk.close("control"); // closing: its slide would never finish either
+        desk.form("window", "launcher", FormStyle::Slide).unwrap();
+        desk.hide();
+        assert!(desk.panel("dashboard").is_none() && desk.panel("control").is_none());
+        assert_eq!(desk.warm.stats().0, 2, "both parked warm");
+        let heard = desk.heard.join(" ");
+        assert!(
+            heard.ends_with(r#"PanelClosed { view: "dashboard" }"#),
+            "{heard}"
+        );
+        assert_eq!(desk.form_of("launcher"), Some("window"), "the window stays");
     }
 
     /// B0520 (c): no slot decides the shared GL's shutdown from inside.
