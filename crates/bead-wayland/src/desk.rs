@@ -173,6 +173,14 @@ pub(crate) fn dismisses_outside(p: &PanelState) -> bool {
         && (p.runtime.as_ref()).is_none_or(|r| r.outside_dismiss() || !r.alive())
 }
 
+/// B0540: a start that failed before its source was set leaves a panel nothing can close (a close
+/// needs its source), so it is not open: no catcher, Strand modal or keyboard entry stays for it.
+pub(crate) fn drop_failed_open(p: &mut PanelState) {
+    if p.runtime.is_none() {
+        (p.target, p.open, p.dismiss) = (false, None, None);
+    }
+}
+
 /// How an open panel takes the keyboard: now when it asks for it (or has a focused text input)
 /// and is not pinned, on a click when pinned.
 pub(crate) fn takes_keyboard(p: &PanelState) -> Takes {
@@ -678,6 +686,20 @@ mod tests {
         fn outside_dismiss(&self) -> bool {
             false
         }
+    }
+
+    /// B0540: a cold start that failed has no source to close it, so it leaves no catcher that
+    /// would swallow every press on its output, and no Strand modal; a started one stays open.
+    #[test]
+    fn a_failed_cold_start_leaves_no_catcher() {
+        let output = output();
+        let mut failed = open_on(&output, true);
+        drop_failed_open(&mut failed);
+        assert!(!dismisses_outside(&failed) && !modal(&failed));
+        let mut started = open_on(&output, true);
+        started.runtime = Some(Box::new(Pinned));
+        drop_failed_open(&mut started);
+        assert!(started.target && modal(&started), "its source can close it");
     }
 
     #[test]

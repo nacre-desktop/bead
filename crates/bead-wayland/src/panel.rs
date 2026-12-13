@@ -827,6 +827,9 @@ impl App {
             )
         });
         let result = self.start_panel_inner(output, open, warm, requested);
+        if result.is_err() {
+            pearls::desk::drop_failed_open(&mut self.panel); // B0540
+        }
         if let Some((wall, cpu, retained)) = traced {
             bead_core::profile::trace("start_panel", || {
                 format!(
