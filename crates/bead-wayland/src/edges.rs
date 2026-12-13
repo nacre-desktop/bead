@@ -288,6 +288,9 @@ pub(super) struct LipTab {
     pool: SlotPool,
     buffer: Option<Buffer>,
     drawn: Option<(u32, u32)>,
+    /// B0557: the subsurface position the last pose set, and the one the tab's last commit carried.
+    at: (i32, i32),
+    placed: Option<(i32, i32)>,
     attach: f32,
     active: bool,
     scale120: u32,
@@ -513,6 +516,12 @@ fn tab_in_body(edge: Edge, tab: Rect, body: Rect, rest: Rect, origin: (i32, i32)
     };
     depth && across
 }
+/// B0557: a shown tab whose art is unchanged still commits when it moved. niri applies a desync
+/// subsurface's position only on that surface's own commit, not its parent's, so a tab whose art
+/// stays the same while it rides the body (any attach above 0 is one pill) kept its first pose.
+fn tab_moved(placed: Option<(i32, i32)>, at: (i32, i32)) -> bool {
+    placed != Some(at)
+}
 /// B0517: the free lip counts as active (no pill) once its panel is open and no longer holds it.
 fn free_active(open: bool, held: bool) -> bool {
     open && !held
@@ -645,8 +654,8 @@ impl EdgeState {
             return;
         };
         let rect = tab_rect(tab.lip.edge, body, tab.rest, origin);
-        tab.role
-            .set_position(rect.x.round() as i32, rect.y.round() as i32);
+        tab.at = (rect.x.round() as i32, rect.y.round() as i32);
+        tab.role.set_position(tab.at.0, tab.at.1);
         tab.posed = rect.translated(origin.0 as f32, origin.1 as f32);
         tab.attach = progress.clamp(0., 1.);
         tab.active = active;
@@ -676,6 +685,10 @@ impl EdgeState {
         let stamp = (art_stamp(svg.as_ref()), tab.scale120);
         let tab = slot.as_mut().unwrap();
         if tab.drawn == Some(stamp) {
+            if tab_moved(tab.placed, tab.at) {
+                tab.surface.commit();
+                tab.placed = Some(tab.at);
+            }
             return;
         }
         let pose = Some((tab.attach, tab.active));
@@ -689,6 +702,7 @@ impl EdgeState {
             || (tab.key.clone(), "tab", tab.posed, pose),
         );
         tab.drawn = Some(stamp);
+        tab.placed = Some(tab.at);
     }
 }
 /// Progress a lip is drawn with: a pending open holds the completed dwell.
@@ -1403,6 +1417,8 @@ impl App {
             pool,
             buffer: None,
             drawn: None,
+            at: (0, 0),
+            placed: None,
             attach: 0.,
             active: true,
             scale120: 120,
@@ -3427,6 +3443,15 @@ mod tests {
             h.commit(Some(0.0003)) && !h.shown,
             "the tab goes with the last column"
         );
+    }
+    #[test]
+    fn a_tab_with_unchanged_art_still_commits_when_it_moves() {
+        // B0557: one pill for any attach above 0, so a riding tab's art never changes; only its
+        // commit moves it (the rig's control centre tab sat at its first pose, x 1891, all open).
+        let placed = Some((472, 345));
+        assert!(tab_moved(placed, (474, 345)), "a new place commits");
+        assert!(!tab_moved(placed, (472, 345)), "the same place does not");
+        assert!(tab_moved(None, (472, 345)), "never committed");
     }
     #[test]
     fn a_lip_whose_tab_never_shows_rests_once_its_panel_moved() {
