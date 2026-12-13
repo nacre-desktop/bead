@@ -473,8 +473,9 @@ impl Client {
                     let old = args.old_owner();
                     let new = args.new_owner();
 
-                    if let (Some(old), None) = (old.as_ref(), new.as_ref()) {
-                        if old == destination {
+                    if let (Some(_), None) = (old.as_ref(), new.as_ref()) {
+                        // By name: an item advertised by a well-known name is never an old owner.
+                        if args.name().as_str() == destination {
                             debug!("[{destination}{path}] disconnected");
 
                             let watcher_proxy = StatusNotifierWatcherProxy::new(connection)
@@ -660,8 +661,7 @@ impl Client {
             tokio::select!(
                 Some(signal) = disconnected.next() => {
                     let args = signal.args()?;
-                    if args.old_owner().as_ref().is_some_and(|old| old.as_str() == destination.as_str())
-                        && args.new_owner().is_none() {
+                    if args.name().as_str() == destination.as_str() && args.new_owner().is_none() {
                         break;
                     }
                 }

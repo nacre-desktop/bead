@@ -40,3 +40,8 @@ allocations. Reap them on registration/unregistration. Subscribe to owner-loss
 before initial menu calls and check owner presence after subscribing to cover
 items which exit during setup. A Rust-only diagnostic counts retained handles;
 it adds no D-Bus interface method. Alive task counts alone missed this retention.
+
+(B0542) An item and its menu end when NameOwnerChanged reports their destination
+name lost with no new owner. Matching the name, not the old owner, also drops an
+item a watcher advertises by well-known name (Plasma's, waybar's, Bead's fallback),
+which is never anyone's old owner.

@@ -174,6 +174,66 @@ async fn watcher_is_opt_in_and_waits_for_foreign_owner() {
     assert!(!Config::default().tray_watcher);
 }
 
+struct NamedItem;
+#[zbus::interface(name = "org.kde.StatusNotifierItem")]
+impl NamedItem {
+    #[zbus(property)]
+    fn id(&self) -> &str {
+        "bead-named-item"
+    }
+    #[zbus(property)]
+    fn status(&self) -> &str {
+        "Active"
+    }
+}
+
+async fn wait_tray(service: &bead_services::Desktop, len: usize, step: &str) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while service.snapshot().tray.len() != len {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("tray timeout at {step}, expected {len} items"));
+}
+
+/// Qt, KStatusNotifierItem and Chromium apps register by bus name; quitting one must remove its
+/// icon (B0542).
+#[tokio::test]
+#[ignore = "requires a private dbus-run-session"]
+async fn an_item_registered_by_name_leaves_the_tray_when_its_app_quits() {
+    let _guard = PRIVATE_BUS.lock().await;
+    let connection = Connection::session().await.unwrap();
+    let handle = tray_watcher::spawn(connection.clone());
+    // Claimed before the tray client starts, whose own watcher then queues behind this one.
+    wait_owner(&connection, true, "claim before the tray client").await;
+    let mut config = Config::default();
+    config.audio = false;
+    let service = bead_services::Desktop::start_config(config);
+    let name = "org.kde.StatusNotifierItem-1-1";
+    let app = zbus::connection::Builder::session()
+        .unwrap()
+        .name(name)
+        .unwrap()
+        .serve_at("/StatusNotifierItem", NamedItem)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    Proxy::new(&app, NAME, "/StatusNotifierWatcher", NAME)
+        .await
+        .unwrap()
+        .call::<_, _, ()>("RegisterStatusNotifierItem", &(name,))
+        .await
+        .unwrap();
+    wait_tray(&service, 1, "registered by name").await;
+    drop(app);
+    wait_tray(&service, 0, "app quit").await;
+    service.stop();
+    drop(handle);
+    wait_owner(&connection, false, "handle drop").await;
+}
+
 #[tokio::test]
 #[ignore = "requires a private dbus-run-session"]
 async fn desktop_opt_in_starts_watcher_before_tray_client_snapshot() {
