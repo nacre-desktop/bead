@@ -6151,3 +6151,50 @@ return ui.Column{id="page",width=400,height=300,
         );
     }
 }
+
+/// B0541: `kit.DeviceRow`'s disabled meter counts from `min`, and is empty (not NaN) when `max == min`.
+#[test]
+fn device_row_meter_counts_from_min() {
+    let f = fixture();
+    write_palette(&f);
+    for (value, min, max, width) in [(60, 50, 100, 64.), (50, 50, 50, 0.)] {
+        fs::write(f.0.join("ui/main.luau"), format!(r#"local ui=require("bead.ui");local kit=require("bead.kit")
+return ui.Column{{id="page",width=500,height=200,
+ kit.DeviceRow{{id="d",title="Speaker",slider={{value={value},min={min},max={max},text="",enabled=false}}}}}}"#)).unwrap();
+        let s = session(&f);
+        // The meter's 320 px track and its level are the 8 px high boxes.
+        let bars: Vec<f32> = s
+            .current
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                Primitive::Rounded { rect, .. } if (rect.h - 8.).abs() < 0.01 => Some(rect.w),
+                _ => None,
+            })
+            .collect();
+        let level = |w: &f32| (w - width).abs() < 0.5;
+        assert!(
+            bars.contains(&320.)
+                && bars.iter().all(|w| *w == 320. || level(w))
+                && (width == 0. || bars.iter().any(level)),
+            "{value} in {min}..{max}: {bars:?}"
+        );
+    }
+}
+
+/// B0541: `kit.Panel` without an `edge` opens from the top, like `ui.Panel` and its own check.
+#[test]
+fn kit_panel_defaults_to_the_top_edge() {
+    let f = fixture();
+    write_palette(&f);
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local kit=require("bead.kit") return kit.Panel{id="p",width=200,height=100}"#,
+    )
+    .unwrap();
+    let s = session(&f);
+    assert_eq!(
+        s.current.motion.as_ref().unwrap().edge,
+        bead_core::Edge::Top
+    );
+}

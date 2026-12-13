@@ -588,8 +588,8 @@ return function(ui, tokens)
             align="center",direction=e=="bottom" and "row-reverse" or e=="right" and "column-reverse" or vertical and "column" or "row"}))
     end
     function kit.Panel(p)
-        edge(p)
-        return ui.Panel(props(p,{edge="left",open=true,radius=tokens.radii.medium,fill="surface",gap=tokens.spacing.sm}))
+        -- B0541: the checked edge, so an unset one is "top" like ui.Panel's (it was "left").
+        return ui.Panel(props(p,{edge=edge(p),open=true,radius=tokens.radii.medium,fill="surface",gap=tokens.spacing.sm}))
     end
     function kit.Popover(p)
         local e=edge(p);local out=props(p,{position="absolute",width=240,padding=tokens.spacing.md,
@@ -848,7 +848,8 @@ return function(ui, tokens)
         return ui.Column{id=p.id,width="fill",shrink=0,gap=0,head,
             ui.Row{id="level",width="fill",height=36,shrink=0,gap=sp.md,align="center",padding_left=sp.sm,padding_right=sp.sm,
                 s.enabled and kit.Slider{id="slider",value=s.value,min=s.min,max=s.max,step=s.step,width=320,label=s.label,
-                    on_change=p.on_action,change_arg=function(n) return s.prefix..n end} or kit.LevelMeter{id="slider",value=s.value/(s.max-s.min),width=320},
+                    on_change=p.on_action,change_arg=function(n) return s.prefix..n end} or kit.LevelMeter{id="slider",
+                    value=s.max~=s.min and (s.value-s.min)/(s.max-s.min) or 0,width=320},
                 ui.Text{id="percent",text=s.text,width=48,height=24,font_size=tx.caption*4/3,text_align="right",color="onSurface"}}}
     end
     -- A searchable pick list: a filter field (`field` store), the matching entries and a count of the rest.
