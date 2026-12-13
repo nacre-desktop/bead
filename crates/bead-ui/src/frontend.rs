@@ -325,9 +325,9 @@ return function(ui, constructors, allowed, arrayMarker)
                 end
                 local family = named.family or ui.default_font_family
                 local size = named.font_size or 16
-                local padding = named.padding or 0
-                local horizontal = type(padding) == "number" and padding * 2 or 0
-                horizontal += (named.padding_left or 0) + (named.padding_right or 0)
+                -- B0541: a side's own padding replaces `padding` there, as layout does.
+                local padding = type(named.padding) == "number" and named.padding or 0
+                local horizontal = (named.padding_left or padding) + (named.padding_right or padding)
                 named.width = ui.text_width(label, family, size, named.font_weight, named.font_features) + horizontal
             end
             if name == "Polyline" and type(named.points) == "table" and next(named.points) == nil then
@@ -1730,12 +1730,6 @@ impl LuauFrontEnd {
                         vm.bump();
                         return Ok(value.clone());
                     }
-                    if !loading.borrow_mut().insert(path.clone()) {
-                        return Err(mlua::Error::runtime(format!(
-                            "import cycle at {}",
-                            path.display()
-                        )));
-                    }
                     let owned;
                     let bytes = if let Some(source) = embedded {
                         source.as_bytes()
@@ -1749,8 +1743,18 @@ impl LuauFrontEnd {
                         owned.as_slice()
                     };
                     let before = (vm.calls.get(), vm.built.call::<u64>(())?);
-                    let value: mlua::Value = vm.chunk(&path, bytes)?.call(())?;
+                    if !loading.borrow_mut().insert(path.clone()) {
+                        return Err(mlua::Error::runtime(format!(
+                            "import cycle at {}",
+                            path.display()
+                        )));
+                    }
+                    // B0541: a failed load is no longer loading, so a retry reports its own error, not a cycle.
+                    let value = vm
+                        .chunk(&path, bytes)
+                        .and_then(|chunk| chunk.call::<mlua::Value>(()));
                     loading.borrow_mut().remove(&path);
+                    let value = value?;
                     let pure = before == (vm.calls.get(), vm.built.call::<u64>(())?)
                         && !vm.dynamic.borrow().contains(&path);
                     if pure {

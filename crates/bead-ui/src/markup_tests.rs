@@ -6182,6 +6182,33 @@ return ui.Column{{id="page",width=500,height=200,
     }
 }
 
+/// B0541: a content-sized Text adds `padding_left`/`padding_right` in place of `padding` on that
+/// side, as layout does; a failed `pcall(require, m)` reports its own error again, not a cycle.
+#[test]
+fn content_width_side_padding_and_a_failed_require_retry() {
+    let f = fixture();
+    fs::write(f.0.join("ui/bad.luau"), "error('boom')").unwrap();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        "local ui=require('bead.ui')\nlocal function bad() local m=require('./bad') return m end\npcall(bad)\nlocal again=tostring(select(2,pcall(bad)))\nassert(string.find(again,'boom') and not string.find(again,'cycle'),again)\nreturn ui.Row{id='row',width=400,height=40,ui.Text{id='a',text='Hi',width='content',padding=3,padding_left=10,height=24},ui.Text{id='b',text='Hi',width=ui.text_width('Hi',ui.default_font_family,16)+13,padding=3,padding_left=10,height=24}}",
+    )
+    .unwrap();
+    let s = session(&f);
+    let widths: Vec<f32> = s
+        .current
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            Primitive::Text { text, rect, .. } if text == "Hi" => Some(rect.w),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        widths.len() == 2 && (widths[0] - widths[1]).abs() < 1.01,
+        "content vs measured: {widths:?}"
+    );
+}
+
 /// B0541: `kit.Panel` without an `edge` opens from the top, like `ui.Panel` and its own check.
 #[test]
 fn kit_panel_defaults_to_the_top_edge() {
