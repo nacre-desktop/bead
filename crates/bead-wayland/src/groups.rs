@@ -61,6 +61,15 @@ pub(crate) fn group_events(
     }
     events
 }
+/// B0552: a window whose (open, view) changed saves the store, so a restart brings back the view
+/// it shows: a navigation or an in-place restart moves no form, so `form_changed` never saved it.
+pub(crate) fn saves_store(
+    before: (bool, Option<&str>),
+    after: (bool, Option<&str>),
+    window: bool,
+) -> bool {
+    window && before != after
+}
 
 /// B0521: what `bead.panel window|dock|form-toggle` does to a view's group. `form`: `None` while
 /// no live source shows the view (closed), else whether it is a window.
@@ -433,12 +442,17 @@ impl App {
     }
     /// With a group in place: tell its host what it shows now. True when that changed.
     pub(crate) fn group_shown(&mut self, (target, name): (bool, Option<String>)) -> bool {
+        let before = (target, name.as_deref());
         let after = (self.panel.target, self.panel.name.as_deref());
-        let events = group_events((target, name.as_deref()), after, self.panel.windowed());
-        for event in events {
+        let window = self.panel.windowed();
+        for event in group_events(before, after, window) {
             self.notify_panel_owner(event);
         }
-        (target, name.as_deref()) != after
+        let changed = before != after;
+        if saves_store(before, after, window) {
+            self.schedule_pearl_save();
+        }
+        changed
     }
     /// A group opened, closed or switched views: the lips and the frame follow, from the top level.
     pub(crate) fn groups_changed(&mut self) {
@@ -711,6 +725,8 @@ mod tests {
         factories: usize,
         warm: warm::Cache,
         heard: Vec<String>,
+        /// The views of the windows the last store save held.
+        saved: Vec<String>,
         now: f64,
     }
     impl Desk {
@@ -728,6 +744,7 @@ mod tests {
                 factories: 0,
                 warm: Default::default(),
                 heard: Vec::new(),
+                saved: Vec::new(),
                 now: 0.,
             }
         }
@@ -737,14 +754,21 @@ mod tests {
             let before = (g.panel.target, g.panel.name.clone());
             swap_panel(&mut self.resident, &mut self.surfaces, &mut g);
             let result = f(self);
+            let before = (before.0, before.1.as_deref());
             let after = (self.resident.target, self.resident.name.as_deref());
             let window = self.resident.windowed();
-            for event in group_events((before.0, before.1.as_deref()), after, window) {
+            for event in group_events(before, after, window) {
                 self.heard.push(format!("{event:?}"));
             }
+            let save = saves_store(before, after, window);
             swap_panel(&mut self.resident, &mut self.surfaces, &mut g);
             if g.alive() {
                 self.slots.insert(at, g);
+            }
+            // `schedule_pearl_save`: the windows the store holds, saved from the top level.
+            if save {
+                let windows = self.slots.iter().filter(|g| remembered(&g.panel));
+                self.saved = windows.filter_map(|g| g.panel.name.clone()).collect();
             }
             Some(result)
         }
@@ -2138,6 +2162,21 @@ mod tests {
             );
             assert_eq!(desk.heard.join(" "), heard, "window: {window}");
         }
+    }
+
+    /// B0552: a window that shows another view (an in-place restart, a navigation) saves the store
+    /// with that view, so a restart brings it back there; before, nothing saved the switch.
+    #[test]
+    fn a_window_that_switches_views_is_saved_with_its_new_view() {
+        let mut desk = Desk::new();
+        desk.form("window", "dashboard", FormStyle::Slide).unwrap();
+        desk.open("control"); // a docked group is never in the store
+        desk.saved.clear();
+        desk.open("dashboard-media");
+        assert_eq!(desk.saved, ["dashboard-media"], "an in-place restart");
+        let navigate = |desk: &mut Desk| desk.resident.name = Some("dashboard".into());
+        assert!(desk.in_view("dashboard-media", false, navigate));
+        assert_eq!(desk.saved, ["dashboard"], "a navigation (panel_navigated)");
     }
 
     /// B0550: a group that restarts in place (a `view.open` inside it), in any form, is never the
