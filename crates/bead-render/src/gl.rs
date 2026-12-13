@@ -2928,9 +2928,9 @@ mod texture_budget_tests {
     }
     #[test]
     fn an_image_that_fails_to_load_draws_nothing_and_never_holds_the_frame() {
-        // B0545: a corrupt PNG, a 6000x4000 photo drawn 6000x6000 (B0551: its 144 MB target is
-        // over the scratch cap) and an image whose request a full budget refused, beside an SVG
-        // that loads.
+        // B0545: a corrupt PNG, a 6000x4000 photo drawn 8000x8000 (B0551: its 256 MB target is
+        // over the 192 MiB scratch cap) and an image whose request a full budget refused, beside
+        // an SVG that loads.
         use image::ImageEncoder;
         let mut photo = Vec::new();
         image::codecs::png::PngEncoder::new(&mut photo)
@@ -2954,7 +2954,7 @@ mod texture_budget_tests {
                 .asset_data
                 .insert(name.into(), std::sync::Arc::from(bytes));
             let (w, h) = if name == "photo.png" {
-                (6000., 6000.)
+                (8000., 8000.)
             } else {
                 (300., 200.)
             };
@@ -3002,11 +3002,29 @@ mod texture_budget_tests {
         let again = pending_images(&frame, &images);
         assert!(again.len() == 1 && std::sync::Arc::ptr_eq(&again[0], &asked[3]));
     }
+    /// B0551: runs the calling test alone in a child process, so its bake's scratch does not
+    /// starve the other tests of the 256 MiB process budget and VmRSS is its own; true there.
+    fn alone(name: &str) -> bool {
+        if std::env::var_os("B0551_ALONE").is_some() {
+            return true;
+        }
+        let test = format!("gl::texture_budget_tests::{name}");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1", "--nocapture"])
+            .env("B0551_ALONE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} failed alone");
+        false
+    }
     #[test]
     fn a_large_photo_uploads_at_its_drawn_size_with_the_cpu_rasters_pixels() {
         // B0551: 6000x4000 photos, a PNG drawn Fill and a JPEG drawn Cover, at scale 1.5. Their
         // decode scratch was over the 128 MiB cap; now each payload is its rect x scale with the
         // CPU raster's pixels (tolerance 0: both take `load_image`), and uploads.
+        if !alone("a_large_photo_uploads_at_its_drawn_size_with_the_cpu_rasters_pixels") {
+            return;
+        }
         use image::ImageEncoder;
         // Horizontal gradients, one row repeated (cheap in a debug build).
         let row: Vec<u8> = (0..6000u32).map(|x| (x / 24) as u8).collect();
@@ -3076,6 +3094,62 @@ mod texture_budget_tests {
         let mut sizes: Vec<_> = images.values().map(|t| (t.width, t.height)).collect();
         sizes.sort();
         assert_eq!(sizes, [(450, 300), (450, 450)]);
+    }
+    #[test]
+    fn a_50_mp_photo_shows_and_its_decode_memory_goes_back() {
+        // B0551: a 50 MP JPEG drawn Fill fits the 192 MiB scratch cap (about 178 MB with a
+        // camera's encoding). Alone in a child process, VmRSS after its bake is within 32 MiB of
+        // before: the ~150 MB decode was mmap-backed and went back to the system.
+        if !alone("a_50_mp_photo_shows_and_its_decode_memory_goes_back") {
+            return;
+        }
+        let rss = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kb = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))
+                .unwrap();
+            kb.trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024
+        };
+        use image::ImageEncoder;
+        let row: Vec<u8> = (0..8160u32)
+            .flat_map(|x| [(x / 32) as u8, 255 - (x / 32) as u8, (x / 64) as u8])
+            .collect();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .write_image(
+                &row.repeat(6120),
+                8160,
+                6120,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        let mut scene = Scene::empty(300., 200.);
+        scene
+            .asset_data
+            .insert("photo.jpg".into(), std::sync::Arc::from(jpeg));
+        scene.primitives.push(crate::Primitive::Image {
+            opacity: 1.,
+            rect: crate::Rect::new(0., 0., 300., 200.),
+            path: "photo.jpg".into(),
+            blur: 0.,
+            fit: crate::ImageFit::Fill,
+            clip_polygon: None,
+            bake_size: None,
+            radius: 0.,
+            tint: None,
+        });
+        let mut cache = crate::tree::TreeCache::default()
+            .with_image_policy(crate::tree::ImagePolicy::DeferredUpload);
+        cache.prepare(&scene, 1.).unwrap();
+        let asked = pending_images(cache.frame.as_ref().unwrap(), &BTreeMap::new());
+        let before = rss();
+        asked[0].finish_request(asked[0].prepare().err().map(|error| error.to_string()));
+        assert_eq!(asked[0].failure(), None);
+        assert_eq!((asked[0].width, asked[0].height), (300, 200));
+        let after = rss();
+        println!("B0551_RSS before={before} after={after}");
+        assert!(after < before + 32 * MIB, "VmRSS {before} -> {after}");
     }
 }
 

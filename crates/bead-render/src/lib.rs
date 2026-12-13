@@ -3111,6 +3111,7 @@ fn decode_untinted(path: &Path, bytes: &[u8], w: u32, h: u32, fit: ImageFit) -> 
                 resample(&decoded, (w, h), filter)
             }
             // B0551: a JPEG's RGB grows to RGBA in place (glibc remaps a large one), not copied.
+            // shortcut: under 32 MiB (about 11 MP) glibc may copy it once, uncounted.
             ImageFit::Cover => match decoded {
                 image::DynamicImage::ImageRgb8(rgb) => {
                     let (width, height) = rgb.dimensions();
@@ -3171,6 +3172,13 @@ fn resample(
     (w, h): (u32, u32),
     filter: image::imageops::FilterType,
 ) -> image::RgbaImage {
+    // An empty source (a PNM may say 0x1) has nothing to sample; one at its drawn size is copied.
+    if source.width() == 0 || source.height() == 0 {
+        return image::RgbaImage::new(w, h);
+    }
+    if (source.width(), source.height()) == (w, h) {
+        return source.to_rgba8();
+    }
     // `image`'s cubic spline at B = 0, C = 0.5, and its Lanczos3.
     fn catmull_rom(x: f32) -> f32 {
         let a = x.abs();
@@ -3226,10 +3234,10 @@ fn resample(
     for ((top, weights), target) in rows.iter().zip(out.rows_mut()) {
         row.fill(0.);
         for (y, &weight) in (*top..).zip(weights) {
-            let line = &source.as_bytes()[y * row.len()..];
+            let line = &source.as_bytes()[y * row.len()..][..row.len()];
             // Index loops: these run per source byte, and a debug build calls each iterator step.
             let mut i = 0;
-            while i < row.len() {
+            while i < line.len() {
                 row[i] += line[i] as f32 * weight;
                 i += 1;
             }
@@ -4051,7 +4059,7 @@ mod tests {
     #[test]
     fn a_row_resample_is_images_resize_to_the_bit() {
         // B0551: Fill's `resample` against `image`'s own resize, for each 8-bit layout and both
-        // filters Fill takes, down and up.
+        // filters Fill takes: down, up and at the same size.
         use image::imageops::FilterType::{CatmullRom, Lanczos3};
         let source = image::RgbaImage::from_fn(61, 37, |x, y| {
             let shade = |a: u32, b: u32| (x * a + y * b) as u8;
@@ -4070,12 +4078,24 @@ mod tests {
             source,
         ];
         for source in &sources {
-            for (w, h, filter) in [(13, 7, CatmullRom), (40, 30, Lanczos3), (90, 50, Lanczos3)] {
+            for (w, h, filter) in [
+                (13, 7, CatmullRom),
+                (40, 30, Lanczos3),
+                (90, 50, Lanczos3),
+                (61, 37, Lanczos3),
+            ] {
                 let rows = resample(source, (w, h), filter);
                 let image = source.resize_exact(w, h, filter).into_rgba8();
                 assert!(rows == image, "{:?} {w}x{h}", source.color());
             }
         }
+        // An empty source (a 12-byte PNM says 0x1) draws nothing instead of panicking the bake.
+        let empty = resample(&image::DynamicImage::new_luma8(0, 1), (4, 4), Lanczos3);
+        assert_eq!(empty, image::RgbaImage::new(4, 4));
+        let pnm = Some(&b"P5\n0 1\n255\n"[..]);
+        let rect = Rect::new(0., 0., 4., 4.);
+        let pnm = load_image(Path::new("empty.pgm"), rect, 1., pnm, ImageFit::Fill, None).unwrap();
+        assert!(pnm.data().iter().all(|&byte| byte == 0));
     }
     #[test]
     fn polygon_image_mask_clears_pixels_outside_hexagon() {

@@ -266,6 +266,47 @@ fn reserve_image(
         }
     })
 }
+/// B0551: what a raster decode holds beside its target: the encoded copy a JPEG decoder keeps, the
+/// decode, a cover's RGBA (8-bit RGB grows in place) or a wide decode's 8-bit copy, and the
+/// decoder's own buffers (a progressive JPEG's coefficients, WebP's). `resample` adds one row.
+fn decode_scratch(encoded: &[u8], fit: crate::ImageFit) -> Result<usize> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(encoded)).with_guessed_format()?;
+    let format = reader.format();
+    let decoder = reader.into_decoder()?;
+    let color = image::ImageDecoder::color_type(&decoder);
+    let (bpp, channels) = (color.bytes_per_pixel(), color.channel_count());
+    let cover = fit == crate::ImageFit::Cover;
+    let copy = if bpp != channels || (cover && channels < 3) {
+        4
+    } else {
+        u8::from(cover && channels == 3)
+    };
+    let buffers = match format {
+        // zune-jpeg keeps 2 bytes a sample for the whole scan: up to 6 a pixel at 4:4:4.
+        Some(image::ImageFormat::Jpeg) if progressive_jpeg(encoded) => 6,
+        // Lossy WebP with alpha peaks near 10.5 bytes a pixel, lossless RGB near 7.
+        Some(image::ImageFormat::WebP) if channels == 4 => 7,
+        Some(image::ImageFormat::WebP) => 3,
+        _ => 0,
+    };
+    let (w, h) = image::ImageDecoder::dimensions(&decoder);
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|pixels| pixels.checked_mul(usize::from(bpp + copy + buffers)))
+        .and_then(|bytes| bytes.checked_add(encoded.len()))
+        .ok_or_else(|| "image source dimensions overflow".into())
+}
+/// B0551: whether a JPEG's frame is progressive (SOF2, 6, 10 or 14), read from its markers.
+fn progressive_jpeg(bytes: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(&[0xFF, marker, high, low]) = bytes.get(at..at + 4) {
+        if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+            return matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+        }
+        at += 2 + usize::from(u16::from_be_bytes([high, low]));
+    }
+    false
+}
 #[cfg(test)]
 static BAKERS: std::sync::Mutex<BTreeMap<u64, std::thread::ThreadId>> =
     std::sync::Mutex::new(BTreeMap::new());
@@ -297,29 +338,10 @@ impl ImagePayload {
             .checked_mul(self.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or("image upload dimensions overflow")?;
-        // B0551: beside the target: resvg's canvas, or the encoded copy a JPEG decoder keeps and the
-        // source as RGBA (8-bit RGB grows in place; another decode stays beside its RGBA copy).
-        // shortcut: a progressive JPEG's ~3 bytes/px of coefficients are uncounted.
         let source_bytes = if path.extension().is_some_and(|e| e == "svg") {
-            decoded_bytes
+            decoded_bytes // resvg's canvas
         } else {
-            let decoder =
-                image::ImageReader::new(std::io::Cursor::new(self.encoded.bytes.as_ref()))
-                    .with_guessed_format()?
-                    .into_decoder()?;
-            let color = image::ImageDecoder::color_type(&decoder);
-            let rgba = matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgba8);
-            let per_pixel = 4 + if rgba {
-                0
-            } else {
-                usize::from(color.bytes_per_pixel())
-            };
-            let (w, h) = image::ImageDecoder::dimensions(&decoder);
-            (w as usize)
-                .checked_mul(h as usize)
-                .and_then(|pixels| pixels.checked_mul(per_pixel))
-                .and_then(|bytes| bytes.checked_add(self.encoded.bytes.len()))
-                .ok_or("image source dimensions overflow")?
+            decode_scratch(&self.encoded.bytes, *fit)?
         };
         // Resvg's full target and decoder/source intermediates are temporary;
         // retain only the final upload representation against the view ceiling.
@@ -2279,7 +2301,8 @@ impl TreeCache {
             self.resource_budget = Some(budget);
             self.bake_scratch_budget = Some(bead_core::cache::Budget::new(
                 "image-bake-scratch",
-                128 * bead_core::cache::MIB,
+                // B0551: a 50 MP JPEG's Fill (about 178 MB).
+                192 * bead_core::cache::MIB,
             ));
         }
         if let Some(frame) = scene
@@ -6781,6 +6804,28 @@ mod tests {
         assert_eq!((payload.width, payload.height), (1920, 1080));
         assert_eq!(payload.scratch_budget.used(), 0);
         assert!(payload.budget.used() < 40 * bead_core::cache::MIB);
+    }
+    #[test]
+    fn a_decode_reserves_its_peak_with_a_progressive_jpeg_or_webp() {
+        // B0551: a JPEG Fill holds its encoded copy and RGB, a Cover grows that to RGBA, a
+        // progressive scan (SOF2) adds zune-jpeg's coefficients and a WebP its decoder's buffers.
+        use crate::ImageFit::{Cover, Fill};
+        use image::ImageEncoder;
+        let px = 64 * 32;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .write_image(&[90; 64 * 32 * 3], 64, 32, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(decode_scratch(&jpeg, Fill).unwrap(), jpeg.len() + 3 * px);
+        assert_eq!(decode_scratch(&jpeg, Cover).unwrap(), jpeg.len() + 4 * px);
+        let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+        jpeg[sof + 1] = 0xC2;
+        assert_eq!(decode_scratch(&jpeg, Fill).unwrap(), jpeg.len() + 9 * px);
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .write_image(&[90; 64 * 32 * 4], 64, 32, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert_eq!(decode_scratch(&webp, Fill).unwrap(), webp.len() + 11 * px);
     }
     /// B0264: the native cover decode skips the tint, so a tinted cover image is rasterised.
     #[test]
