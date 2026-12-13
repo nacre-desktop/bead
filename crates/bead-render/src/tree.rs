@@ -19,6 +19,8 @@ pub(crate) const STEADY_RASTER_LIMIT: usize = 68 * bead_core::cache::MIB;
 const LIVE_RASTER_LIMIT: usize = 2 * STEADY_RASTER_LIMIT;
 /// B0318: rasters one prepare may hold uncharged after admission refused them (one 4K-class image).
 const TRANSIENT_RASTER_LIMIT: usize = 24 * bead_core::cache::MIB;
+/// The "image-bake-scratch" cap: one image's decode intermediates.
+const BAKE_SCRATCH_LIMIT: usize = 128 * bead_core::cache::MIB;
 
 fn validate_frame_rasters(items: &[Item]) -> Result<()> {
     let bytes = items
@@ -289,6 +291,12 @@ impl ImagePayload {
                 .and_then(|bytes| bytes.checked_mul(2))
         }
         .ok_or("image scratch dimensions overflow")?;
+        // B0545: a decode bigger than the whole cap never fits, so it fails for good, not as a refusal.
+        if scratch_bytes > BAKE_SCRATCH_LIMIT {
+            return Err(
+                format!("decode needs {scratch_bytes} bytes, over the bake scratch cap").into(),
+            );
+        }
         let _scratch = self.scratch_budget.reserve(scratch_bytes)?;
         let mut pixels = if self.native_cover {
             crate::decode_native_image(&self.encoded.bytes)?
@@ -357,6 +365,10 @@ impl ImagePayload {
             .is_ok()
     }
     pub fn finish_request(&self, error: Option<String>) {
+        // B0545: a failed image draws nothing, logged once per file.
+        if let (Some(error), Primitive::Image { path, .. }) = (&error, &self.primitive) {
+            crate::skip_file("IMAGE_SKIPPED", path, error);
+        }
         if let Ok(mut failure) = self.failure.lock() {
             *failure = error;
         }
@@ -365,6 +377,18 @@ impl ImagePayload {
     }
     pub fn failure(&self) -> Option<String> {
         self.failure.lock().ok().and_then(|failure| failure.clone())
+    }
+    /// B0545: a budget refusal is only for now. Once a frame has drawn without the image it is
+    /// forgotten, so a later frame asks for the image again; any other failure stays.
+    #[cfg_attr(not(feature = "native-gl"), allow(dead_code))]
+    pub(crate) fn retry_refused(&self) {
+        if let Ok(mut failure) = self.failure.lock()
+            && failure
+                .as_ref()
+                .is_some_and(|error| error.contains("cache byte budget exceeded"))
+        {
+            *failure = None;
+        }
     }
     pub fn pending(&self) -> bool {
         self.upload.lock().map_or(true, |upload| upload.is_none())
@@ -2219,7 +2243,7 @@ impl TreeCache {
             self.resource_budget = Some(budget);
             self.bake_scratch_budget = Some(bead_core::cache::Budget::new(
                 "image-bake-scratch",
-                128 * bead_core::cache::MIB,
+                BAKE_SCRATCH_LIMIT,
             ));
         }
         if let Some(frame) = scene

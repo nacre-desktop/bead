@@ -1506,19 +1506,24 @@ fn font_pool_index() -> &'static std::sync::Mutex<VecDeque<FontPoolIndex>> {
 }
 /// B0344: a listed font file that cannot be read is skipped, logged once per path.
 fn skip_font_file(path: &std::path::Path, error: &std::io::Error) {
+    let reason = if error.kind() == std::io::ErrorKind::NotFound {
+        "missing"
+    } else {
+        "unreadable"
+    };
+    skip_file("FONT_FILE_SKIPPED", path, reason);
+}
+/// One `<marker> file=<name> reason=<why>` line per skipped path: a font (B0344) or an image that
+/// cannot be read or decoded, which draws nothing (B0545).
+pub(crate) fn skip_file(marker: &str, path: &std::path::Path, reason: &str) {
     static SEEN: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
     if seen.len() >= 64 || seen.iter().any(|known| known == path) {
         return;
     }
     seen.push(path.to_path_buf());
-    let reason = if error.kind() == std::io::ErrorKind::NotFound {
-        "missing"
-    } else {
-        "unreadable"
-    };
     eprintln!(
-        "FONT_FILE_SKIPPED file={} reason={reason}",
+        "{marker} file={} reason={reason}",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
 }

@@ -1807,6 +1807,26 @@ fn evict_lru(
     canvas.delete_image(texture.image);
     true
 }
+/// The frame's images the worker must still prepare. B0545: an image that failed to load is not
+/// one: it draws nothing instead of holding (or failing) the frame.
+fn pending_images(
+    frame: &crate::tree::Frame,
+    images: &std::collections::BTreeMap<Slot, Texture>,
+) -> Vec<std::sync::Arc<crate::tree::ImagePayload>> {
+    let mut pending_keys = std::collections::BTreeSet::new();
+    frame
+        .items
+        .iter()
+        .filter_map(|item| {
+            let payload = item.image.as_ref()?;
+            (!images.contains_key(&Slot::of(item, frame.scale))
+                && payload.pending()
+                && payload.failure().is_none()
+                && pending_keys.insert(payload.key))
+            .then(|| payload.clone())
+        })
+        .collect()
+}
 /// The texture pass of one frame: upload what it draws, retire what it no longer does.
 fn upload_textures<R: femtovg::Renderer>(
     images: &mut std::collections::BTreeMap<Slot, Texture>,
@@ -1833,6 +1853,10 @@ fn upload_textures<R: femtovg::Renderer>(
             if let Some(old) = images.get_mut(&slot) {
                 old.touched = serial;
                 GlRenderer::finish_image_upload(payload, &mut upload_uses)?;
+                continue;
+            }
+            // B0545: an image that failed to load has no pixels and draws nothing.
+            if payload.failure().is_some() {
                 continue;
             }
             let upload = payload.upload.lock().map_err(|_| "image upload poisoned")?;
@@ -2022,23 +2046,7 @@ impl GlRenderer {
     }
     fn upload(&mut self, display: &Display, warm: &std::cell::Cell<Vec<WarmCanvas>>) -> Result<()> {
         let frame = self.cache.frame.as_ref().ok_or("unprepared layer tree")?;
-        for payload in frame.items.iter().filter_map(|item| item.image.as_ref()) {
-            if let Some(error) = payload.failure() {
-                return Err(Box::new(crate::tree::ResourcePreparationFailed(error)));
-            }
-        }
-        let mut pending_keys = std::collections::BTreeSet::new();
-        let pending = frame
-            .items
-            .iter()
-            .filter_map(|item| {
-                let payload = item.image.as_ref()?;
-                (!self.images.contains_key(&Slot::of(item, frame.scale))
-                    && payload.pending()
-                    && pending_keys.insert(payload.key))
-                .then(|| payload.clone())
-            })
-            .collect::<Vec<_>>();
+        let pending = pending_images(frame, &self.images);
         if !pending.is_empty() {
             return Err(Box::new(crate::tree::ResourcesPending { images: pending }));
         }
@@ -2104,9 +2112,10 @@ impl GlRenderer {
                 (r.y + offset.1) * frame.scale,
             );
             if let Some(payload) = &item.image {
-                let texture = images
-                    .get(&Slot::of(item, frame.scale))
-                    .ok_or("GL image missing")?;
+                // B0545: only an image that failed to load has no texture; it draws nothing.
+                let Some(texture) = images.get(&Slot::of(item, frame.scale)) else {
+                    continue;
+                };
                 let (w, h) = crate::dimensions(r, frame.scale);
                 let (x, y) = (x.round(), y.round());
                 let (w, h) = (w as f32, h as f32);
@@ -2487,6 +2496,9 @@ impl Renderer for GlRenderer {
         let flush_profile = bead_core::profile::Span::new("gl_flush");
         canvas.flush();
         drop(flush_profile);
+        for payload in frame.items.iter().filter_map(|item| item.image.as_ref()) {
+            payload.retry_refused();
+        }
         self.gpu.end();
         // A non-fading motion never samples an opacity group. A renderer reused
         // from a fading view must not keep that view's full-size target alive.
@@ -2902,6 +2914,71 @@ mod texture_budget_tests {
             "the next open starts at the kept texture"
         );
         drop(kept);
+    }
+    #[test]
+    fn an_image_that_fails_to_load_draws_nothing_and_never_holds_the_frame() {
+        // B0545: a corrupt PNG, a 6000x4000 photo (its decode scratch is over the cap) and an
+        // image whose request a full budget refused, beside an SVG that loads.
+        use image::ImageEncoder;
+        let mut photo = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut photo)
+            .write_image(
+                &vec![90; 6000 * 4000],
+                6000,
+                4000,
+                image::ExtendedColorType::L8,
+            )
+            .unwrap();
+        let svg = &br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#123456"/></svg>"##[..];
+        let mut scene = Scene::empty(300., 800.);
+        let assets = [
+            ("corrupt.png", &b"\x89PNG\r\n\x1a\nnot a png"[..]),
+            ("photo.png", &photo[..]),
+            ("proof.svg", svg),
+            ("refused.svg", svg),
+        ];
+        for (index, (name, bytes)) in assets.into_iter().enumerate() {
+            scene
+                .asset_data
+                .insert(name.into(), std::sync::Arc::from(bytes));
+            scene.primitives.push(crate::Primitive::Image {
+                opacity: 1.,
+                rect: crate::Rect::new(0., 200. * index as f32, 300., 200.),
+                path: name.into(),
+                blur: 0.,
+                fit: crate::ImageFit::Fill,
+                clip_polygon: None,
+                bake_size: None,
+                radius: 0.,
+                tint: None,
+            });
+        }
+        let mut cache = crate::tree::TreeCache::default()
+            .with_image_policy(crate::tree::ImagePolicy::DeferredUpload);
+        cache.prepare(&scene, 1.).unwrap();
+        let frame = cache.frame.clone().unwrap();
+        let mut images = BTreeMap::new();
+        // The worker prepares what the presenter asks for, as `Job::PrepareImages` does.
+        let asked = pending_images(&frame, &images);
+        assert_eq!(asked.len(), 4);
+        for payload in &asked[..3] {
+            payload.finish_request(payload.prepare().err().map(|error| error.to_string()));
+        }
+        asked[3].finish_request(Some("retained cache byte budget exceeded".into()));
+        let photo = asked[1].failure().unwrap_or_default();
+        assert!(photo.contains("bake scratch cap"), "{photo}");
+        // Nothing holds the frame; the failed images draw nothing and the SVG draws.
+        assert!(pending_images(&frame, &images).is_empty());
+        let mut canvas = femtovg::Canvas::new(femtovg::renderer::Void).unwrap();
+        let budget = Budget::new("native-gl-images-b0545", 64 * MIB);
+        upload_textures(&mut images, &mut canvas, &budget, &mut 0, 1, &frame).unwrap();
+        assert_eq!(images.len(), 1);
+        // Once a frame has drawn without it, the refused image is asked for again; not the others.
+        for payload in &asked {
+            payload.retry_refused();
+        }
+        let again = pending_images(&frame, &images);
+        assert!(again.len() == 1 && std::sync::Arc::ptr_eq(&again[0], &asked[3]));
     }
 }
 
