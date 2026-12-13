@@ -523,10 +523,12 @@ impl App {
         let size = self.surface_size();
         let mut view = self.view(&self.manifest.view, size, true)?;
         view.check_render(UiEvent::Reload)
+            .and_then(|scene| check_images(&scene))
             .map_err(|e| format!("{}: {e}", self.manifest.view.display()))?;
         for panel in self.manifest.panels.iter().flat_map(|p| p.values()) {
             let mut view = self.view(&panel.view, (panel.size[0], panel.size[1]), false)?;
             view.check_render(UiEvent::Reload)
+                .and_then(|scene| check_images(&scene))
                 .map_err(|e| format!("{}: {e}", panel.view.display()))?;
         }
         println!("OK {}", self.manifest.title);
@@ -600,6 +602,26 @@ impl App {
         bead::wayland::run(options, fallback)?;
         Ok(())
     }
+}
+/// B0545: the renderer draws nothing for an image it cannot load, so `bead check` names each one
+/// itself, an unknown icon as before (B0264). Bundled assets were checked at load.
+fn check_images(scene: &Scene) -> Result<(), Box<dyn Error>> {
+    for primitive in &scene.primitives {
+        let bead::render::Primitive::Image { path, .. } = primitive else {
+            continue;
+        };
+        if scene.asset_data.contains_key(path) {
+            continue;
+        }
+        if let Some(icon) = path.to_str().and_then(|p| p.strip_prefix("@icon:")) {
+            let error =
+                format!("icon {icon:?}: not supplied by the host or found in an icon theme");
+            return Err(error.into());
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        bead::render::validate_asset(path, &bytes)?;
+    }
+    Ok(())
 }
 fn validate_path(root: &Path, path: &Path) -> Result<(), Box<dyn Error>> {
     if path.as_os_str().is_empty() || path.is_absolute() {
