@@ -130,7 +130,7 @@ impl Network {
     /// Connect to the system bus and start, returning `None` if it is unavailable.
     #[doc(hidden)]
     pub fn start_system() -> Option<Arc<Self>> {
-        let (runtime, connection) = crate::bus::connect_blocking(crate::bus::system_connection())?;
+        let (runtime, connection) = crate::bus::connect_blocking(crate::bus::system_bus())?;
         Some(Self::spawn(Some(runtime), connection))
     }
     pub fn start(connection: Connection) -> Arc<Self> {
@@ -262,14 +262,13 @@ impl Network {
                     ),
                 ]);
                 let args = (settings, object(&path)?, object(specific)?);
-                rt.block_on(call::<_, (OwnedObjectPath, OwnedObjectPath)>(
+                rt.block_on(prompted::<_, (OwnedObjectPath, OwnedObjectPath)>(
                     c,
                     ROOT,
                     NM,
                     "AddAndActivateConnection",
                     &args,
                 ))
-                .map(drop)
             }
             NetworkAction::Disconnect(path) => {
                 let d = device(&path)?;
@@ -281,7 +280,7 @@ impl Network {
             }
             NetworkAction::Forget(connection) => {
                 saved(&connection)?;
-                rt.block_on(call(c, &connection, SAVED, "Delete", &()))
+                rt.block_on(prompted::<_, ()>(c, &connection, SAVED, "Delete", &()))
             }
         }
     }
@@ -602,6 +601,24 @@ where
         .await
         .map_err(|e| e.to_string())?;
     reply.body().deserialize().map_err(|e| e.to_string())
+}
+/// Adding or deleting a system profile can wait on a polkit prompt (settings.modify.system), far
+/// past the connection's 2 s method bound.
+async fn prompted<B, R>(
+    c: &Connection,
+    path: &str,
+    iface: &str,
+    method: &str,
+    body: &B,
+) -> Result<(), String>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+{
+    let proxy = zbus::Proxy::new(c, NM, path, iface)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::bus::call_slow::<_, R>(&proxy, method, body, Duration::from_secs(120)).await
 }
 fn object(path: &str) -> Result<ObjectPath<'_>, String> {
     ObjectPath::try_from(path).map_err(|e| e.to_string())

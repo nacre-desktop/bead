@@ -25,6 +25,7 @@ struct State {
     seek: Option<(String, i64)>,
     can_seek: bool,
     track: String,
+    hang: bool,
 }
 struct Fake(Arc<Mutex<State>>);
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
@@ -94,7 +95,11 @@ impl Fake {
     fn set_can_seek(&self, value: bool) {
         self.0.lock().unwrap().can_seek = value;
     }
-    fn play_pause(&self) {
+    async fn play_pause(&self) {
+        let hang = self.0.lock().unwrap().hang;
+        if hang {
+            std::future::pending::<()>().await;
+        }
         self.0.lock().unwrap().calls.push("PlayPause".into());
     }
     fn next(&self) {
@@ -276,6 +281,19 @@ async fn mpris_discovery_updates_actions_and_owner_loss() {
         .unwrap()
         .expect("private session bus");
     wait_for(&media, |s| s.players.len() == 1 && s.players[0].id == NAME2).await;
+    // A player that keeps its name but never answers (mpv stopped with Ctrl+Z): the action gives
+    // up within its bound instead of hanging the caller (B0542).
+    second_state.lock().unwrap().hang = true;
+    let (answered, answer) = std::sync::mpsc::channel();
+    let hung = media.clone();
+    std::thread::spawn(move || {
+        let _ = answered.send(hung.action(MediaAction::PlayPause(NAME2.into())));
+    });
+    let error = answer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("an action on a player that never answers must give up")
+        .unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         drop(media);

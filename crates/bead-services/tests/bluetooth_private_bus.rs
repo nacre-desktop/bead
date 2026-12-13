@@ -178,7 +178,9 @@ impl Device {
             p.insert("Connected".into(), owned(Value::from(v)));
         }
     }
-    fn connect(&self) {
+    async fn connect(&self) {
+        // BlueZ answers only once the device has connected, often after several seconds.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
         let mut s = self.0.lock().unwrap();
         s.connected = true;
         s.calls.push("Connect".into());
@@ -427,6 +429,11 @@ async fn bluetooth_objects_signals_actions_and_owner_loss() {
         .unwrap()
         .expect("private system bus");
     wait(&service, |s| s.available && s.devices.len() == 1).await;
+    // Past the connection's 2 s method bound, within Connect's own (B0542).
+    assert_eq!(
+        perform(&service, BluetoothAction::Connect(DEVICE_PATH.into())).await,
+        Ok(())
+    );
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         drop(service);

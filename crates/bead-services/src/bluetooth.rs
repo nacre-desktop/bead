@@ -10,7 +10,7 @@ use std::{
 use zbus::{
     Connection, Proxy,
     fdo::DBusProxy,
-    zvariant::{OwnedObjectPath, OwnedValue},
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
 const BLUEZ: &str = "org.bluez";
@@ -19,6 +19,7 @@ const OM: &str = "org.freedesktop.DBus.ObjectManager";
 const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
 const BATTERY: &str = "org.bluez.Battery1";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 type Properties = HashMap<String, OwnedValue>;
 type Interfaces = HashMap<String, Properties>;
 type ManagedObjects = HashMap<String, Interfaces>;
@@ -137,7 +138,7 @@ impl Bluetooth {
     /// Connect to the system bus and start, returning `None` if it is unavailable.
     #[doc(hidden)]
     pub fn start_system() -> Option<Arc<Self>> {
-        let (runtime, connection) = crate::bus::connect_blocking(crate::bus::system_connection())?;
+        let (runtime, connection) = crate::bus::connect_blocking(crate::bus::system_bus())?;
         Some(Self::spawn(
             Some(runtime),
             connection,
@@ -266,26 +267,45 @@ where
         .await
         .map_err(|e| e.to_string())
 }
+/// BlueZ answers these only once the device does, past `start_system`'s 2 s method bound: pair
+/// and connect (often 10-30 s), and a disconnect, removal or power-off that waits out a link's
+/// supervision timeout (up to about 5 s per link).
+const PAIRING: Duration = Duration::from_secs(60);
+const LINK_LOSS: Duration = Duration::from_secs(30);
+async fn slow<A>(
+    c: &Connection,
+    path: &str,
+    iface: &str,
+    method: &str,
+    args: &A,
+    bound: Duration,
+) -> Result<(), String>
+where
+    A: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let proxy = Proxy::new(c, BLUEZ, path, iface)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::bus::call_slow::<_, ()>(&proxy, method, args, bound).await
+}
 async fn action_async(c: &Connection, s: &Shared, a: BluetoothAction) -> Result<(), String> {
     let objects = s.objects.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match a {
         BluetoothAction::SetPowered(path, value) => {
             validate(&objects, &path, ADAPTER)?;
-            let p = Proxy::new(c, BLUEZ, path.as_str(), ADAPTER)
-                .await
-                .map_err(|e| e.to_string())?;
-            p.set_property("Powered", value)
-                .await
-                .map_err(|e| e.to_string())?;
+            let set = (ADAPTER, "Powered", Value::from(value));
+            slow(c, &path, PROPERTIES, "Set", &set, LINK_LOSS).await?;
         }
         BluetoothAction::StartDiscovery(path) => {
             validate(&objects, &path, ADAPTER)?;
-            call(c, &path, ADAPTER, "StartDiscovery", &()).await?;
+            let started = call(c, &path, ADAPTER, "StartDiscovery", &()).await;
+            // Armed even on an error: a timed-out start may still have begun discovering.
             s.deadlines
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(path, tokio::time::Instant::now() + s.scan_timeout);
             s.deadline_changed.notify_one();
+            started?;
         }
         BluetoothAction::StopDiscovery(path) => {
             validate(&objects, &path, ADAPTER)?;
@@ -298,15 +318,16 @@ async fn action_async(c: &Connection, s: &Shared, a: BluetoothAction) -> Result<
         }
         BluetoothAction::Connect(path) => {
             validate(&objects, &path, DEVICE)?;
-            call(c, &path, DEVICE, "Connect", &()).await?;
+            slow(c, &path, DEVICE, "Connect", &(), PAIRING).await?;
         }
         BluetoothAction::Disconnect(path) => {
             validate(&objects, &path, DEVICE)?;
-            call(c, &path, DEVICE, "Disconnect", &()).await?;
+            slow(c, &path, DEVICE, "Disconnect", &(), LINK_LOSS).await?;
         }
         BluetoothAction::Pair(path) => {
             validate(&objects, &path, DEVICE)?;
-            call(c, &path, DEVICE, "Pair", &()).await.map_err(|e| {
+            let paired = slow(c, &path, DEVICE, "Pair", &(), PAIRING).await;
+            paired.map_err(|e| {
                 if e.contains("Authentication") || e.contains("Canceled") || e.contains("Rejected")
                 {
                     "pairing requires a Bluetooth agent for PIN, passkey, or confirmation"
@@ -333,7 +354,7 @@ async fn action_async(c: &Connection, s: &Shared, a: BluetoothAction) -> Result<
             let device: OwnedObjectPath = path
                 .try_into()
                 .map_err(|e: zbus::zvariant::Error| e.to_string())?;
-            call(c, &adapter, ADAPTER, "RemoveDevice", &(device,)).await?;
+            slow(c, &adapter, ADAPTER, "RemoveDevice", &(device,), LINK_LOSS).await?;
         }
     }
     Ok(())

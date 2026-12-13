@@ -74,13 +74,11 @@ pub fn run(shared: Arc<Shared>, mut receiver: mpsc::Receiver<Command>, tray_watc
         shared.wait_retry(delay);
     }
 }
-pub(crate) async fn system_connection() -> zbus::Result<Connection> {
-    if let Ok(address) = std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
-        zbus::connection::Builder::address(address.as_str())?
-            .build()
-            .await
-    } else {
-        Connection::system().await
+/// The system bus, or `DBUS_SYSTEM_BUS_ADDRESS` when set.
+pub(crate) fn system_bus() -> zbus::Result<zbus::connection::Builder<'static>> {
+    match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+        Ok(address) => zbus::connection::Builder::address(address.as_str()),
+        Err(_) => zbus::connection::Builder::system(),
     }
 }
 pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -88,13 +86,41 @@ pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
 }
+/// Every method call on a service's own connection gives up after this, as the desktop worker's
+/// actions do: zbus has no default bound, so a peer that keeps its name but stops answering (a
+/// player stopped with Ctrl+Z) would block an action or the worker's refresh for good. It bounds
+/// `call`/`call_method` only, not the connection's handshake nor zbus's property cache (whose
+/// `GetAll` skips it: read properties with a call) nor `call_with_flags` (`call_slow`).
+const METHOD_TIMEOUT: Duration = Duration::from_secs(2);
+/// A call a peer answers only once a device or a polkit prompt has, past `METHOD_TIMEOUT`:
+/// `call_with_flags` skips the connection's bound, so it gets `bound` instead. The reply is
+/// checked as `R`, then dropped.
+pub(crate) async fn call_slow<B, R>(
+    proxy: &Proxy<'_>,
+    method: &str,
+    body: &B,
+    bound: Duration,
+) -> Result<(), String>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+{
+    let call = proxy.call_with_flags::<_, _, R>(method, Default::default(), body);
+    tokio::time::timeout(bound, call)
+        .await
+        .map_err(|_| format!("{method} timed out"))?
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
 /// Build a connection on a fresh runtime and hand both back: zbus's reader task lives on the
 /// runtime that built the connection, so the worker must keep driving it (`spawn_worker`).
 pub(crate) fn connect_blocking(
-    connect: impl Future<Output = zbus::Result<Connection>>,
+    bus: zbus::Result<zbus::connection::Builder<'static>>,
 ) -> Option<(tokio::runtime::Runtime, Connection)> {
     let runtime = runtime().ok()?;
-    let connection = runtime.block_on(connect).ok()?;
+    let connection = runtime
+        .block_on(bus.ok()?.method_timeout(METHOD_TIMEOUT).build())
+        .ok()?;
     Some((runtime, connection))
 }
 /// Drive `run` on a worker thread until `stopped` is notified; a failed `run` publishes `reset`
@@ -219,7 +245,7 @@ async fn connect(
     receiver: &mut mpsc::Receiver<Command>,
     tray_watcher: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let system = system_connection().await?;
+    let system = system_bus()?.build().await?;
     let session = Connection::session().await?;
     let _tray_watcher = tray_watcher.then(|| crate::tray_watcher::spawn(session.clone()));
     let rules = zbus::MatchRule::builder()

@@ -73,7 +73,8 @@ impl Media {
     /// Connect to the session bus and start, returning `None` if it is unavailable.
     #[doc(hidden)]
     pub fn start_session() -> Option<Arc<Self>> {
-        let (runtime, connection) = crate::bus::connect_blocking(Connection::session())?;
+        let (runtime, connection) =
+            crate::bus::connect_blocking(zbus::connection::Builder::session())?;
         Some(Self::spawn(Some(runtime), connection))
     }
     pub fn start(connection: Connection) -> Arc<Self> {

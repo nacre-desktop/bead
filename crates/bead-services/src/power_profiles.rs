@@ -52,7 +52,7 @@ impl PowerProfiles {
     /// Connect to the system bus and start when it is available.
     #[doc(hidden)]
     pub fn start_system() -> Option<Arc<Self>> {
-        let (runtime, connection) = crate::bus::connect_blocking(crate::bus::system_connection())?;
+        let (runtime, connection) = crate::bus::connect_blocking(crate::bus::system_bus())?;
         Some(Self::spawn(Some(runtime), connection))
     }
     pub fn start(connection: Connection) -> Arc<Self> {
@@ -162,15 +162,28 @@ async fn refresh(connection: &Connection, shared: &Shared) {
         shared.snapshots.change(unavailable);
         return;
     };
-    let Ok(proxy) = Proxy::new(connection, name, PATH, INTERFACE).await else {
+    // One bounded GetAll: `get_property` waits on zbus's property cache, whose GetAll skips the
+    // connection's method bound.
+    let Ok(proxy) = Proxy::new(connection, name, PATH, "org.freedesktop.DBus.Properties").await
+    else {
         return;
     };
-    let (Ok(active), Ok(profile_dicts), Ok(degraded)) = (
-        proxy.get_property::<String>("ActiveProfile").await,
-        proxy
-            .get_property::<Vec<HashMap<String, OwnedValue>>>("Profiles")
-            .await,
-        proxy.get_property::<String>("PerformanceDegraded").await,
+    let Ok(mut props) = proxy
+        .call::<_, _, HashMap<String, OwnedValue>>("GetAll", &(INTERFACE,))
+        .await
+    else {
+        return;
+    };
+    let (Some(active), Some(profile_dicts), Some(degraded)) = (
+        props
+            .remove("ActiveProfile")
+            .and_then(|v| String::try_from(v).ok()),
+        props
+            .remove("Profiles")
+            .and_then(|v| Vec::<HashMap<String, OwnedValue>>::try_from(v).ok()),
+        props
+            .remove("PerformanceDegraded")
+            .and_then(|v| String::try_from(v).ok()),
     ) else {
         return;
     };
