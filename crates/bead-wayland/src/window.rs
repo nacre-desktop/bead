@@ -157,6 +157,12 @@ pub(super) fn key_command(keysym: Keysym, ctrl: bool) -> Option<&'static str> {
     })
 }
 
+/// B0539: only text or Backspace edits. Shift, Ctrl's own press (before its modifiers event) or an
+/// F-key would replace a selection with nothing: an empty key is a host's cut.
+pub(super) fn key_edits(keysym: Keysym, utf8: Option<&str>) -> bool {
+    keysym == Keysym::BackSpace || utf8.is_some_and(|text| text.chars().any(|c| !c.is_control()))
+}
+
 /// B0539: on a non-Latin layout a shortcut (Ctrl+С on Russian) takes the key's keysym in the first
 /// layout that gives it a Latin one, as other toolkits do. `layouts`: its keysym per layout.
 pub(super) fn shortcut_keysym(active: Keysym, layouts: &[Keysym]) -> Keysym {
@@ -914,10 +920,15 @@ impl App {
                 command: command.into(),
                 shift: self.modifiers.shift || event.keysym == Keysym::ISO_Left_Tab,
             }),
-            None if !self.modifiers.ctrl && !self.modifiers.alt => self.window_ui(UiEvent::Key {
-                text: event.utf8.clone().unwrap_or_default(),
-                backspace: event.keysym == Keysym::BackSpace,
-            }),
+            None if !self.modifiers.ctrl
+                && !self.modifiers.alt
+                && key_edits(event.keysym, event.utf8.as_deref()) =>
+            {
+                self.window_ui(UiEvent::Key {
+                    text: event.utf8.clone().unwrap_or_default(),
+                    backspace: event.keysym == Keysym::BackSpace,
+                })
+            }
             None => {}
         }
     }
@@ -1061,7 +1072,15 @@ mod configured_size_tests {
 
 #[cfg(test)]
 mod key_command_tests {
-    use super::{Keysym, key_command, shortcut_keysym};
+    use super::{Keysym, key_command, key_edits, shortcut_keysym};
+
+    #[test]
+    fn only_text_or_backspace_is_sent_as_a_key() {
+        assert!(key_edits(Keysym::a, Some("a")) && key_edits(Keysym::BackSpace, Some("\u{8}")));
+        // Shift, Ctrl's own press, an F-key, a control character: no Key event, so no cut.
+        assert!(!key_edits(Keysym::Shift_L, None) && !key_edits(Keysym::Control_L, None));
+        assert!(!key_edits(Keysym::F5, Some("")) && !key_edits(Keysym::Escape, Some("\u{1b}")));
+    }
 
     #[test]
     fn a_shortcut_on_a_non_latin_layout_takes_the_first_latin_keysym() {

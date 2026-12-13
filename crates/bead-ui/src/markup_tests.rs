@@ -2799,7 +2799,7 @@ fn keyboard_selection_preedit_commits_and_accessibility_survive_reload() {
     );
 }
 #[test]
-fn a_key_with_no_text_leaves_a_selection_alone() {
+fn an_empty_key_cuts_the_selection() {
     let f = fixture();
     let mut session = session(&f);
     let search = session
@@ -2818,13 +2818,12 @@ fn a_key_with_no_text_leaves_a_selection_alone() {
         .unwrap()
         .unwrap();
     session.commit(scene);
-    // Shift, Ctrl or an F-key: no text, not Backspace (B0539).
-    assert!(session.key("", false).unwrap().is_none());
-    assert_eq!(
-        session.stores.get("query"),
-        Some(&Value::Text("keep".into()))
-    );
-    assert_eq!(session.selected_text().as_deref(), Some("keep"));
+    // A host's clipboard-cut deletes the selection this way; the Wayland senders send no key
+    // without text, so Shift or Ctrl never does (B0539).
+    let scene = session.key("", false).unwrap().unwrap();
+    session.commit(scene);
+    assert_eq!(session.stores.get("query"), Some(&Value::Text("".into())));
+    assert_eq!(session.selected_text(), None);
 }
 #[test]
 fn removing_focused_key_picks_a_visible_fallback_without_changing_search_scroll() {

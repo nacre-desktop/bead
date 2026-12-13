@@ -1502,11 +1502,6 @@ impl Session {
         ))
     }
     pub fn key(&mut self, text: &str, backspace: bool) -> Result<Option<Scene>, Diagnostic> {
-        let insert: String = text.chars().filter(|c| !c.is_control()).collect();
-        // A key with no text (Shift, Ctrl, an F-key) is no edit: the selection stays (B0539).
-        if insert.is_empty() && !backspace {
-            return Ok(None);
-        }
         let Some((id, store, value)) = self.focused_input() else {
             return Ok(None);
         };
@@ -1520,6 +1515,7 @@ impl Session {
         } else {
             editor.anchor
         };
+        let insert: String = text.chars().filter(|c| !c.is_control()).collect();
         let (value, cursor) = input::replace(
             &value,
             editor.cursor,

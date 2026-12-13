@@ -2070,7 +2070,10 @@ impl App {
                         shift: self.modifiers.shift || event.keysym == Keysym::ISO_Left_Tab,
                     },
                 );
-            } else if !self.modifiers.ctrl && !self.modifiers.alt {
+            } else if !self.modifiers.ctrl
+                && !self.modifiers.alt
+                && window::key_edits(event.keysym, event.utf8.as_deref())
+            {
                 self.view_event(
                     panel,
                     UiEvent::Key {
