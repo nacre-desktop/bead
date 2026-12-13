@@ -185,6 +185,11 @@ pub(crate) fn hidden_skips(hidden: bool, window: bool) -> bool {
 pub(crate) fn hides_with_shell(panel: &PanelState) -> bool {
     panel.grouped() && !panel.windowed()
 }
+/// B0540: a close settled under a hidden shell never drew its motion, which still stands open: it
+/// takes its closed pose, as a release does, so the next open slides in again.
+pub(crate) fn hidden_close_pose(panel: &mut PanelState) {
+    panel.animations = Default::default();
+}
 /// B0534: a host transaction for `view` is heard by its app's group in any form (a window as the
 /// docked group), and by any other panel only while it shows the view.
 pub(crate) fn hears_view(panel: &PanelState, view: &str) -> bool {
@@ -386,23 +391,22 @@ impl App {
             })
             .collect()
     }
-    /// B0540: a shell hide closes its groups. A hidden shell draws no close motion, so a close
-    /// settles at once as its last frame would (`closed_panel_ready_to_unmap`): the tab goes, the
-    /// layer unmaps and the park grace starts. The group parks warm once its worker has answered
-    /// the close (or at its keep-alive), as after any close.
+    /// B0540: a shell hide closes its groups. A hidden shell draws no close motion, so each close
+    /// settles at once as its last frame would (`unmap_closed_panel`: the tab goes, the layer
+    /// unmaps, the park grace starts) and its motion takes the closed pose. The group parks warm
+    /// once its worker has answered the close, as after any close.
     pub(crate) fn hide_groups(&mut self) {
         let groups = self.slots.iter().filter(|g| hides_with_shell(&g.panel));
         for id in groups.filter_map(Group::id).collect::<Vec<_>>() {
             self.in_slot(id, |app| {
                 app.close_panel();
-                if (app.surfaces.iter()).any(|s| s.companion && !s.panel_unmapped) {
-                    app.lip_tab_detach();
-                    for s in app.surfaces.iter_mut().filter(|s| s.companion) {
-                        s.unmap_layer();
-                        s.panel_unmapped = true;
-                    }
-                    app.panel_close_settled();
+                let mapped = (app.surfaces.iter().enumerate())
+                    .filter(|(_, s)| s.companion && !s.panel_unmapped)
+                    .map(|(i, _)| i);
+                for i in mapped.collect::<Vec<_>>() {
+                    app.unmap_closed_panel(i);
                 }
+                hidden_close_pose(&mut app.panel);
             });
         }
     }
@@ -820,15 +824,18 @@ mod tests {
             self.with_epoch(token.0, land);
             current.get()
         }
-        /// `App::hide_groups`: each group `hides_with_shell` picks closes, its worker hears the
-        /// close (`close_panel`'s `PanelVisibility(false)`), and it stays in its slot.
+        /// `App::hide_groups`: each group `hides_with_shell` picks closes as `close_panel` leaves
+        /// it (its worker hears the close; its motion is a draw's to move, and none comes), takes
+        /// `hidden_close_pose` and stays in its slot. No surfaces: the settle is not modelled.
         fn hide(&mut self) {
             let groups = self.slots.iter().filter(|g| hides_with_shell(&g.panel));
             for id in groups.filter_map(Group::id).collect::<Vec<_>>() {
                 self.swapped(id, |desk| {
-                    desk.close_here();
-                    let source = desk.resident.runtime.as_mut().unwrap();
+                    let here = &mut desk.resident;
+                    (here.target, here.open, here.dismiss) = (false, None, None);
+                    let source = here.runtime.as_mut().unwrap();
                     source.stage(UiEvent::PanelVisibility(false)).unwrap();
+                    hidden_close_pose(&mut desk.resident);
                 });
             }
         }
@@ -1384,6 +1391,29 @@ mod tests {
             });
             assert!(!hides_with_shell(&panel), "{kind:?}");
         }
+    }
+
+    /// B0540, a model test (`hidden_close_pose` is shared with `App::hide_groups`): a group open at
+    /// a hide never drew its close, so its motion still stood open and the reopen showed it at once.
+    /// It takes its closed pose, so the reopen slides in again.
+    #[test]
+    fn a_group_open_at_a_hide_slides_in_again_when_reopened() {
+        let mut desk = Desk::new();
+        desk.open("dashboard");
+        desk.commit("dashboard");
+        desk.now = 1.; // its reveal has run
+        let pose = |desk: &Desk| {
+            let reveal = &desk.panel("dashboard").unwrap().animations;
+            reveal.value(REVEAL, desk.now).map(|(v, _)| v)
+        };
+        assert_eq!(pose(&desk), Some(1.), "open");
+        desk.hide();
+        desk.open("dashboard"); // within the park grace: the group is still built
+        assert_eq!(
+            pose(&desk),
+            Some(0.),
+            "the reopen starts closed and slides in"
+        );
     }
 
     /// B0540, a model test (`Desk::fallback_baked` mirrors `bake_panel_fallback`'s callback, which

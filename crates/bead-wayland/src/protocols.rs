@@ -363,17 +363,7 @@ impl CompositorHandler for App {
                 s.layer_motion_active,
                 s.panel_unmapped,
             ) {
-                let output = s.output_name.clone();
-                // The edge lip redraws before the tab goes with its parent.
-                self.lip_tab_detach();
-                let s = &mut self.surfaces[i];
-                s.unmap_layer();
-                s.panel_unmapped = true;
-                eprintln!(
-                    "PANEL_SURFACE_UNMAPPED output={output} close_epoch={}",
-                    self.panel.close_epoch
-                );
-                self.panel_close_settled();
+                self.unmap_closed_panel(i);
                 return;
             }
             if self

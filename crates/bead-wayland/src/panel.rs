@@ -1656,6 +1656,21 @@ impl App {
             });
         }
     }
+    /// A closed panel's surface `i` unmaps once its close motion has ended, or at once under a
+    /// shell hide, which draws none (B0540): the tab goes first, then the park grace starts.
+    pub(super) fn unmap_closed_panel(&mut self, i: usize) {
+        let output = self.surfaces[i].output_name.clone();
+        // The edge lip redraws before the tab goes with its parent.
+        self.lip_tab_detach();
+        let s = &mut self.surfaces[i];
+        s.unmap_layer();
+        s.panel_unmapped = true;
+        eprintln!(
+            "PANEL_SURFACE_UNMAPPED output={output} close_epoch={}",
+            self.panel.close_epoch
+        );
+        self.panel_close_settled();
+    }
     pub(super) fn panel_close_settled(&mut self) {
         self.panel_slide_finished(false);
         if !self.panel_parks_early()
