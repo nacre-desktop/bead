@@ -1705,7 +1705,11 @@ impl ViewSpec {
                         open: boolean(p, "open", true, source)?,
                         // Absent: the panel profile's open duration, set once the layout knows the travel.
                         auto_open: !p.contains_key("duration"),
-                        duration: f64::from(number(p, "duration", 0.2, source)?),
+                        duration: match number(p, "duration", 0.2, source)? {
+                            // B0541: a negative open would panic the presenter's reverse retarget.
+                            value if (0. ..=60.).contains(&value) => f64::from(value),
+                            _ => return Err(source.error("duration needs 0..60 seconds")),
+                        },
                         return_duration: if p.contains_key("return_duration") {
                             let value = number(p, "return_duration", 0., source)?;
                             if !(0. ..=60.).contains(&value) {

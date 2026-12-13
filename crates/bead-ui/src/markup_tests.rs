@@ -2308,6 +2308,30 @@ fn panel_return_duration_is_optional_and_bounded() {
     }
 }
 
+/// B0541: a negative open `duration` is a markup error, not a presenter panic on a reverse.
+#[test]
+fn panel_duration_is_bounded_like_return_duration() {
+    let f = fixture();
+    let mut s = session(&f);
+    for (duration, ok) in [("-0.5", false), ("60.01", false), ("0", true), ("60", true)] {
+        fs::write(
+            f.0.join("ui/main.luau"),
+            format!(
+                "local ui=require(\"bead.ui\"); return ui.Panel{{id=\"preview\",width=200,height=100,open=true,duration={duration}}}"
+            ),
+        )
+        .unwrap();
+        match s.reload() {
+            Ok(_) => assert!(ok, "duration={duration} must fail"),
+            Err(e) => assert!(
+                !ok && e.message.contains("duration needs 0..60 seconds"),
+                "duration={duration}: {}",
+                e.message
+            ),
+        }
+    }
+}
+
 #[test]
 fn panel_scale_from_is_optional_bounded_and_not_a_reveal() {
     let f = fixture();
