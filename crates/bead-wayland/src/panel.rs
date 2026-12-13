@@ -53,6 +53,16 @@ pub(super) fn baked_fallback_current(
 ) -> bool {
     started == now && target && !ready
 }
+/// A resuming panel or overlay that hears this restarts cold. B0553: an image budget refusal is
+/// no failure: the resumed source keeps its warm state and the draw asks for the image again.
+pub(super) fn rejects_resume(event: &UiEvent) -> bool {
+    match event {
+        UiEvent::Worker(packet) => packet.has_error() || packet.resume_failed(),
+        UiEvent::Fatal(_) | UiEvent::WatchError(_) => true,
+        UiEvent::ResourcesPrepared(Err(error)) => !worker::budget_refusal(error),
+        _ => false,
+    }
+}
 /// B0404: how much longer a baked fallback waits for the worker's first scene; `None` shows it now.
 fn fallback_wait(delay_ms: Option<u32>, since_open: Duration) -> Option<Duration> {
     let wait = Duration::from_millis(delay_ms?.into()).checked_sub(since_open)?;
@@ -1236,13 +1246,7 @@ impl App {
         Ok(())
     }
     pub(super) fn panel_ui(&mut self, event: UiEvent) {
-        if self.panel.resuming
-            && (matches!(&event, UiEvent::Worker(packet) if packet.has_error() || packet.resume_failed())
-                || matches!(
-                    &event,
-                    UiEvent::Fatal(_) | UiEvent::WatchError(_) | UiEvent::ResourcesPrepared(Err(_))
-                ))
-        {
+        if self.panel.resuming && rejects_resume(&event) {
             let output = self
                 .panel
                 .output
@@ -2018,6 +2022,17 @@ mod slide_finished_tests {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    /// B0553: a real failure restarts a resuming panel cold; an image budget refusal keeps it.
+    #[test]
+    fn an_image_budget_refusal_keeps_a_resuming_panel() {
+        let prepared = |error: &str| UiEvent::ResourcesPrepared(Err(error.into()));
+        let refusal = prepared("retained cache byte budget exceeded");
+        assert!(!rejects_resume(&refusal));
+        assert!(rejects_resume(&prepared("invalid image")));
+        assert!(rejects_resume(&UiEvent::Fatal("worker gone".into())));
+        assert!(!rejects_resume(&UiEvent::ResourcesPrepared(Ok(()))));
+    }
 
     #[test]
     fn app_stops_only_after_the_last_panel_lifetime_ends() {

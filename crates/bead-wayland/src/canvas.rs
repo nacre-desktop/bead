@@ -624,6 +624,7 @@ impl App {
                         eprintln!("CANVAS_ERROR {error}");
                     }
                 }
+                Err(error) if worker::budget_refusal(&error) => {} // B0553: no draw error
                 Err(error) => eprintln!("CANVAS_ERROR {error}"),
             }
             return;

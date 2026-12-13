@@ -613,16 +613,7 @@ impl App {
         self.source_transaction(event, Self::process_overlay_ui);
     }
     fn process_overlay_ui(&mut self, event: UiEvent) {
-        if self
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.resuming)
-            && (matches!(&event, UiEvent::Worker(packet) if packet.has_error() || packet.resume_failed())
-                || matches!(
-                    &event,
-                    UiEvent::Fatal(_) | UiEvent::WatchError(_) | UiEvent::ResourcesPrepared(Err(_))
-                ))
-        {
+        if self.overlay.as_ref().is_some_and(|o| o.resuming) && panel::rejects_resume(&event) {
             let Some(overlay) = self.overlay.as_mut() else {
                 return;
             };
@@ -645,6 +636,7 @@ impl App {
         if let UiEvent::ResourcesPrepared(result) = event {
             match result {
                 Ok(()) => self.overlay_draw(),
+                Err(error) if worker::budget_refusal(&error) => {} // B0553: no draw error
                 Err(error) => eprintln!("OVERLAY_DRAW_ERROR {error}"),
             }
             return;

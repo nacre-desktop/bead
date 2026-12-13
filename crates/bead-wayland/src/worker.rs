@@ -682,6 +682,10 @@ pub(crate) fn bake_fallback(
     bake(&mut cache, &mut scene, scales)?;
     Ok(scene.prepared)
 }
+/// B0545: an image a budget refused; the draw that meets it asks again, so it is no failure.
+pub(crate) fn budget_refusal(error: &str) -> bool {
+    error.contains("cache byte budget exceeded")
+}
 fn prepare_resource_job(
     job: Job,
     cache: &mut bead_render::tree::TreeCache,
@@ -694,7 +698,7 @@ fn prepare_resource_job(
                 let error = image.prepare().err().map(|error| error.to_string());
                 image.finish_request(error.clone());
                 // B0545: an image that failed for good just draws nothing; only a refusal is an error.
-                if let Some(error) = error.filter(|e| e.contains("cache byte budget exceeded")) {
+                if let Some(error) = error.filter(|e| budget_refusal(e)) {
                     result = Err(error);
                 }
             }

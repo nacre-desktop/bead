@@ -746,7 +746,7 @@ impl App {
         {
             if let Err(error) = result {
                 // B0545: a budget refusal is retried by the draw that meets it; no error to report.
-                if !error.contains("cache byte budget exceeded") {
+                if !worker::budget_refusal(error) {
                     eprintln!("UI_ERROR resource preparation: {error}");
                 }
             } else if !self.processing_panel {
