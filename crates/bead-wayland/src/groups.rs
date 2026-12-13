@@ -780,6 +780,19 @@ mod tests {
         fn close(&mut self, view: &str) {
             self.in_view(view, false, |desk| desk.close_here());
         }
+        /// `bake_panel_fallback`'s channel callback, at the top level: the bake lands by its epoch.
+        fn fallback_baked(&mut self, token: (u64, u64)) -> bool {
+            let current = std::cell::Cell::new(false);
+            let land = |desk: &mut Desk| {
+                let p = &desk.resident;
+                let now = (p.epoch, p.close_epoch);
+                current.set(crate::panel::baked_fallback_current(
+                    token, now, p.target, p.ready,
+                ));
+            };
+            self.with_epoch(token.0, land);
+            current.get()
+        }
         /// `App::set_hidden(true)`: each group a hide parks closes and is released in its slot.
         fn hide(&mut self) {
             let hides = |g: &&Group| parks_on_hide(&g.panel);
@@ -1299,6 +1312,22 @@ mod tests {
             "{heard}"
         );
         assert_eq!(desk.form_of("launcher"), Some("window"), "the window stays");
+    }
+
+    /// B0540: a group's cold open bakes its fallback on a thread; the result comes back at the top
+    /// level, where the resident is in place, and must land in that group to show.
+    #[test]
+    fn a_fallback_bake_lands_in_the_group_it_was_baked_for() {
+        let mut desk = Desk::new();
+        desk.open(POPOUT);
+        desk.open("dashboard");
+        // A cold open waits for its worker's first scene (`start_panel` clears `ready`).
+        desk.in_view("dashboard", false, |desk| desk.resident.ready = false);
+        let group = desk.panel("dashboard").unwrap();
+        let token = (group.epoch, group.close_epoch);
+        assert!(desk.fallback_baked(token), "it lands in its group");
+        desk.close("dashboard");
+        assert!(!desk.fallback_baked(token), "a closed group drops it");
     }
 
     /// B0520 (c): no slot decides the shared GL's shutdown from inside.

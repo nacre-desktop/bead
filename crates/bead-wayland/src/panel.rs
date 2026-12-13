@@ -45,7 +45,12 @@ fn should_stop_app_after_panel_release(
 }
 /// B0390: an off-main fallback bake (panel epoch, close epoch) is shown only by the open that
 /// started it, while that panel is targeted and before its worker's first scene, which wins.
-fn baked_fallback_current(started: (u64, u64), now: (u64, u64), target: bool, ready: bool) -> bool {
+pub(super) fn baked_fallback_current(
+    started: (u64, u64),
+    now: (u64, u64),
+    target: bool,
+    ready: bool,
+) -> bool {
     started == now && target && !ready
 }
 /// B0404: how much longer a baked fallback waits for the worker's first scene; `None` shows it now.
@@ -1398,8 +1403,11 @@ impl App {
         let (sender, receiver) = calloop::channel::channel();
         self.loop_handle
             .insert_source(receiver, move |event, _, app| {
+                // B0540: into the panel it was baked for (a group is never in place out here).
                 if let calloop::channel::Event::Msg(baked) = event {
-                    app.panel_fallback_baked(token, started, baked);
+                    app.with_epoch(token.0, |app| {
+                        app.panel_fallback_baked(token, started, baked)
+                    });
                 }
             })
             .map_err(|error| error.to_string())?;
