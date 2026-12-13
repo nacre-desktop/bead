@@ -970,6 +970,8 @@ impl App {
                 win.pressed = false;
                 Some(UiEvent::Release)
             }
+            PointerEventKind::Press { button: 0x111, .. } => Some(UiEvent::ContextMenu { x, y }),
+            PointerEventKind::Press { button: 0x112, .. } => Some(UiEvent::SecondaryClick { x, y }),
             PointerEventKind::Axis {
                 vertical,
                 horizontal,
