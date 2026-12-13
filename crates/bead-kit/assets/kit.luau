@@ -682,8 +682,8 @@ return function(ui, tokens)
             ui.Text{id="label",text=p.label,font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
             ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",font_size=tx.caption*4/3,height=16,color="onSurfaceVariant"}}
         local row={labels}
-        for _,child in ipairs(p) do table.insert(row,child) end
-        for k,v in pairs(out) do if type(k)~="number" then row[k]=v end end
+        -- B0541: children keep their slots (a nil one is a hole ui.Row skips), so a nil does not end the copy.
+        for k,v in out do row[type(k)=="number" and k+1 or k]=v end
         return ui.Row(row)
     end
     function kit.ToggleRow(p)

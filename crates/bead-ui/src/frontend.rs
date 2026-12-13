@@ -306,12 +306,14 @@ return function(ui, constructors, allowed, arrayMarker)
             if type(props) ~= "table" then error("node properties need a table", 2) end
             local plain = getmetatable(props) == nil
             local named = plain and table.clone(props) or {}
+            local last, count = 0, 0
             for key, value in next, props do
                 if type(key) == "string" then
                     if not allowed[key] then error("unknown " .. name .. " property " .. key, 2) end
                     if not plain then named[key] = value end
                 elseif type(key) == "number" and key > 0 and key % 1 == 0 then
                     if plain then named[key] = nil end
+                    last, count = math.max(last, key), count + 1
                 else
                     error("node properties need names or ordered children", 2)
                 end
@@ -331,12 +333,16 @@ return function(ui, constructors, allowed, arrayMarker)
             if name == "Polyline" and type(named.points) == "table" and next(named.points) == nil then
                 named.points = setmetatable({}, arrayMarker)
             end
+            -- B0541: a nil child (`cond and x or nil`) is skipped; the children after it stay, in key
+            -- order. Only a list with holes pays for a sort, never for its largest key.
             local children = setmetatable({}, arrayMarker)
-            local index, child = 1, rawget(props, 1)
-            while child ~= nil do
-                children[index] = child
-                index += 1
-                child = rawget(props, index)
+            if count == last then
+                for index = 1, last do children[index] = rawget(props, index) end
+            else
+                local keys = {}
+                for key in next, props do if type(key) == "number" then table.insert(keys, key) end end
+                table.sort(keys)
+                for index, key in keys do children[index] = rawget(props, key) end
             end
             local file, line = inspect(2, "sl")
             file = file or ""

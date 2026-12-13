@@ -1,6 +1,6 @@
 # Luau UI
 
-Folder views import `bead.ui`. Each element is a constructor taking a property table and child elements. Use stable `id` values for interactive elements and explicit sizes where the layout needs them. `width`/`height` accept numeric sizes and supported layout strings such as `"fill"`; `Text.width = "content"` opts into shaped text width plus horizontal padding. Its height behavior is unchanged, and omitted Text width keeps the existing fill default. `grow`, `shrink`, `gap`, `padding`, `align`, and `justify` control layout. Exact accepted values are validated by Bead and unsupported properties are errors.
+Folder views import `bead.ui`. Each element is a constructor taking a property table and child elements. A nil child (`cond and ui.Text{...} or nil`) is skipped and the children after it stay, in order (B0541; a nil used to end the list). Use stable `id` values for interactive elements and explicit sizes where the layout needs them. `width`/`height` accept numeric sizes and supported layout strings such as `"fill"`; `Text.width = "content"` opts into shaped text width plus horizontal padding. Its height behavior is unchanged, and omitted Text width keeps the existing fill default. `grow`, `shrink`, `gap`, `padding`, `align`, and `justify` control layout. Exact accepted values are validated by Bead and unsupported properties are errors.
 
 ## Elements
 

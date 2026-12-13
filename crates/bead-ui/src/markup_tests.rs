@@ -3974,7 +3974,7 @@ local frozen=table.freeze({id='frozen',text='Frozen'})
 local protected=setmetatable({id='protected'},{__metatable=false,__index={text='Ghost',[1]=first}})
 return ui.Panel{id='root',width=200,height=120,
  first,second,ui.Text(frozen),ui.Text(protected),
- ui.Box{id='sparse',[1]=ui.Text{id='kept',text='Kept'},[3]=ui.Text{id='ignored',text='Ignored'}}}
+ ui.Box{id='sparse',[1]=ui.Text{id='kept',text='Kept'},[3]=ui.Text{id='later',text='Later'}}}
 "#
         .to_vec(),
     )]);
@@ -3988,8 +3988,10 @@ return ui.Panel{id='root',width=200,height=120,
     assert_eq!(raw.children[2].props["text"], "Frozen");
     assert!(!raw.children[3].props.contains_key("text"));
     assert!(raw.children[3].children.is_empty());
-    assert_eq!(raw.children[4].children.len(), 1);
+    // B0541: a hole is skipped; the child after it stays.
+    assert_eq!(raw.children[4].children.len(), 2);
     assert_eq!(raw.children[4].children[0].props["id"], "kept");
+    assert_eq!(raw.children[4].children[1].props["id"], "later");
 }
 
 static CATALOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -6111,5 +6113,39 @@ fn a_bar_and_a_joined_filleted_box_paint_one_continuous_shape() {
         }
         // The concave corner is open: just outside the arc, below the bar, nothing is drawn.
         assert_eq!(px(38.5, 51.5)[3], 0, "scale {scale}");
+    }
+}
+
+/// B0541: a child table with holes costs its children, not its largest key (`[1e9]` used to loop
+/// to it, past the markup budget), and keeps them in key order.
+#[test]
+fn a_sparse_child_table_keeps_key_order_at_any_key() {
+    let f = fixture();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        "local ui=require('bead.ui')\nreturn ui.Column{id='page',width=100,height=100,[1e9]=ui.Text{id='z',text='ZZ',height=20},[5]=ui.Text{id='y',text='YY',height=20},[2]=ui.Text{id='x',text='XX',height=20}}",
+    )
+    .unwrap();
+    assert_eq!(texts(&session(&f)), ["XX", "YY", "ZZ"]);
+}
+
+/// B0541: a nil in a child list skips that child, not the rest: `{A, nil, C}` draws C, as do
+/// `kit.ConfirmButton` without a glyph (its first child is nil) and `kit.FormRow` past a nil.
+#[test]
+fn a_nil_child_is_skipped_and_later_children_stay() {
+    let f = fixture();
+    write_palette(&f);
+    fs::write(f.0.join("ui/main.luau"), r#"local ui=require("bead.ui");local kit=require("bead.kit")
+return ui.Column{id="page",width=400,height=300,
+ ui.Text{id="a",text="A",height=20},nil,ui.Text{id="c",text="CCC",height=20},
+ kit.ConfirmButton{id="confirm",width=150,height=36,label="Clear",on_activate=ui.action("select","a"),on_confirm=ui.action("select","b")},
+ kit.FormRow{id="row",label="Row",nil,ui.Text{id="tail",text="TAIL",width=40,height=20}}}"#).unwrap();
+    let s = session(&f);
+    let drawn = texts(&s);
+    for text in ["A", "CCC", "Clear", "TAIL"] {
+        assert!(
+            drawn.iter().any(|t| t == text),
+            "{text} missing from {drawn:?}"
+        );
     }
 }
