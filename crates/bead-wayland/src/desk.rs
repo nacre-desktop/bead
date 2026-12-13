@@ -688,8 +688,9 @@ mod tests {
         }
     }
 
-    /// B0540: a cold start that failed has no source to close it, so it leaves no catcher that
-    /// would swallow every press on its output, and no Strand modal; a started one stays open.
+    /// B0540, a helper test (`start_panel_with_source` calls `drop_failed_open` on any error; that
+    /// call needs a live App): a cold start that failed has no source to close it, so it leaves no
+    /// catcher that would swallow every press on its output, and no Strand modal.
     #[test]
     fn a_failed_cold_start_leaves_no_catcher() {
         let output = output();

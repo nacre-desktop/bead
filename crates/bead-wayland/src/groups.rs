@@ -180,11 +180,10 @@ pub(crate) fn hover_allowed<'a>(
 pub(crate) fn hidden_skips(hidden: bool, window: bool) -> bool {
     hidden && !window
 }
-/// B0540: a shell hide closes a docked group and releases it at once, so it parks warm. A hidden
-/// shell never draws its close motion (`hidden_skips`), and its last frame would stay on screen. A
-/// window stays open; a retiring layer goes on its own timer.
-pub(crate) fn parks_on_hide(panel: &PanelState) -> bool {
-    panel.docked() && panel.grouped()
+/// B0540: the groups a shell hide closes: docked ones, also one a Super-drag lifted (its close
+/// ends the drag). A window stays open; a retiring layer goes on its own timer.
+pub(crate) fn hides_with_shell(panel: &PanelState) -> bool {
+    panel.grouped() && !panel.windowed()
 }
 /// B0534: a host transaction for `view` is heard by its app's group in any form (a window as the
 /// docked group), and by any other panel only while it shows the view.
@@ -387,6 +386,26 @@ impl App {
             })
             .collect()
     }
+    /// B0540: a shell hide closes its groups. A hidden shell draws no close motion, so a close
+    /// settles at once as its last frame would (`closed_panel_ready_to_unmap`): the tab goes, the
+    /// layer unmaps and the park grace starts. The group parks warm once its worker has answered
+    /// the close (or at its keep-alive), as after any close.
+    pub(crate) fn hide_groups(&mut self) {
+        let groups = self.slots.iter().filter(|g| hides_with_shell(&g.panel));
+        for id in groups.filter_map(Group::id).collect::<Vec<_>>() {
+            self.in_slot(id, |app| {
+                app.close_panel();
+                if (app.surfaces.iter()).any(|s| s.companion && !s.panel_unmapped) {
+                    app.lip_tab_detach();
+                    for s in app.surfaces.iter_mut().filter(|s| s.companion) {
+                        s.unmap_layer();
+                        s.panel_unmapped = true;
+                    }
+                    app.panel_close_settled();
+                }
+            });
+        }
+    }
     /// Close the open groups whose view `keep` refuses.
     pub(crate) fn close_groups(&mut self, keep: impl Fn(&str) -> bool) {
         let ids = self.groups_where(|p| p.target && !p.name.as_deref().is_some_and(&keep));
@@ -446,6 +465,9 @@ mod tests {
         detached: bool,
         viewport: (u32, u32),
         laid_out: Vec<(u32, u32)>,
+        /// B0540: it heard a close it has not answered yet, so it is not dormant (the worker's
+        /// `pending`); `Reload` stands for its answer.
+        owes: bool,
     }
     impl SceneSource for Source {
         fn watch(
@@ -459,6 +481,8 @@ mod tests {
                 UiEvent::Restore(value) => self.store = value.to_string(),
                 UiEvent::PanelDetached(detached) => self.detached = detached,
                 UiEvent::Relayout => self.laid_out.push(self.viewport),
+                UiEvent::PanelVisibility(false) => self.owes = true,
+                UiEvent::Reload => self.owes = false,
                 _ => {}
             }
             Ok(None)
@@ -483,6 +507,9 @@ mod tests {
         }
         fn warm_retained_bytes(&self) -> Option<usize> {
             Some(1024)
+        }
+        fn dormant_ready(&self) -> bool {
+            !self.owes
         }
         fn outside_dismiss(&self) -> bool {
             !self.pinned
@@ -793,23 +820,28 @@ mod tests {
             self.with_epoch(token.0, land);
             current.get()
         }
-        /// `App::set_hidden(true)`: each group a hide parks closes and is released in its slot.
+        /// `App::hide_groups`: each group `hides_with_shell` picks closes, its worker hears the
+        /// close (`close_panel`'s `PanelVisibility(false)`), and it stays in its slot.
         fn hide(&mut self) {
-            let hides = |g: &&Group| parks_on_hide(&g.panel);
-            let ids: Vec<_> = self
-                .slots
-                .iter()
-                .filter(hides)
-                .filter_map(Group::id)
-                .collect();
-            for id in ids {
+            let groups = self.slots.iter().filter(|g| hides_with_shell(&g.panel));
+            for id in groups.filter_map(Group::id).collect::<Vec<_>>() {
                 self.swapped(id, |desk| {
-                    if desk.resident.target {
-                        desk.close_here();
-                    }
-                    desk.release_here();
+                    desk.close_here();
+                    let source = desk.resident.runtime.as_mut().unwrap();
+                    source.stage(UiEvent::PanelVisibility(false)).unwrap();
                 });
             }
+        }
+        /// The park grace `panel_close_settled` arms: a closed panel whose worker is dormant
+        /// (`warm::charge`) is released and parks; otherwise it waits for the next grace.
+        fn park_grace(&mut self, epoch: u64) {
+            self.with_epoch(epoch, |desk| {
+                let source = desk.resident.runtime.as_deref();
+                let dormant = source.is_some_and(|s| warm::charge(s, 0, 1 << 20).is_some());
+                if !desk.resident.target && dormant {
+                    desk.release_here();
+                }
+            });
         }
         /// IPC `toggle`: closes the view's own panel when it shows `view`, else opens it there.
         fn toggle(&mut self, view: &str) {
@@ -1294,28 +1326,69 @@ mod tests {
         );
     }
 
-    /// B0540: a hide releases every docked group at once, open or closing, so none keeps its last
-    /// frame mapped under a hidden shell; each parks warm and its host hears it close.
+    /// B0540, a model test (`App::hide_groups` in miniature, sharing `hides_with_shell` and the
+    /// warm gate): a hide closes every docked group at once, but each stays in its slot until its
+    /// worker has answered the close, then parks warm at the park grace. Released at the hide
+    /// itself, a worker still owing that answer is refused by the warm cache and goes cold.
     #[test]
-    fn a_shell_hide_releases_every_docked_group_and_a_window_stays() {
+    fn a_shell_hide_closes_docked_groups_and_each_parks_once_its_worker_answers() {
         let mut desk = Desk::new();
         desk.open("dashboard");
         desk.open("control");
-        desk.close("control"); // closing: its slide would never finish either
         desk.form("window", "launcher", FormStyle::Slide).unwrap();
+        let epochs = [desk.epoch("dashboard"), desk.epoch("control")];
         desk.hide();
-        assert!(desk.panel("dashboard").is_none() && desk.panel("control").is_none());
-        assert_eq!(desk.warm.stats().0, 2, "both parked warm");
+        assert!(
+            !desk.shows("dashboard") && !desk.shows("control"),
+            "both close"
+        );
         let heard = desk.heard.join(" ");
         assert!(
-            heard.ends_with(r#"PanelClosed { view: "dashboard" }"#),
+            heard.contains(r#"PanelClosed { view: "control" }"#),
             "{heard}"
         );
+        let kept =
+            |desk: &Desk| desk.panel("dashboard").is_some() && desk.panel("control").is_some();
+        assert!(kept(&desk), "neither goes cold at the hide");
+        for epoch in epochs {
+            desk.park_grace(epoch);
+        }
+        assert!(kept(&desk) && desk.warm.stats().0 == 0, "not dormant yet");
+        desk.stage("dashboard", UiEvent::Reload); // the workers answer the close
+        desk.stage("control", UiEvent::Reload);
+        for epoch in epochs {
+            desk.park_grace(epoch);
+        }
+        assert_eq!(desk.warm.stats().0, 2, "both parked warm");
+        assert!(desk.panel("dashboard").is_none() && desk.panel("control").is_none());
         assert_eq!(desk.form_of("launcher"), Some("window"), "the window stays");
+        // A group lifted mid-drag closes too (its close ends the drag); a retiring layer does not.
+        let mut panel = PanelState::empty(0, None, None);
+        for (kind, hides) in [
+            (Kind::Docked, true),
+            (Kind::Lifted, true),
+            (Kind::Window, false),
+        ] {
+            panel.pearl = Some(Info {
+                id: 1,
+                kind,
+                rect: Default::default(),
+            });
+            assert_eq!(hides_with_shell(&panel), hides, "{kind:?}");
+        }
+        for kind in [Kind::Retiring, Kind::Pearl, Kind::Guide] {
+            panel.pearl = Some(Info {
+                id: 1,
+                kind,
+                rect: Default::default(),
+            });
+            assert!(!hides_with_shell(&panel), "{kind:?}");
+        }
     }
 
-    /// B0540: a group's cold open bakes its fallback on a thread; the result comes back at the top
-    /// level, where the resident is in place, and must land in that group to show.
+    /// B0540, a model test (`Desk::fallback_baked` mirrors `bake_panel_fallback`'s callback, which
+    /// needs a live App): a group's cold open bakes its fallback on a thread; the result comes back
+    /// at the top level, where the resident is in place, and must land in that group to show.
     #[test]
     fn a_fallback_bake_lands_in_the_group_it_was_baked_for() {
         let mut desk = Desk::new();
