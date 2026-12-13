@@ -2656,6 +2656,7 @@ impl App {
         let (view, style) = (Some(entry.kind.as_str()), self.options.form_style);
         let opened = self.in_view(view, true, |app| {
             app.move_form("window", view, output.as_deref(), style)?;
+            drop(app.hold_closed(view)); // B0552: the window decides for a group a hide closed
             app.panel_ui(UiEvent::Restore(entry.initial.clone()));
             if output.as_ref() != Some(&entry.origin) {
                 app.panel.home = Some(entry.origin.clone()); // its own output, not the fallback
