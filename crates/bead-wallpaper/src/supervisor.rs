@@ -4,9 +4,12 @@
 //! a crash while a source is wanted (desired source/state replay), and abandoned after too
 //! many quick failures so a broken
 //! decoder cannot spin. The controller process never blocks on or panics because of the child.
+//! (B0542) A renderer that stops reading its stdin (stopped, or in a frozen cgroup) is killed and
+//! restarted once the pipe fills, instead of blocking the supervisor thread and its `Drop`.
 use crate::protocol::{self, Command, Event};
 use std::{
     io::{BufRead, BufReader, Write},
+    os::fd::AsRawFd,
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
@@ -257,6 +260,15 @@ impl Worker {
             self.exited();
             return;
         };
+        // Non-blocking, so a renderer that stops reading (SIGSTOP, a frozen cgroup) cannot block
+        // this thread on a full pipe: `write` treats WouldBlock as a dead child.
+        // SAFETY: F_GETFL/F_SETFL on the pipe end this process owns.
+        unsafe {
+            let flags = libc::fcntl(stdin.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(stdin.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
         self.generation += 1;
         let generation = self.generation;
         let events = self.events.clone();
@@ -296,8 +308,14 @@ impl Worker {
             return;
         };
         let line = protocol::encode(command);
-        if live.stdin.write_all(line.as_bytes()).is_err() || live.stdin.flush().is_err() {
-            // The reader thread reports the exit; nothing else to do here.
+        // Any other error is an exit, which the reader thread reports. A killed child is restarted
+        // with backoff like a crashed one.
+        if live
+            .stdin
+            .write_all(line.as_bytes())
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            let _ = live.child.kill();
         }
     }
     fn exited(&mut self) {
@@ -548,6 +566,32 @@ mod tests {
         assert!(wait(|| sup.status().pid.is_none()));
         drop(sup);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_renderer_that_stops_reading_is_restarted_instead_of_blocking_the_supervisor() {
+        // Never reads stdin, like a renderer under SIGSTOP or in a frozen cgroup.
+        let sup = Supervisor::start(
+            fast(|| {
+                let mut p = Process::new("sleep");
+                p.arg("20");
+                p
+            }),
+            |_| {},
+        );
+        // About 200 KB of commands, well past a 64 KiB pipe.
+        for _ in 0..2000 {
+            sup.send(video("/clip.mp4"));
+        }
+        assert!(wait(|| sup.status().starts >= 2), "{:?}", sup.status());
+        let (done, dropped) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(sup);
+            let _ = done.send(());
+        });
+        dropped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dropping the supervisor must not hang");
     }
 
     /// Test-only SIGKILL of a pid the supervisor itself spawned.
