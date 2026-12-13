@@ -19,8 +19,6 @@ pub(crate) const STEADY_RASTER_LIMIT: usize = 68 * bead_core::cache::MIB;
 const LIVE_RASTER_LIMIT: usize = 2 * STEADY_RASTER_LIMIT;
 /// B0318: rasters one prepare may hold uncharged after admission refused them (one 4K-class image).
 const TRANSIENT_RASTER_LIMIT: usize = 24 * bead_core::cache::MIB;
-/// The "image-bake-scratch" cap: one image's decode intermediates.
-const BAKE_SCRATCH_LIMIT: usize = 128 * bead_core::cache::MIB;
 
 fn validate_frame_rasters(items: &[Item]) -> Result<()> {
     let bytes = items
@@ -240,11 +238,30 @@ fn prepare_images(payloads: &[Arc<ImagePayload>]) -> Result<()> {
     // B0545: an image that cannot load is marked failed and draws nothing; only budget pressure
     // fails the bake (the worker frees resources and bakes again).
     payloads.iter().try_for_each(|p| match p.prepare() {
-        Err(error) if !error.to_string().contains("cache byte budget exceeded") => {
+        Err(error) if !refused(&error.to_string()) => {
             p.finish_request(Some(error.to_string()));
             Ok(())
         }
         result => result,
+    })
+}
+/// B0545: a budget refusal is only for now; any other image error is for good.
+fn refused(error: &str) -> bool {
+    error.contains("cache byte budget exceeded")
+}
+/// B0545: a reservation over its budget's whole cap can never fit, so it fails for good rather
+/// than as a refusal asked again every frame.
+fn reserve_image(
+    budget: &bead_core::cache::Budget,
+    bytes: usize,
+) -> Result<bead_core::cache::Charge> {
+    budget.reserve(bytes).map_err(|refusal| {
+        let (owner, cap) = budget.refusal(bytes);
+        if bytes > cap {
+            format!("image needs {bytes} bytes, over the whole {owner} cap").into()
+        } else {
+            refusal.into()
+        }
     })
 }
 #[cfg(test)]
@@ -299,13 +316,7 @@ impl ImagePayload {
                 .and_then(|bytes| bytes.checked_mul(2))
         }
         .ok_or("image scratch dimensions overflow")?;
-        // B0545: a decode bigger than the whole cap never fits, so it fails for good, not as a refusal.
-        if scratch_bytes > BAKE_SCRATCH_LIMIT {
-            return Err(
-                format!("decode needs {scratch_bytes} bytes, over the bake scratch cap").into(),
-            );
-        }
-        let _scratch = self.scratch_budget.reserve(scratch_bytes)?;
+        let _scratch = reserve_image(&self.scratch_budget, scratch_bytes)?;
         let mut pixels = if self.native_cover {
             crate::decode_native_image(&self.encoded.bytes)?
         } else {
@@ -330,9 +341,10 @@ impl ImagePayload {
         };
         let layout = if let Some(compact) = compact {
             debug_assert_eq!((compact.width, compact.height), (self.width, self.height));
-            let charge = self
-                .budget
-                .reserve(compact.retained_bytes() - compact.atlas.data().len())?;
+            let charge = reserve_image(
+                &self.budget,
+                compact.retained_bytes() - compact.atlas.data().len(),
+            )?;
             pixels = compact.atlas;
             Some(Arc::new(ImageLayout {
                 regions: compact.regions,
@@ -342,7 +354,7 @@ impl ImagePayload {
         } else {
             None
         };
-        let pixel_charge = self.budget.reserve(pixels.data().len())?;
+        let pixel_charge = reserve_image(&self.budget, pixels.data().len())?;
         bead_core::vprintln!(
             "PROFILE stage=image_bake_scratch reserved_bytes={scratch_bytes} retained_pixel_bytes={} key={}",
             pixels.data().len(),
@@ -373,8 +385,10 @@ impl ImagePayload {
             .is_ok()
     }
     pub fn finish_request(&self, error: Option<String>) {
-        // B0545: a failed image draws nothing, logged once per file.
-        if let (Some(error), Primitive::Image { path, .. }) = (&error, &self.primitive) {
+        // B0545: a failed image draws nothing, logged once per file (a refusal passes, unlogged).
+        if let (Some(error), Primitive::Image { path, .. }) = (&error, &self.primitive)
+            && !refused(error)
+        {
             crate::skip_file("IMAGE_SKIPPED", path, error);
         }
         if let Ok(mut failure) = self.failure.lock() {
@@ -388,15 +402,17 @@ impl ImagePayload {
     }
     /// B0545: a budget refusal is only for now. Once a frame has drawn without the image it is
     /// forgotten, so a later frame asks for the image again; any other failure stays.
+    /// True when it forgot one.
     #[cfg_attr(not(feature = "native-gl"), allow(dead_code))]
-    pub(crate) fn retry_refused(&self) {
-        if let Ok(mut failure) = self.failure.lock()
-            && failure
-                .as_ref()
-                .is_some_and(|error| error.contains("cache byte budget exceeded"))
-        {
+    pub(crate) fn retry_refused(&self) -> bool {
+        let Ok(mut failure) = self.failure.lock() else {
+            return false;
+        };
+        let refusal = failure.as_deref().is_some_and(refused);
+        if refusal {
             *failure = None;
         }
+        refusal
     }
     pub fn pending(&self) -> bool {
         self.upload.lock().map_or(true, |upload| upload.is_none())
@@ -2251,7 +2267,7 @@ impl TreeCache {
             self.resource_budget = Some(budget);
             self.bake_scratch_budget = Some(bead_core::cache::Budget::new(
                 "image-bake-scratch",
-                BAKE_SCRATCH_LIMIT,
+                128 * bead_core::cache::MIB,
             ));
         }
         if let Some(frame) = scene
@@ -2818,11 +2834,20 @@ impl TreeCache {
                     } else {
                         (pixels, origin, changed)
                     };
+                    // B0545: a file or icon slot that failed to load keeps its blank under another
+                    // key, so a later prepare tries it again (`load_image`'s caller paces that).
+                    let failed = match primitive {
+                        Primitive::Image { path, .. } => {
+                            !scene.asset_data.contains_key(path)
+                                && crate::image_failed(path).is_some()
+                        }
+                        _ => false,
+                    };
                     let raster = Arc::new(Raster {
                         _charge: charge,
                         pixels,
                         origin,
-                        key,
+                        key: if failed { !key } else { key },
                         base_key,
                         changed,
                         stretch: stretch.filter(|_| !skipped),
@@ -11378,6 +11403,45 @@ mod tests {
         let pixels = render_image(&mut TreeCache::default(), &scene);
         let alpha = |x: usize, y: usize| pixels[(y * 24 + x) * 4 + 3];
         assert_eq!([alpha(4, 4), alpha(4, 13), alpha(14, 4)], [255, 255, 0]);
+    }
+    #[test]
+    fn a_file_that_failed_to_load_shows_once_it_is_written_and_retries_are_paced() {
+        // B0545: the blank is not kept under the file's key; a prepare 2 s after the failure reads
+        // the file again, and none sooner.
+        let dir = std::env::temp_dir().join(format!("bead-b0545-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("late.png");
+        let _ = std::fs::remove_file(&path);
+        let mut scene = scene();
+        scene.asset_data.clear();
+        if let Primitive::Image { path: image, .. } = &mut scene.primitives[0] {
+            *image = path.clone();
+        }
+        let mut cache = TreeCache::default();
+        let alpha = |cache: &mut TreeCache| render_image(cache, &scene)[(4 * 24 + 4) * 4 + 3];
+        assert_eq!(alpha(&mut cache), 0);
+        let mut image = Pixmap::new(8, 8).unwrap();
+        image.fill(tiny_skia::Color::from_rgba8(20, 40, 80, 255));
+        std::fs::write(&path, image.encode_png().unwrap()).unwrap();
+        assert_eq!(alpha(&mut cache), 0, "paced: not read again yet");
+        for (known, at) in crate::skipped().iter_mut() {
+            if *known == path {
+                *at -= std::time::Duration::from_secs(3);
+            }
+        }
+        assert_eq!(alpha(&mut cache), 255);
+        assert!(crate::image_failed(&path).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn an_image_over_its_whole_budget_fails_for_good_and_a_refusal_passes() {
+        // B0545: a 2560x1440 fill at scale 2 (56 MiB) can never fit the 40 MiB view budget.
+        let budget = bead_core::cache::Budget::new("b0545-image-test", 100);
+        let held = reserve_image(&budget, 60).unwrap();
+        let later = reserve_image(&budget, 50).err().unwrap().to_string();
+        let never = reserve_image(&budget, 101).err().unwrap().to_string();
+        assert!(refused(&later) && !refused(&never), "{never}");
+        drop(held);
     }
     #[test]
     fn a_zero_opacity_image_waits_in_prefetch_and_never_holds_its_frame() {

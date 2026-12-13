@@ -1223,31 +1223,7 @@ impl App {
         match prepare_pending_images(error, source.as_mut()) {
             Ok(true) => {
                 self.surfaces[index].redraw = true;
-                if !self.surfaces[index].resources_retry_pending {
-                    self.surfaces[index].resources_retry_pending = true;
-                    let identity = self.surfaces[index].wl_surface().clone();
-                    let qh = self.qh.clone();
-                    if let Err(error) = self.loop_handle.insert_source(
-                        Timer::from_duration(Duration::from_millis(8)),
-                        move |_, _, app| {
-                            // B0518: the surface may be a slot's (a group's) that is swapped out.
-                            app.on_surface(&identity, |app| {
-                                if let Some(index) = app
-                                    .surfaces
-                                    .iter()
-                                    .position(|s| s.wl_surface() == &identity)
-                                {
-                                    app.surfaces[index].resources_retry_pending = false;
-                                    app.draw(index, &qh);
-                                }
-                            });
-                            TimeoutAction::Drop
-                        },
-                    ) {
-                        self.surfaces[index].resources_retry_pending = false;
-                        self.fail(error);
-                    }
-                }
+                self.arm_resources_retry(index, Duration::from_millis(8));
                 true
             }
             Ok(false) => false,
@@ -1255,6 +1231,38 @@ impl App {
                 self.fail(error);
                 true
             }
+        }
+    }
+    /// Draw `index` again after `delay`: once its pending images are prepared, or (B0545) to ask
+    /// again for images a budget refused. One timer at a time.
+    fn arm_resources_retry(&mut self, index: usize, delay: Duration) {
+        // B0545: in full, as the draw that found them pending or refused took the frame's damage.
+        self.surfaces[index].visual_damage = Default::default();
+        if self.surfaces[index].resources_retry_pending {
+            return;
+        }
+        self.surfaces[index].resources_retry_pending = true;
+        let identity = self.surfaces[index].wl_surface().clone();
+        let qh = self.qh.clone();
+        if let Err(error) =
+            self.loop_handle
+                .insert_source(Timer::from_duration(delay), move |_, _, app| {
+                    // B0518: the surface may be a slot's (a group's) that is swapped out.
+                    app.on_surface(&identity, |app| {
+                        if let Some(index) = app
+                            .surfaces
+                            .iter()
+                            .position(|s| s.wl_surface() == &identity)
+                        {
+                            app.surfaces[index].resources_retry_pending = false;
+                            app.draw(index, &qh);
+                        }
+                    });
+                    TimeoutAction::Drop
+                })
+        {
+            self.surfaces[index].resources_retry_pending = false;
+            self.fail(error);
         }
     }
     #[cfg(feature = "native-gl")]
@@ -4546,6 +4554,17 @@ impl App {
                 });
                 TimeoutAction::Drop
             });
+        }
+        let refusal_retry = if companion {
+            self.panel
+                .companion
+                .as_mut()
+                .and_then(|(_, r, _)| r.take_refusal_retry())
+        } else {
+            self.renderer.take_refusal_retry()
+        };
+        if let Some(delay) = refusal_retry {
+            self.arm_resources_retry(index, delay);
         }
         let arm_transient = if companion {
             self.panel

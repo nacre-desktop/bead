@@ -1355,6 +1355,11 @@ pub trait Renderer {
     fn take_texture_peak(&mut self) -> usize {
         0
     }
+    /// B0545: after a draw that left out an image a budget refused, how long to wait before the
+    /// draw that asks for it again (backing off while refusals last); None otherwise.
+    fn take_refusal_retry(&mut self) -> Option<std::time::Duration> {
+        None
+    }
 
     /// Per-surface presentation hint, not global activity on another surface.
     fn presentation_motion(&mut self, _active: bool) {}
@@ -1513,19 +1518,39 @@ fn skip_font_file(path: &std::path::Path, error: &std::io::Error) {
     };
     skip_file("FONT_FILE_SKIPPED", path, reason);
 }
-/// One `<marker> file=<name> reason=<why>` line per skipped path: a font (B0344) or an image that
-/// cannot be read or decoded, which draws nothing (B0545).
+/// Skipped paths and when each last failed: a font (B0344) or an image that cannot be read or
+/// decoded, which draws nothing (B0545).
+static SKIPPED: std::sync::Mutex<Vec<(std::path::PathBuf, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+fn skipped() -> std::sync::MutexGuard<'static, Vec<(std::path::PathBuf, std::time::Instant)>> {
+    SKIPPED.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+/// One `<marker> file=<name> reason=<why>` line per skipped path.
 pub(crate) fn skip_file(marker: &str, path: &std::path::Path, reason: &str) {
-    static SEEN: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
-    if seen.len() >= 64 || seen.iter().any(|known| known == path) {
+    let mut seen = skipped();
+    if let Some((_, at)) = seen.iter_mut().find(|(known, _)| known == path) {
+        *at = std::time::Instant::now();
         return;
     }
-    seen.push(path.to_path_buf());
+    // shortcut: past 64 paths a failure is neither logged nor timed (its blank stays until its key
+    // changes); raise the cap if a host ever has that many broken images.
+    if seen.len() >= 64 {
+        return;
+    }
+    seen.push((path.to_path_buf(), std::time::Instant::now()));
     eprintln!(
         "{marker} file={} reason={reason}",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
+}
+/// B0545: a file or icon slot that failed to load is tried again at most this often.
+const IMAGE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+/// B0545: when the image at `path` last failed, while its last try failed.
+pub(crate) fn image_failed(path: &std::path::Path) -> Option<std::time::Instant> {
+    skipped()
+        .iter()
+        .find(|(known, _)| known == path)
+        .map(|(_, at)| *at)
 }
 fn scene_fonts(scene: &Scene) -> Result<SharedFontSystem> {
     let fresh =
@@ -2127,19 +2152,25 @@ impl Renderer for CpuRenderer {
                     tint,
                     ..
                 } => {
-                    let pix = match load_image(
-                        path,
-                        *rect,
-                        scale,
-                        scene.asset_data.get(path).map(|data| data.as_ref()),
-                        *fit,
-                        *tint,
-                    ) {
-                        Ok(pix) => pix,
+                    let snapshot = scene.asset_data.get(path).map(|data| data.as_ref());
+                    // B0545: a file or icon slot that failed is tried again at most every 2 s.
+                    let failed = snapshot.is_none().then(|| image_failed(path)).flatten();
+                    let attempt = failed
+                        .is_none_or(|at| at.elapsed() >= IMAGE_RETRY)
+                        .then(|| load_image(path, *rect, scale, snapshot, *fit, *tint));
+                    let pix = match attempt {
+                        Some(Ok(pix)) => {
+                            if failed.is_some() {
+                                skipped().retain(|(known, _)| known != path);
+                            }
+                            pix
+                        }
                         // B0545: an image that cannot be read or decoded (a missing file, an
                         // unfilled icon slot) draws nothing; it never fails the view.
-                        Err(error) => {
-                            skip_file("IMAGE_SKIPPED", path, &error.to_string());
+                        attempt => {
+                            if let Some(Err(error)) = attempt {
+                                skip_file("IMAGE_SKIPPED", path, &error.to_string());
+                            }
                             Pixmap::new(1, 1).ok_or("skipped image placeholder")?
                         }
                     };

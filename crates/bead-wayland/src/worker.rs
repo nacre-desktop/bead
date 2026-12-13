@@ -693,7 +693,8 @@ fn prepare_resource_job(
             for image in images {
                 let error = image.prepare().err().map(|error| error.to_string());
                 image.finish_request(error.clone());
-                if let Some(error) = error {
+                // B0545: an image that failed for good just draws nothing; only a refusal is an error.
+                if let Some(error) = error.filter(|e| e.contains("cache byte budget exceeded")) {
                     result = Err(error);
                 }
             }
