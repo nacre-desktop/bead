@@ -2928,8 +2928,9 @@ mod texture_budget_tests {
     }
     #[test]
     fn an_image_that_fails_to_load_draws_nothing_and_never_holds_the_frame() {
-        // B0545: a corrupt PNG, a 6000x4000 photo (its decode scratch is over the cap) and an
-        // image whose request a full budget refused, beside an SVG that loads.
+        // B0545: a corrupt PNG, a 6000x4000 photo drawn 6000x6000 (B0551: its 144 MB target is
+        // over the scratch cap) and an image whose request a full budget refused, beside an SVG
+        // that loads.
         use image::ImageEncoder;
         let mut photo = Vec::new();
         image::codecs::png::PngEncoder::new(&mut photo)
@@ -2952,9 +2953,14 @@ mod texture_budget_tests {
             scene
                 .asset_data
                 .insert(name.into(), std::sync::Arc::from(bytes));
+            let (w, h) = if name == "photo.png" {
+                (6000., 6000.)
+            } else {
+                (300., 200.)
+            };
             scene.primitives.push(crate::Primitive::Image {
                 opacity: 1.,
-                rect: crate::Rect::new(0., 200. * index as f32, 300., 200.),
+                rect: crate::Rect::new(0., 200. * index as f32, w, h),
                 path: name.into(),
                 blur: 0.,
                 fit: crate::ImageFit::Fill,
@@ -2995,6 +3001,81 @@ mod texture_budget_tests {
         assert_eq!(forgot, [false, false, false, true]);
         let again = pending_images(&frame, &images);
         assert!(again.len() == 1 && std::sync::Arc::ptr_eq(&again[0], &asked[3]));
+    }
+    #[test]
+    fn a_large_photo_uploads_at_its_drawn_size_with_the_cpu_rasters_pixels() {
+        // B0551: 6000x4000 photos, a PNG drawn Fill and a JPEG drawn Cover, at scale 1.5. Their
+        // decode scratch was over the 128 MiB cap; now each payload is its rect x scale with the
+        // CPU raster's pixels (tolerance 0: both take `load_image`), and uploads.
+        use image::ImageEncoder;
+        // Horizontal gradients, one row repeated (cheap in a debug build).
+        let row: Vec<u8> = (0..6000u32).map(|x| (x / 24) as u8).collect();
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&row.repeat(4000), 6000, 4000, image::ExtendedColorType::L8)
+            .unwrap();
+        let row: Vec<u8> = row.iter().flat_map(|&v| [v, 255 - v, v / 2]).collect();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .write_image(
+                &row.repeat(4000),
+                6000,
+                4000,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        let mut scene = Scene::empty(300., 500.);
+        for (name, bytes, fit, y, h) in [
+            ("photo.png", png, crate::ImageFit::Fill, 0., 200.),
+            ("photo.jpg", jpeg, crate::ImageFit::Cover, 200., 300.),
+        ] {
+            scene
+                .asset_data
+                .insert(name.into(), std::sync::Arc::from(bytes));
+            scene.primitives.push(crate::Primitive::Image {
+                opacity: 1.,
+                rect: crate::Rect::new(0., y, 300., h),
+                path: name.into(),
+                blur: 0.,
+                fit,
+                clip_polygon: None,
+                bake_size: None,
+                radius: 0.,
+                tint: None,
+            });
+        }
+        let mut cache = crate::tree::TreeCache::default()
+            .with_image_policy(crate::tree::ImagePolicy::DeferredUpload);
+        cache.prepare(&scene, 1.5).unwrap();
+        let frame = cache.frame.clone().unwrap();
+        let mut cpu = crate::tree::TreeCache::default();
+        cpu.prepare(&scene, 1.5).unwrap();
+        let items = &cpu.frame.as_ref().unwrap().items;
+        let rasters: Vec<_> = items
+            .iter()
+            .filter_map(|item| item.raster.clone())
+            .collect();
+        let asked = pending_images(&frame, &BTreeMap::new());
+        assert_eq!((asked.len(), rasters.len()), (2, 2));
+        for ((payload, raster), size) in asked.iter().zip(&rasters).zip([(450, 300), (450, 450)]) {
+            payload.finish_request(payload.prepare().err().map(|error| error.to_string()));
+            assert_eq!(payload.failure(), None);
+            assert_eq!((payload.width, payload.height), size);
+            let upload = payload.upload.lock().unwrap();
+            let pixels = &upload.as_ref().unwrap().pixels;
+            assert_eq!((pixels.width(), pixels.height()), size);
+            assert!(
+                pixels.data() == raster.pixels.data(),
+                "the CPU raster's pixels"
+            );
+        }
+        let mut images = BTreeMap::new();
+        let mut canvas = femtovg::Canvas::new(femtovg::renderer::Void).unwrap();
+        let budget = Budget::new("native-gl-images-b0551", 64 * MIB);
+        upload_textures(&mut images, &mut canvas, &budget, &mut 0, 1, &frame).unwrap();
+        let mut sizes: Vec<_> = images.values().map(|t| (t.width, t.height)).collect();
+        sizes.sort();
+        assert_eq!(sizes, [(450, 300), (450, 450)]);
     }
 }
 

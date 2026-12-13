@@ -17,6 +17,8 @@ use tiny_skia::{
 // The 136 MiB per-owner overlap cap leaves the independent process-wide cap unchanged.
 pub(crate) const STEADY_RASTER_LIMIT: usize = 68 * bead_core::cache::MIB;
 const LIVE_RASTER_LIMIT: usize = 2 * STEADY_RASTER_LIMIT;
+/// B0551: GL's usual MAX_TEXTURE_SIZE (16384), less the pixel `dimensions` may round up.
+const MAX_TEXTURE_SIDE: f32 = 16383.;
 /// B0318: rasters one prepare may hold uncharged after admission refused them (one 4K-class image).
 const TRANSIENT_RASTER_LIMIT: usize = 24 * bead_core::cache::MIB;
 
@@ -295,27 +297,35 @@ impl ImagePayload {
             .checked_mul(self.height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or("image upload dimensions overflow")?;
+        // B0551: beside the target: resvg's canvas, or the encoded copy a JPEG decoder keeps and the
+        // source as RGBA (8-bit RGB grows in place; another decode stays beside its RGBA copy).
+        // shortcut: a progressive JPEG's ~3 bytes/px of coefficients are uncounted.
         let source_bytes = if path.extension().is_some_and(|e| e == "svg") {
-            0
+            decoded_bytes
         } else {
-            let (w, h) = image::ImageReader::new(std::io::Cursor::new(self.encoded.bytes.as_ref()))
-                .with_guessed_format()?
-                .into_dimensions()?;
+            let decoder =
+                image::ImageReader::new(std::io::Cursor::new(self.encoded.bytes.as_ref()))
+                    .with_guessed_format()?
+                    .into_decoder()?;
+            let color = image::ImageDecoder::color_type(&decoder);
+            let rgba = matches!(color, image::ColorType::Rgb8 | image::ColorType::Rgba8);
+            let per_pixel = 4 + if rgba {
+                0
+            } else {
+                usize::from(color.bytes_per_pixel())
+            };
+            let (w, h) = image::ImageDecoder::dimensions(&decoder);
             (w as usize)
                 .checked_mul(h as usize)
-                .and_then(|pixels| pixels.checked_mul(4))
+                .and_then(|pixels| pixels.checked_mul(per_pixel))
+                .and_then(|bytes| bytes.checked_add(self.encoded.bytes.len()))
                 .ok_or("image source dimensions overflow")?
         };
         // Resvg's full target and decoder/source intermediates are temporary;
         // retain only the final upload representation against the view ceiling.
-        let scratch_bytes = if self.native_cover {
-            decoded_bytes.checked_mul(2)
-        } else {
-            decoded_bytes
-                .checked_add(source_bytes)
-                .and_then(|bytes| bytes.checked_mul(2))
-        }
-        .ok_or("image scratch dimensions overflow")?;
+        let scratch_bytes = decoded_bytes
+            .checked_add(source_bytes)
+            .ok_or("image scratch dimensions overflow")?;
         let _scratch = reserve_image(&self.scratch_budget, scratch_bytes)?;
         let mut pixels = if self.native_cover {
             crate::decode_native_image(&self.encoded.bytes)?
@@ -2500,13 +2510,19 @@ impl TreeCache {
                             crate::read_asset(path).map(Arc::from).ok()
                         })
                     {
+                        let svg = path.extension().is_some_and(|e| e == "svg");
                         // The native decode skips `load_image`, so a tinted image never takes it.
                         let native_cover = *fit == crate::ImageFit::Cover
                             && clip_polygon.is_none()
                             && *radius == 0.
                             && tint.is_none()
-                            && !path.extension().is_some_and(|e| e == "svg");
-                        let target = crate::dimensions(rect(source), scale);
+                            && !svg;
+                        // B0551: a raster payload's sides stay within GL's usual MAX_TEXTURE_SIZE;
+                        // the draw stretches it to its rect (an SVG's compact layout draws 1:1).
+                        let (r, side) =
+                            (rect(source), if svg { f32::MAX } else { MAX_TEXTURE_SIDE });
+                        let scale = scale.min(side / r.w.max(r.h));
+                        let target = crate::dimensions(r, scale);
                         // B0545: a header that does not decode is no native cover; its bake fails
                         // and it draws nothing.
                         let native = native_cover
@@ -2521,6 +2537,7 @@ impl TreeCache {
                             .filter(|(w, h)| {
                                 u64::from(*w) * u64::from(*h)
                                     <= u64::from(target.0) * u64::from(target.1)
+                                    && (*w).max(*h) as f32 <= MAX_TEXTURE_SIDE
                             });
                         let native_cover = native.is_some();
                         let (width, height) = native.unwrap_or(target);

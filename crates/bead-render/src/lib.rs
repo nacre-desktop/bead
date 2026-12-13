@@ -3094,9 +3094,13 @@ fn decode_untinted(path: &Path, bytes: &[u8], w: u32, h: u32, fit: ImageFit) -> 
         return svg_pixmap(bytes, w, h).map(std::sync::Arc::unwrap_or_clone);
     }
     let mut raw = {
-        let decoded = image::load_from_memory(bytes)?;
+        let mut decoded = image::load_from_memory(bytes)?;
         match fit {
             ImageFit::Fill => {
+                // B0551: a 16-bit or float image resamples from its 8-bit RGBA copy.
+                if decoded.as_flat_samples_u8().is_none() {
+                    decoded = decoded.into_rgba8().into();
+                }
                 // Large raster icons (256-512 px) shrunk to ~50 px cost tens of milliseconds with
                 // Lanczos3; a two-lobe cubic is visually equivalent at that reduction.
                 let filter = if decoded.width() >= 2 * w || decoded.height() >= 2 * h {
@@ -3104,9 +3108,26 @@ fn decode_untinted(path: &Path, bytes: &[u8], w: u32, h: u32, fit: ImageFit) -> 
                 } else {
                     image::imageops::FilterType::Lanczos3
                 };
-                decoded.resize_exact(w, h, filter).into_rgba8()
+                resample(&decoded, (w, h), filter)
             }
-            ImageFit::Cover => decoded.into_rgba8(),
+            // B0551: a JPEG's RGB grows to RGBA in place (glibc remaps a large one), not copied.
+            ImageFit::Cover => match decoded {
+                image::DynamicImage::ImageRgb8(rgb) => {
+                    let (width, height) = rgb.dimensions();
+                    let mut data = rgb.into_raw();
+                    let pixels = data.len() / 3;
+                    data.resize(pixels * 4, 255);
+                    for i in (0..pixels).rev() {
+                        let (from, to) = (i * 3, i * 4);
+                        data[to + 3] = 255;
+                        data[to + 2] = data[from + 2];
+                        data[to + 1] = data[from + 1];
+                        data[to] = data[from];
+                    }
+                    image::RgbaImage::from_raw(width, height, data).ok_or("image allocation")?
+                }
+                decoded => decoded.into_rgba8(),
+            },
         }
     };
     for pixel in raw.as_mut().as_chunks_mut::<4>().0 {
@@ -3141,6 +3162,97 @@ fn decode_untinted(path: &Path, bytes: &[u8], w: u32, h: u32, fit: ImageFit) -> 
         None,
     );
     Ok(target)
+}
+/// B0551: `image`'s resize_exact one target row at a time: its kernels, weights, vertical-first
+/// order and rounding, so the same pixels to the bit, with one f32 source row where `resize_exact`
+/// held source width x target height of them (104 MB for 6000x4000 drawn at 1920x1080).
+fn resample(
+    source: &image::DynamicImage,
+    (w, h): (u32, u32),
+    filter: image::imageops::FilterType,
+) -> image::RgbaImage {
+    // `image`'s cubic spline at B = 0, C = 0.5, and its Lanczos3.
+    fn catmull_rom(x: f32) -> f32 {
+        let a = x.abs();
+        let k = if a < 1. {
+            9. * a.powi(3) - 15. * a.powi(2) + 6.
+        } else if a < 2. {
+            -3. * a.powi(3) + 15. * a.powi(2) - 24. * a + 12.
+        } else {
+            0.
+        };
+        k / 6.
+    }
+    fn lanczos3(x: f32) -> f32 {
+        let sinc = |t: f32| {
+            let a = t * std::f32::consts::PI;
+            if t == 0. { 1. } else { a.sin() / a }
+        };
+        if x.abs() < 3. {
+            sinc(x) * sinc(x / 3.)
+        } else {
+            0.
+        }
+    }
+    let (kernel, support): (fn(f32) -> f32, f32) =
+        if filter == image::imageops::FilterType::CatmullRom {
+            (catmull_rom, 2.)
+        } else {
+            (lanczos3, 3.)
+        };
+    // Along one axis: each target pixel's first source pixel and its normalised weights.
+    let taps = |len: u32, n: u32| -> Vec<(usize, Vec<f32>)> {
+        let ratio = len as f32 / n as f32;
+        let sratio = ratio.max(1.);
+        (0..n)
+            .map(|i| {
+                let centre = (i as f32 + 0.5) * ratio;
+                let left =
+                    ((centre - support * sratio).floor() as i64).clamp(0, i64::from(len) - 1);
+                let right =
+                    ((centre + support * sratio).ceil() as i64).clamp(left + 1, i64::from(len));
+                let weights: Vec<f32> = (left..right)
+                    .map(|s| kernel((s as f32 - (centre - 0.5)) / sratio))
+                    .collect();
+                let sum = weights.iter().fold(0., |sum, w| sum + w);
+                (left as usize, weights.iter().map(|w| w / sum).collect())
+            })
+            .collect()
+    };
+    let (cols, rows) = (taps(source.width(), w), taps(source.height(), h));
+    let c = usize::from(source.color().channel_count());
+    let mut row = vec![0f32; source.width() as usize * c];
+    let mut out = image::RgbaImage::new(w, h);
+    for ((top, weights), target) in rows.iter().zip(out.rows_mut()) {
+        row.fill(0.);
+        for (y, &weight) in (*top..).zip(weights) {
+            let line = &source.as_bytes()[y * row.len()..];
+            // Index loops: these run per source byte, and a debug build calls each iterator step.
+            let mut i = 0;
+            while i < row.len() {
+                row[i] += line[i] as f32 * weight;
+                i += 1;
+            }
+        }
+        for ((left, weights), pixel) in cols.iter().zip(target) {
+            let mut sum = [0f32; 4];
+            for (x, &weight) in (*left..).zip(weights) {
+                let mut k = 0;
+                while k < c {
+                    sum[k] += row[x * c + k] * weight;
+                    k += 1;
+                }
+            }
+            let [a, b, d, e] = sum.map(|v| v.clamp(0., 255.).round() as u8);
+            pixel.0 = match c {
+                1 => [a, a, a, 255],
+                2 => [a, a, a, b],
+                3 => [a, b, d, 255],
+                _ => [a, b, d, e],
+            };
+        }
+    }
+    out
 }
 
 fn decode_native_image(bytes: &[u8]) -> Result<Pixmap> {
@@ -3935,6 +4047,35 @@ mod tests {
         .collect::<Vec<_>>();
         assert_eq!((actual.width(), actual.height()), (2, 2));
         assert_eq!(actual.data(), expected);
+    }
+    #[test]
+    fn a_row_resample_is_images_resize_to_the_bit() {
+        // B0551: Fill's `resample` against `image`'s own resize, for each 8-bit layout and both
+        // filters Fill takes, down and up.
+        use image::imageops::FilterType::{CatmullRom, Lanczos3};
+        let source = image::RgbaImage::from_fn(61, 37, |x, y| {
+            let shade = |a: u32, b: u32| (x * a + y * b) as u8;
+            image::Rgba([
+                shade(37, 11),
+                shade(5, 53),
+                shade(y, 0),
+                shade(3, 7) / 2 + 100,
+            ])
+        });
+        let source = image::DynamicImage::from(source);
+        let sources: [image::DynamicImage; 4] = [
+            source.to_luma8().into(),
+            source.to_luma_alpha8().into(),
+            source.to_rgb8().into(),
+            source,
+        ];
+        for source in &sources {
+            for (w, h, filter) in [(13, 7, CatmullRom), (40, 30, Lanczos3), (90, 50, Lanczos3)] {
+                let rows = resample(source, (w, h), filter);
+                let image = source.resize_exact(w, h, filter).into_rgba8();
+                assert!(rows == image, "{:?} {w}x{h}", source.color());
+            }
+        }
     }
     #[test]
     fn polygon_image_mask_clears_pixels_outside_hexagon() {
