@@ -41,6 +41,8 @@ impl App {
     fn rebuild_surfaces(&mut self) {
         // The resident's catcher record goes with its surfaces (a hidden shell has no catcher).
         drop(self.panel.dismiss.take());
+        // B0540: the lip tab's parent, the panel surface, goes here; a stale tab blocks the next.
+        self.lip_tab_detach();
         self.surfaces.clear();
         // Edge surfaces are recreated after the bars: later surfaces stack above earlier
         // ones in a layer, and a lip must sit above the bar's frame tiles.
