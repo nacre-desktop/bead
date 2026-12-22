@@ -564,7 +564,11 @@ impl Script {
             return Err(self.error("actions cannot create or remove durable stores"));
         }
         for (id, value) in &changes {
-            if id.starts_with("bead.") && !same_after_lua(stores.get(id), value) {
+            // B0572: `bead.reveal` is the one `bead.` store an action may write.
+            if id.starts_with("bead.")
+                && id != "bead.reveal"
+                && !same_after_lua(stores.get(id), value)
+            {
                 return Err(self.error(format!("{id} is Rust-owned and read-only to actions")));
             }
         }

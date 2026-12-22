@@ -6367,3 +6367,33 @@ fn a_view_cannot_declare_the_reserved_reveal_store() {
         error.message
     );
 }
+
+#[test]
+fn an_action_may_write_bead_reveal_and_it_scrolls_like_a_host_write() {
+    // B0572: `row` sits at 230..260 of a 90 px viewport; the button is outside the Scroll.
+    let f = markup_fixture(
+        r#"ui.Panel{id="view",width=220,height=150,
+ ui.Button{id="go",text="g",width=100,height=30,shrink=0,on_activate=ui.action("select","a")},
+ ui.Scroll{id="list",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Column{width=200,shrink=0,
+   ui.Box{id="pad",width=180,height=230,shrink=0},
+   ui.Box{id="row",width=180,height=30,shrink=0},
+   ui.Box{id="tail",width=180,height=100,shrink=0}}}}"#,
+    );
+    fs::write(
+        f.0.join("ui/behavior.luau"),
+        r#"return {stores={query="ab",scroll=0,inner=0,selected=""},actions={select=function(s) s["bead.reveal"]="view.list.row" end},computed={}}"#,
+    )
+    .unwrap();
+    let mut s = session(&f);
+    let scene = s.focus_id("view.go").unwrap().unwrap();
+    s.commit(scene);
+    let scene = s.activate_focused().unwrap().unwrap();
+    s.commit(scene);
+    ease_for(&mut s, 1.);
+    assert_eq!(s.stores.get("scroll"), Some(&Value::Number(170.)));
+    assert_eq!(
+        s.stores.get("bead.reveal"),
+        Some(&Value::Text(String::new()))
+    );
+}
