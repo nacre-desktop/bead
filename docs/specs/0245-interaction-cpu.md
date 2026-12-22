@@ -494,6 +494,10 @@ already band-only (`clip_difference`, `grown_band`).
   longer rasterises it into a scratch and draws it through the strip mask; a slide body's
   growing-edge polylines were painted in every one of a frame's 4-6 pieces. Test:
   `a_damage_piece_away_from_a_polyline_paints_only_its_fill`. Bench: pending (Phase B).
+- B0559: `paint_items` makes its strip mask (surface width × damage height, zeroed) only for the
+  first item that draws through it (an arc, a polyline, a fill painted on the whole canvas), not on
+  every call: a direct fill needs none and a fill's repair has its own scratch mask, so a slide's
+  fill-only pieces no longer allocate it. Same test (`strip_masks`). Bench: pending (Phase B).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

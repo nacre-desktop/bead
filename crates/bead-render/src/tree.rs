@@ -3224,6 +3224,9 @@ struct RepairScratch {
     old_guard: bool,
     #[cfg(test)]
     obtained: u64,
+    /// B0559: the `paint_items` calls that made a strip mask.
+    #[cfg(test)]
+    strip_masks: u32,
 }
 impl RepairScratch {
     const CAP: usize = 16 * bead_core::cache::MIB;
@@ -3610,7 +3613,7 @@ fn paint_items(
     }
     let begin = damage.y as usize * width as usize * 4;
     let end = (damage.y + damage.h) as usize * width as usize * 4;
-    let mut mask = Mask::new(width, damage.h).ok_or("damage mask")?;
+    let mut mask = None;
     let mut mask_clip = None;
     let mut painted = false;
     for (index, item) in items.iter().enumerate().skip(start.unwrap_or(0)) {
@@ -3765,8 +3768,19 @@ fn paint_items(
             continue;
         }
         // Rasters are blended into their clip rectangle directly; only drawn primitives use the mask.
-        let mask_needed = item.raster.is_none();
+        // B0559: and of those only arcs, polylines and a fill painted on the whole canvas (a fill's
+        // repair has its own scratch mask, a graph its clip): the mask is made for the first one.
+        let mask_needed = match item.primitive {
+            _ if item.raster.is_some() => false,
+            Primitive::Rounded { .. } => damage == Damage::full(width, height),
+            Primitive::Graph { .. } => false,
+            _ => true,
+        };
         if mask_needed && mask_clip != Some(clip) {
+            let mask = match &mut mask {
+                Some(mask) => mask,
+                none => none.insert(Mask::new(width, damage.h).ok_or("damage mask")?),
+            };
             if let Some(previous) = mask_clip {
                 for y in previous.y..previous.y + previous.h {
                     let i = ((y - damage.y) * width + previous.x) as usize;
@@ -3856,7 +3870,7 @@ fn paint_items(
                         scratch.as_ref(),
                         &PixmapPaint::default(),
                         Transform::identity(),
-                        mask_needed.then_some(&mask),
+                        mask.as_ref(),
                     );
                 } else {
                     // B0318: over the scratch cap, stroke straight into the masked strip.
@@ -3867,7 +3881,7 @@ fn paint_items(
                         &paint,
                         &stroke,
                         transform,
-                        mask_needed.then_some(&mask),
+                        mask.as_ref(),
                     );
                 }
                 painted = true;
@@ -3950,13 +3964,13 @@ fn paint_items(
                         scratch.as_ref(),
                         &PixmapPaint::default(),
                         Transform::identity(),
-                        mask_needed.then_some(&mask),
+                        mask.as_ref(),
                     );
                 } else {
                     // B0318: over the scratch cap, paint straight into the masked strip.
                     let transform = Transform::from_scale(scale, scale)
                         .post_translate(offset.0 * scale, offset.1 * scale - damage.y as f32);
-                    let over = mask_needed.then_some(&mask);
+                    let over = mask.as_ref();
                     draw_polyline(&mut strip, vector, *round_caps, transform, over);
                 }
                 painted = true;
@@ -3982,7 +3996,7 @@ fn paint_items(
                     &color,
                     FillRule::Winding,
                     transform,
-                    mask_needed.then_some(&mask),
+                    mask.as_ref(),
                 );
                 if let Some((rgba, line)) = border {
                     color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
@@ -3994,7 +4008,7 @@ fn paint_items(
                             ..Stroke::default()
                         },
                         transform,
-                        mask_needed.then_some(&mask),
+                        mask.as_ref(),
                     );
                 }
             } else {
@@ -4112,10 +4126,7 @@ fn paint_items(
                             // reusable RGBA scratch and strip mask, then paint directly into
                             // SHM with a charged full-canvas mask so tiny-skia sees the full
                             // curve while writes remain restricted to this clip.
-                            drop(std::mem::replace(
-                                &mut mask,
-                                Mask::new(1, 1).ok_or("repair mask placeholder")?,
-                            ));
+                            mask = None;
                             repair_scratch.release();
                             let full_mask_bytes = (width as usize)
                                 .checked_mul(height as usize)
@@ -4156,13 +4167,16 @@ fn paint_items(
                             }
                             drop(full_mask);
                             drop(mask_charge);
-                            mask = Mask::new(width, damage.h).ok_or("restored damage mask")?;
                             mask_clip = None;
                         }
                     }
                 }
             }
         }
+    }
+    #[cfg(test)]
+    {
+        repair_scratch.strip_masks += u32::from(mask.is_some());
     }
     let _format_profile = bead_core::profile::Span::new("paint_format");
     if format == PixelFormat::Bgra {
@@ -13319,7 +13333,8 @@ mod tests {
     }
 
     /// B0559: a damage piece away from a polyline (over an opaque fill) paints only the fill: the
-    /// polyline is not rasterised for it. The two pieces equal one compose of their union.
+    /// polyline is not rasterised for it, and no strip mask is made. The two pieces equal one
+    /// compose of their union.
     #[test]
     fn a_damage_piece_away_from_a_polyline_paints_only_its_fill() {
         let item = |primitive| Item {
@@ -13368,6 +13383,7 @@ mod tests {
             "the polyline's scratch: {drawn} px, then {}",
             scratch.obtained
         );
+        assert_eq!(scratch.strip_masks, 1, "the polyline's piece only");
     }
     #[test]
     fn translated_fractional_scale_polyline_matches_retained_pixels_inside_damage_clip() {
