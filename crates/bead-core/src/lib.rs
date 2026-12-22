@@ -48,6 +48,27 @@ pub enum Value {
     Text(String),
     List(std::sync::Arc<Vec<serde_json::Value>>),
 }
+/// Whether `items` serialises to at most `cap` bytes: counted through a sink that stops at the cap.
+fn json_len_within(items: &[serde_json::Value], cap: usize) -> bool {
+    #[cfg(test)]
+    SIZED.with(|n| n.set(n.get() + 1));
+    struct Count(usize, usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            if self.0 > self.1 {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Count(0, cap), items).is_ok()
+}
+#[cfg(test)]
+thread_local!(static SIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 impl Value {
     /// Immutable list payloads are shared across candidate/store snapshots.
     pub fn list(items: Vec<serde_json::Value>) -> Self {
@@ -64,7 +85,7 @@ impl Value {
             Self::List(items) => {
                 items.len() <= 2048
                     && items.iter().all(|item| item.is_object())
-                    && serde_json::to_vec(items).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+                    && json_len_within(items, 1024 * 1024)
             }
             _ => true,
         }
@@ -143,19 +164,21 @@ impl Stores {
     }
     /// A batch either succeeds in full or leaves all values/revisions unchanged.
     pub fn commit(&mut self, changes: BTreeMap<String, Value>) -> Result<bool, String> {
-        for (id, value) in &changes {
+        // Unchanged values are already valid: drop them first so a big list is never re-sized.
+        let mut changed = Vec::new();
+        for (id, value) in changes {
             let current = self
                 .values
-                .get(id)
+                .get(id.as_str())
                 .ok_or_else(|| format!("unknown state {id}"))?;
-            if !current.same_type(value) || !value.valid() {
+            if current == &value {
+                continue;
+            }
+            if !current.same_type(&value) || !value.valid() {
                 return Err(format!("invalid value/type for {id}"));
             }
+            changed.push((id, value));
         }
-        let changed: Vec<_> = changes
-            .into_iter()
-            .filter(|(id, value)| self.values.get(id) != Some(value))
-            .collect();
         if changed.is_empty() {
             return Ok(false);
         }
@@ -227,6 +250,28 @@ mod tests {
             serde_json::to_value(candidate.get("rows").unwrap()).unwrap(),
             serde_json::json!([{"id":"a","name":"New"}])
         );
+    }
+    #[test]
+    fn commit_sizes_only_changed_lists_and_still_rejects_oversize() {
+        let rows = |n: usize, pad: usize| {
+            Value::list((0..n).map(|i| serde_json::json!({"id": i, "p": "x".repeat(pad)})).collect())
+        };
+        let mut stores = Stores::default()
+            .reconcile(&BTreeMap::from([
+                ("rows".into(), rows(1000, 1)),
+                ("n".into(), Value::Number(0.)),
+            ]))
+            .unwrap();
+        SIZED.with(|c| c.set(0));
+        let same = BTreeMap::from([("rows".into(), rows(1000, 1)), ("n".into(), Value::Number(1.))]);
+        assert!(stores.commit(same).unwrap());
+        assert_eq!(SIZED.with(|c| c.get()), 0, "an unchanged list is never serialised");
+        let before = stores.revision();
+        let big = BTreeMap::from([("rows".into(), rows(2000, 600))]);
+        assert_eq!(stores.commit(big), Err("invalid value/type for rows".into()));
+        assert_eq!(SIZED.with(|c| c.get()), 1);
+        assert_eq!(stores.revision(), before);
+        assert!(stores.commit(BTreeMap::from([("rows".into(), rows(1000, 2))])).unwrap());
     }
     #[test]
     fn failed_batch_is_atomic_and_equal_values_do_not_notify() {

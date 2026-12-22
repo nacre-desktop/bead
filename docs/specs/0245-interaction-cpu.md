@@ -326,6 +326,8 @@ transaction no longer copies every store; `from_raw` reads the sans family and
 text style once per build and borrows string properties and the Taffy id keys;
 cache-hit resolves record a read name once instead of allocating per binding.
 
+`Stores::commit` drops unchanged values before validating, so an unchanged list is never serialised, and a list's 1 MiB cap is counted through a stopping sink instead of an allocated buffer (B0560).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no
