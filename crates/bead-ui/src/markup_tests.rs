@@ -833,7 +833,8 @@ fn unscoped_scroll_keeps_its_childrens_ids_and_a_host_focus_shows_its_target() {
         s.stores.get("bead.focused"),
         Some(&Value::Text("view.search".into()))
     );
-    // The input sits at 200..240 of a 90 px viewport: the host's focus scrolls it in by 150.
+    // The input sits at 200..240 of a 90 px viewport: the host's focus scrolls it in by 150, eased (B0572).
+    ease_for(&mut s, 1.);
     assert_eq!(s.stores.get("scroll"), Some(&Value::Number(150.)));
     for (main, message) in [
         (
@@ -6396,4 +6397,26 @@ fn an_action_may_write_bead_reveal_and_it_scrolls_like_a_host_write() {
         s.stores.get("bead.reveal"),
         Some(&Value::Text(String::new()))
     );
+}
+
+#[test]
+fn a_host_focus_with_a_page_switch_shows_the_input_of_the_new_page() {
+    // B0572: `field` exists only in the frame the write itself builds; it lands at 200..240.
+    let f = markup_fixture(
+        r#"ui.Panel{id="view",width=220,height=150,
+ ui.Scroll{id="list",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Column{width=200,shrink=0,
+   ui.Box{id="pad",width=180,height=200,shrink=0},
+   ui.resolve_for_check(ui.bind("selected"))=="b" and ui.TextInput{id="field",text=ui.bind("query"),width=180,height=40,shrink=0} or nil,
+   ui.Box{id="tail",width=180,height=100,shrink=0}}}}"#,
+    );
+    let mut s = session(&f);
+    let write = BTreeMap::from([
+        ("selected".into(), Value::Text("b".into())),
+        ("bead.focused".into(), Value::Text("view.list.field".into())),
+    ]);
+    let scene = s.update_model(write).unwrap().unwrap();
+    s.commit(scene);
+    ease_for(&mut s, 1.);
+    assert_eq!(s.stores.get("scroll"), Some(&Value::Number(150.)));
 }

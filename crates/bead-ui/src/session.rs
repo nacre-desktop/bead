@@ -1255,13 +1255,15 @@ impl Session {
         &mut self,
         mut changes: BTreeMap<String, Value>,
     ) -> Result<Option<Scene>, Diagnostic> {
-        // B0526: a host that moves the focus shows it, as Tab does.
+        // B0526: a host that moves the focus shows it, as Tab does. B0572: through the reveal
+        // step, so a page switched by the same write counts and the move eases like a reveal.
         if let Some(focused) = changes.get("bead.focused").cloned()
             && let Value::Text(id) = &focused
             && self.stores.get("bead.focused") != Some(&focused)
         {
-            let moves = Self::reveal(&self.current_nodes, &self.current, &self.stores, id);
-            changes.extend(moves);
+            changes
+                .entry("bead.reveal".into())
+                .or_insert_with(|| Value::Text(id.clone()));
         }
         // An empty/unused model delta may be a wakeup for external data. Read
         // its projector before deciding there is no view change.
