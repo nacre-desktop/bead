@@ -887,6 +887,127 @@ fn tab_scrolls_every_ancestor_scroll_the_least_that_shows_the_focus() {
     }
 }
 
+/// B0568: a host model write of `bead.reveal`.
+fn reveal(id: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([("bead.reveal".into(), Value::Text(id.into()))])
+}
+
+/// Stage the reveal eases `seconds` after they started.
+fn ease_for(s: &mut Session, seconds: f64) {
+    for m in &mut s.keyboard_scroll {
+        m.started = std::time::Instant::now() - std::time::Duration::from_secs_f64(seconds);
+    }
+    if let Some(scene) = s.update(BTreeMap::new()).unwrap() {
+        s.commit(scene);
+    }
+}
+
+#[test]
+fn a_host_reveal_eases_the_scroll_the_least_that_shows_the_node() {
+    // B0568. A 90 px viewport with a 0.4 s linear `motion` over `top` 0..30 and `row` 230..260.
+    let f = markup_fixture(
+        r#"ui.Panel{id="view",width=220,height=150,
+ ui.Scroll{id="list",width=200,height=90,scroll=ui.bind("scroll"),motion={duration=0.4,curve="linear"},
+  ui.Column{width=200,shrink=0,
+   ui.Box{id="top",width=180,height=30,shrink=0},
+   ui.Box{id="pad",width=180,height=200,shrink=0},
+   ui.Box{id="row",width=180,height=30,shrink=0},
+   ui.Box{id="tail",width=180,height=100,shrink=0}}}}"#,
+    );
+    let mut s = session(&f);
+    let scroll = |s: &Session| match s.stores.get("scroll") {
+        Some(Value::Number(n)) => *n,
+        other => panic!("{other:?}"),
+    };
+    let cleared = Some(Value::Text(String::new()));
+    // A node in view and an unknown id: one frame, nothing moves, no frame is asked for.
+    let due = s.preview_deadline();
+    for id in ["view.list.top", "view.list.nowhere"] {
+        generation::reset_materialize_calls();
+        if let Some(scene) = s.update_model(reveal(id)).unwrap() {
+            s.commit(scene);
+        }
+        assert_eq!(generation::materialize_calls(), 1, "{id}");
+        assert_eq!(scroll(&s), 0., "{id}");
+        assert!(
+            s.keyboard_scroll.is_empty() && s.preview_deadline() == due,
+            "{id}"
+        );
+        assert_eq!(s.stores.get("bead.reveal").cloned(), cleared, "{id}");
+    }
+    // The end is B0526's least move: `row` ends at the viewport's end.
+    let least = Session::reveal(&s.current_nodes, &s.current, &s.stores, "view.list.row");
+    assert_eq!(
+        least,
+        BTreeMap::from([("scroll".into(), Value::Number(170.))])
+    );
+    let scene = s.update_model(reveal("view.list.row")).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(s.stores.get("bead.reveal").cloned(), cleared);
+    assert_eq!(scroll(&s), 0., "the write's own frame starts the ease");
+    assert!(s.preview_deadline().is_some(), "the ease asks for frames");
+    ease_for(&mut s, 0.2);
+    assert!((scroll(&s) - 85.).abs() < 5., "half way: {}", scroll(&s));
+    ease_for(&mut s, 0.4);
+    assert_eq!(scroll(&s), 170.);
+    assert!(s.keyboard_scroll.is_empty());
+}
+
+#[test]
+fn a_host_reveal_with_a_page_switch_shows_the_row_of_the_new_page() {
+    // B0568: `row_b` exists only in the frame the write itself builds; it lands at 200..230.
+    let f = markup_fixture(
+        r#"ui.Panel{id="view",width=220,height=150,
+ ui.Scroll{id="list",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Column{width=200,shrink=0,
+   ui.Box{id="pad",width=180,height=200,shrink=0},
+   ui.resolve_for_check(ui.bind("selected"))=="b" and ui.Box{id="row_b",width=180,height=30,shrink=0} or nil,
+   ui.Box{id="tail",width=180,height=100,shrink=0}}}}"#,
+    );
+    let mut s = session(&f);
+    let row = |s: &Session| s.current.layers.iter().any(|l| l.id == "view.list.row_b");
+    assert!(!row(&s));
+    let mut write = reveal("view.list.row_b");
+    write.insert("selected".into(), Value::Text("b".into()));
+    let scene = s.update_model(write).unwrap().unwrap();
+    s.commit(scene);
+    assert!(row(&s));
+    ease_for(&mut s, 1.);
+    assert_eq!(s.stores.get("scroll"), Some(&Value::Number(140.)));
+    assert_eq!(
+        s.stores.get("bead.reveal"),
+        Some(&Value::Text(String::new()))
+    );
+}
+
+#[test]
+fn a_host_reveal_moves_every_nested_scroll() {
+    // B0568, in the B0526 Tab layout: outer viewport 0..90, inner 30..130 over `deep` at 200..230.
+    let f = markup_fixture(
+        r#"ui.Panel{id="view",width=220,height=150,
+ ui.Scroll{id="outer",width=200,height=90,scroll=ui.bind("scroll"),
+  ui.Column{width=200,shrink=0,
+   ui.Box{id="top",width=180,height=30,shrink=0},
+   ui.Scroll{id="inner",width=180,height=100,shrink=0,scroll=ui.bind("inner"),
+    ui.Column{width=180,shrink=0,
+     ui.Box{id="pad",width=180,height=200,shrink=0},
+     ui.Box{id="deep",width=180,height=30,shrink=0},
+     ui.Box{id="more",width=180,height=100,shrink=0}}},
+   ui.Box{id="tail",width=180,height=60,shrink=0}}}}"#,
+    );
+    let mut s = session(&f);
+    let scene = s
+        .update_model(reveal("view.outer.inner.deep"))
+        .unwrap()
+        .unwrap();
+    s.commit(scene);
+    assert_eq!(s.keyboard_scroll.len(), 2, "both Scrolls ease");
+    ease_for(&mut s, 1.);
+    let (outer, inner) = (Value::Number(40.), Value::Number(130.));
+    assert_eq!(offsets(&s), [Some(&outer), Some(&inner)]);
+    assert!(s.keyboard_scroll.is_empty());
+}
+
 #[test]
 fn a_horizontal_scroll_takes_x_wheel_deltas_and_arrow_keys_but_inputs_keep_theirs() {
     let f = markup_fixture(
@@ -909,7 +1030,7 @@ fn a_horizontal_scroll_takes_x_wheel_deltas_and_arrow_keys_but_inputs_keep_their
     for (command, expected) in [("right", line), ("left", 0.)] {
         let scene = s.scroll_key(command, false, None).unwrap().unwrap();
         s.commit(scene);
-        s.keyboard_scroll.as_mut().unwrap().started =
+        s.keyboard_scroll[0].started =
             std::time::Instant::now() - std::time::Duration::from_secs(1);
         let scene = s.update(BTreeMap::new()).unwrap().unwrap();
         s.commit(scene);

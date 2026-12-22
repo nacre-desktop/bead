@@ -429,7 +429,7 @@ impl Session {
         delta: f64,
         horizontal: bool,
     ) -> Result<Option<Scene>, Diagnostic> {
-        self.keyboard_scroll = None;
+        self.keyboard_scroll.clear();
         if !horizontal && let Some(scene) = self.graph_scroll(x, y, delta)? {
             return Ok(scene);
         }
@@ -768,26 +768,33 @@ impl Session {
             changes.insert("bead.focus_visible".into(), Value::Bool(visible));
         }
         if visible {
-            self.reveal(id, &mut changes);
+            let moves = Self::reveal(&self.current_nodes, &self.current, &self.stores, id);
+            changes.extend(moves);
         }
         self.update(changes)
     }
-    /// B0526: the scroll-store writes that show node `id`'s box in every ancestor Scroll, each
-    /// moved the least it needs, innermost first. A box larger than its viewport shows its start.
-    pub(super) fn reveal(&self, id: &str, changes: &mut BTreeMap<String, Value>) {
-        let nodes = &self.current_nodes;
-        let Some(mut r) = nodes.iter().find(|n| n.id == id).map(|n| rect(&n.draw)) else {
-            return;
+    /// B0526: the scroll-store writes that show node `id`'s box in every ancestor Scroll of the
+    /// frame `nodes`/`scene`, each moved the least it needs, innermost first. A box larger than
+    /// its viewport shows its start. B0568: any laid-out node, not only an interactive one.
+    pub(super) fn reveal(
+        nodes: &[Node],
+        scene: &Scene,
+        stores: &Stores,
+        id: &str,
+    ) -> BTreeMap<String, Value> {
+        let mut changes = BTreeMap::new();
+        let Some(mut r) = scene.layers.iter().find(|l| l.id == id).map(|l| l.bounds) else {
+            return changes;
         };
         let parent = |id: &str| {
-            let layer = self.current.layers.iter().find(|l| l.id == id);
+            let layer = scene.layers.iter().find(|l| l.id == id);
             layer.and_then(|l| l.parent.as_deref())
         };
         let mut ancestor = parent(id);
         while let Some(id) = ancestor {
             if let Some(node) = nodes.iter().find(|n| n.scrollable && n.id == id)
                 && let Some(store) = &node.scroll_store
-                && let Some(Value::Number(offset)) = self.stores.get(store)
+                && let Some(Value::Number(offset)) = stores.get(store)
             {
                 let (v, x) = (rect(&node.draw), node.scroll_horizontal);
                 let (lo, size) = if x {
@@ -811,6 +818,7 @@ impl Session {
             }
             ancestor = parent(id);
         }
+        changes
     }
     pub fn action_at(&self, x: f32, y: f32) -> Option<(String, String, Value)> {
         if self.scrollbar_hit(x, y).is_some() {

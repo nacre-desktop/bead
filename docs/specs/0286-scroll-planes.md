@@ -354,5 +354,8 @@ beyond the clip, content change), `the_plane_copy_is_dropped_on_an_empty_set_and
 - `Session::scroll_to(store, target)`: an opt-in eased programmatic move through the keyboard-scroll
   animation with the viewport's `motion` (125 ms cubic without); target clamped to the limit;
   reduced motion and a plain store write are instant. Nothing at idle; no new timers.
+- B0568: a host model write of the reserved `bead.reveal` = node id eases each ancestor Scroll of
+  that node in the frame the write builds by B0526's least move, with its own `motion` (the keyboard
+  motions are one per store now); a node in view or absent moves nothing, and it reads `""` after.
 - Tests: bead-wayland `a_motion_token_sets_the_wheel_duration_and_curve`; bead-ui
-  `motion_reaches_the_viewport_and_scroll_to_eases_with_it`.
+  `motion_reaches_the_viewport_and_scroll_to_eases_with_it`, `a_host_reveal_*` (B0568).

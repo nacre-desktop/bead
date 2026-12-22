@@ -299,8 +299,8 @@ impl Session {
             .max(line);
         let base = self
             .keyboard_scroll
-            .as_ref()
-            .filter(|m| &m.store == store)
+            .iter()
+            .find(|m| &m.store == store)
             .map_or(*offset, |m| m.target);
         let target = match command {
             "home" => 0.,
@@ -315,17 +315,17 @@ impl Session {
         let now = Instant::now();
         if bead_core::animation::reduced_motion() {
             let store = store.clone();
-            self.keyboard_scroll = None;
+            self.keyboard_scroll.clear();
             return self.update(BTreeMap::from([(store, Value::Number(target))]));
         }
-        self.keyboard_scroll = Some(KeyboardMotion {
+        self.keyboard_scroll = vec![KeyboardMotion {
             store: store.clone(),
             started: now,
             from: *offset,
             target,
             next: now,
             ease: None,
-        });
+        }];
         self.update(BTreeMap::new())
     }
     /// B0419 U5a3b: a programmatic write of scroll store `store` that eases with its viewport's
@@ -343,14 +343,14 @@ impl Session {
             return self.update(BTreeMap::from([(store.to_owned(), Value::Number(target))]));
         }
         let now = Instant::now();
-        self.keyboard_scroll = Some(KeyboardMotion {
+        self.keyboard_scroll = vec![KeyboardMotion {
             store: store.to_owned(),
             started: now,
             from: *from,
             target,
             next: now,
             ease: node.motion,
-        });
+        }];
         self.update(BTreeMap::new())
     }
     pub(super) fn scrollbar_hit(&self, x: f32, y: f32) -> Option<(String, scrollbar::Geometry)> {
@@ -376,7 +376,7 @@ impl Session {
         x: f32,
         y: f32,
     ) -> Result<Option<Option<Scene>>, Diagnostic> {
-        self.keyboard_scroll = None;
+        self.keyboard_scroll.clear();
         self.scroll_feedback.pointer = Some((x, y));
         let Some((id, g)) = self.scrollbar_hit(x, y) else {
             return Ok(None);
@@ -618,7 +618,7 @@ return list{id='list',width=200,height=100,row_height=32,gap=0,total_count=1000,
     }
 
     fn finish_key(s: &mut Session) {
-        s.keyboard_scroll.as_mut().unwrap().started = Instant::now() - Duration::from_secs(1);
+        s.keyboard_scroll[0].started = Instant::now() - Duration::from_secs(1);
         let scene = s.update(BTreeMap::new()).unwrap().unwrap();
         s.commit(scene);
     }
@@ -662,7 +662,7 @@ return list{id='list',width=200,height=100,row_height=32,gap=0,total_count=1000,
             .unwrap();
         s.commit(scene);
         assert_eq!(s.editors[&id].cursor, 0);
-        assert!(s.keyboard_scroll.is_none());
+        assert!(s.keyboard_scroll.is_empty());
         let scene = s
             .scroll_key("end", false, Some((10., 60.)))
             .unwrap()

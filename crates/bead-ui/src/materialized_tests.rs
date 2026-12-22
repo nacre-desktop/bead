@@ -2384,7 +2384,7 @@ fn motion_reaches_the_viewport_and_scroll_to_eases_with_it() {
         at(&session)
     );
     for (fraction, want) in [(0.5, 300.), (1., 500.)] {
-        let m = session.keyboard_scroll.as_mut().unwrap();
+        let m = &mut session.keyboard_scroll[0];
         m.started = std::time::Instant::now() - std::time::Duration::from_secs_f64(0.4 * fraction);
         let scene = session.update(BTreeMap::new()).unwrap().unwrap();
         session.commit(scene);
@@ -2394,8 +2394,7 @@ fn motion_reaches_the_viewport_and_scroll_to_eases_with_it() {
             at(&session)
         );
     }
-    assert!(session.keyboard_scroll.is_none());
-    session.keyboard_scroll = None;
+    assert!(session.keyboard_scroll.is_empty());
     let write = BTreeMap::from([("scroll".into(), Value::Number(700.))]);
     let scene = session.update(write).unwrap().unwrap();
     session.commit(scene);
@@ -2663,7 +2662,7 @@ fn axis_x_places_content_by_the_x_offset_and_takes_only_x_deltas() {
     session
         .scroll_key("page-down", false, Some((90., 50.)))
         .unwrap();
-    assert_eq!(session.keyboard_scroll.as_ref().unwrap().store, "sy");
+    assert_eq!(session.keyboard_scroll[0].store, "sy");
     for (view, message) in [
         (AXIS_VIEW.replace("axis='x'", "axis='z'"), "axis must be"),
         (

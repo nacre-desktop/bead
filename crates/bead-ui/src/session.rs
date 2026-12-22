@@ -46,7 +46,8 @@ impl Drop for PointerInput {
 pub struct Session {
     pub(super) scroll_feedback: crate::scroll_feedback::Feedback,
     pub(super) scrollbar_config: crate::scrollbar::Config,
-    pub(super) keyboard_scroll: Option<crate::scroll_feedback::KeyboardMotion>,
+    /// Eased scroll-store moves: one from a key or `scroll_to`, one per Scroll from `bead.reveal`.
+    pub(super) keyboard_scroll: Vec<crate::scroll_feedback::KeyboardMotion>,
     /// B0419 U5a2: scroll stores `Session::scroll` moved since their viewport's last settle.
     pub(super) unsettled: std::collections::BTreeSet<String>,
     pub(super) host_actions: std::collections::BTreeSet<String>,
@@ -227,10 +228,12 @@ impl Session {
         palette: Palette,
         fallback: Scene,
     ) -> Self {
+        // B0568: `bead.reveal` is the one store Bead declares for the host to write.
+        let reveal = BTreeMap::from([("bead.reveal".to_owned(), Value::Text(String::new()))]);
         Self {
             scroll_feedback: Default::default(),
             scrollbar_config: crate::theme::scrollbar_config(),
-            keyboard_scroll: None,
+            keyboard_scroll: Vec::new(),
             unsettled: Default::default(),
             host_actions: Default::default(),
             action_failed: Default::default(),
@@ -262,7 +265,7 @@ impl Session {
             palette: palette.clone(),
             base_palette: palette,
             runtime_palette: None,
-            stores: Stores::default(),
+            stores: Stores::default().reconcile(&reveal).expect("a valid id"),
             generation: None,
             pending: None,
             watch_revision: Default::default(),
@@ -820,7 +823,7 @@ impl Session {
             preview,
             animation,
             self.scroll_feedback.deadline,
-            self.keyboard_scroll.as_ref().map(|m| m.next),
+            self.keyboard_scroll.iter().map(|m| m.next).min(),
             self.graph_deadline(),
         ]
         .into_iter()
@@ -917,19 +920,16 @@ impl Session {
     ) -> Result<Option<Scene>, Diagnostic> {
         let mut stores = stores;
         let now = std::time::Instant::now();
-        if let Some(motion) = &mut self.keyboard_scroll {
-            let (value, done) = motion.value(now);
+        for motion in &mut self.keyboard_scroll {
             stores
                 .commit(BTreeMap::from([(
                     motion.store.clone(),
-                    Value::Number(value),
+                    Value::Number(motion.value(now).0),
                 )]))
                 .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
             motion.next = now + self.frame_interval;
-            if done {
-                self.keyboard_scroll = None;
-            }
         }
+        self.keyboard_scroll.retain(|motion| !motion.value(now).1);
         let Some(generation) = &self.generation else {
             return Ok(None);
         };
@@ -1119,6 +1119,42 @@ impl Session {
                 (scene, nodes) = materialize(&stores)?;
             }
         }
+        // B0568: a node id in `bead.reveal` moves each Scroll that hides that node in this frame
+        // the least that shows it (B0526), eased with the Scroll's `motion`; it reads "" after.
+        if let Some(Value::Text(id)) = stores.get("bead.reveal").cloned()
+            && !id.is_empty()
+        {
+            let mut moves = Self::reveal(&nodes, &scene, &stores, &id);
+            if !bead_core::animation::reduced_motion() {
+                for (store, target) in std::mem::take(&mut moves) {
+                    let node = nodes
+                        .iter()
+                        .find(|n| n.scrollable && n.scroll_store.as_ref() == Some(&store));
+                    let (Some(node), Some(Value::Number(from)), Value::Number(target)) =
+                        (node, stores.get(&store), target)
+                    else {
+                        continue;
+                    };
+                    self.keyboard_scroll.retain(|m| m.store != store);
+                    self.keyboard_scroll.push(crate::scroll_feedback::KeyboardMotion {
+                        from: from.clamp(0., node.scroll_limit.unwrap_or(0.)),
+                        target,
+                        started: now,
+                        next: now,
+                        ease: node.motion,
+                        store,
+                    });
+                }
+            }
+            let instant = !moves.is_empty();
+            moves.insert("bead.reveal".into(), Value::Text(String::new()));
+            stores
+                .commit(moves)
+                .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
+            if instant {
+                (scene, nodes) = materialize(&stores)?;
+            }
+        }
 
         for node in self.current_nodes.iter().filter(|n| {
             n.scrollable && n.scrollbar && n.scroll_limit.is_some_and(|limit| limit > 0.)
@@ -1223,7 +1259,8 @@ impl Session {
             && let Value::Text(id) = &focused
             && self.stores.get("bead.focused") != Some(&focused)
         {
-            self.reveal(id, &mut changes);
+            let moves = Self::reveal(&self.current_nodes, &self.current, &self.stores, id);
+            changes.extend(moves);
         }
         // An empty/unused model delta may be a wakeup for external data. Read
         // its projector before deciding there is no view change.
@@ -1233,6 +1270,7 @@ impl Session {
                 .preview_deadline()
                 .is_none_or(|deadline| !self.frame_due(deadline, std::time::Instant::now()))
             && self.pending.is_none()
+            && !changes.contains_key("bead.reveal")
             && let Some(generation) = &self.generation
             && !generation.model_affects_view(changes.iter().filter_map(|(id, value)| {
                 (self.stores.get(id) != Some(value)).then_some(id.as_str())
