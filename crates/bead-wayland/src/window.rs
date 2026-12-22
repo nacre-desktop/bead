@@ -681,7 +681,12 @@ impl App {
                 }
                 scene
             }
-            Ok(None) => return,
+            Ok(None) => {
+                if let Some(bridge) = &mut self.accessibility {
+                    bridge.first(|| win.source.accessibility_tree());
+                }
+                return;
+            }
             Err(e) => {
                 eprintln!("UI_ERROR {e}");
                 win.source.error_scene(e.to_string())

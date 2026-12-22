@@ -86,6 +86,29 @@ impl App {
         let _busy = bead_core::profile::Busy::named(|| {
             format!("ui:{}", bead_core::profile::variant_name(&event)).into()
         });
+        // B0571: an assistive client turned on. Each bar, the panel and the window get a host
+        // wakeup, whose mirror read builds their tree; the first one read reaches the bridge.
+        if crate::accessibility::refresh_request(&event) {
+            let wake = || Box::new(UiEvent::Model(Default::default()));
+            let outputs: Vec<_> = self
+                .output_sessions
+                .iter()
+                .map(|(id, session)| (session.epoch, id.clone()))
+                .collect();
+            for (epoch, id) in outputs {
+                self.ui(UiEvent::Output(epoch, id, wake()));
+            }
+            if self.runtime.is_some() {
+                self.ui(*wake());
+            }
+            if self.panel.runtime.is_some() {
+                self.ui(UiEvent::Panel(self.panel.epoch, wake()));
+            }
+            if let Some(epoch) = self.window.as_ref().map(|window| window.epoch()) {
+                self.ui(UiEvent::Window(epoch, wake()));
+            }
+            return;
+        }
         if let UiEvent::NativePearlPlaced {
             id,
             epoch,
@@ -1263,6 +1286,9 @@ impl App {
                 );
             }
             Ok(None) => {
+                if let Some(bridge) = &mut self.accessibility {
+                    bridge.first(|| runtime.accessibility_tree());
+                }
                 self.runtime = Some(runtime);
                 return false;
             }

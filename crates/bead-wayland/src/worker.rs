@@ -52,6 +52,8 @@ impl Mirror {
     /// saved state while the source's state revision is unchanged, and through an animation
     /// (B0391): every frame commits, but the copies are rebuilt only on the frame that ends it.
     /// B0562: the summary and the resource line are built only when a diagnostic reads them.
+    /// B0571: the tree only while an assistive client is active; the first read after it turns
+    /// on builds it although the revision is unchanged.
     fn read(
         source: &dyn SceneSource,
         cache: &bead_render::tree::TreeCache,
@@ -91,7 +93,9 @@ impl Mirror {
             regions: source.input_regions(),
             surrounding: source.surrounding_text(),
             sensitive: source.sensitive_input(),
-            tree: if same {
+            tree: if !crate::accessibility::active() {
+                None
+            } else if same && last.tree.is_some() {
                 last.tree.clone()
             } else {
                 source.accessibility_tree().map(Arc::new)
