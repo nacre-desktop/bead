@@ -2364,7 +2364,7 @@ return ui.Box{id="root",text=tostring(ui.window_index(ui.bind("scroll"),10,0,200
         sources.insert(
             entry.clone(),
             br#"local ui=require("bead.ui")
-return ui.Box{id="root",text=tostring(ui.bind("n"))}"#
+return ui.Box{id="root",text=tostring(ui.resolve_for_check(ui.bind("n")))}"#
                 .to_vec(),
         );
         (entry, sources)
@@ -2383,6 +2383,7 @@ return ui.Box{id="root",text=tostring(ui.bind("n"))}"#
         frontend.build(&entry, &resolve).unwrap();
         assert!(frontend.vm.borrow().is_some());
         let reads = frontend.materialized.borrow().as_ref().unwrap().reads.clone();
+        assert!(reads.contains_key("n"), "the build must record its read of n");
         assert_eq!(first_changed_read(&reads, &resolve), None);
         n.set(2.);
         assert_eq!(first_changed_read(&reads, &resolve), Some("n"));
