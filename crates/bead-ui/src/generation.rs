@@ -820,6 +820,8 @@ impl Generation {
         check_host_store_types(&defaults, host_stores, &script_path)?;
         for (id, value) in [
             ("bead.focused", Value::Text(String::new())),
+            // B0568: the host-written scroll-into-view request.
+            ("bead.reveal", Value::Text(String::new())),
             ("bead.hovered", Value::Text(String::new())),
             // B0419: the id of the scroll plane that is moving, "" at rest.
             ("bead.scrolling", Value::Text(String::new())),

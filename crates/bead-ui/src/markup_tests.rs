@@ -6346,3 +6346,24 @@ fn kit_panel_defaults_to_the_top_edge() {
         bead_core::Edge::Top
     );
 }
+
+#[test]
+fn a_view_cannot_declare_the_reserved_reveal_store() {
+    // B0572: `bead.reveal` is Bead's own, like `bead.focused`.
+    let f = markup_fixture(r#"ui.Panel{id="view"}"#);
+    fs::write(
+        f.0.join("ui/behavior.luau"),
+        r#"return {stores={["bead.reveal"]=""},actions={},computed={}}"#,
+    )
+    .unwrap();
+    let mut s = f.session();
+    s.entry = "ui/main.luau".into();
+    let Err(error) = s.reload() else {
+        panic!("a view declared bead.reveal");
+    };
+    assert!(
+        error.message.contains("bead.reveal is reserved"),
+        "{}",
+        error.message
+    );
+}
