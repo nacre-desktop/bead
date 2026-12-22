@@ -717,6 +717,7 @@ thread_local! {
     static FILL_TAIL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EDGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SLIDE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// B0574: opaque fill pixels stored without the mask; a test reference fills them through it.
     static DIRECT_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3474,6 +3475,42 @@ fn sliced_art(
     }
     Some(out)
 }
+/// B0576: an unstretched raster's rows as runs `(end, kind)`: 0 clear (skipped), 1 opaque (copied),
+/// 2 mixed (`blend_row` scans it), so a raster blended unchanged frame after frame (the slide
+/// layer) scans a row once, across the columns its first blend names (mixed outside them). A run
+/// under `RUN_MIN` px is mixed: at most `2 * width / RUN_MIN + 3` runs (1/8 of the row's bytes).
+#[derive(Default)]
+struct RowRuns(Vec<Vec<(u32, u8)>>);
+const RUN_MIN: usize = 32;
+impl RowRuns {
+    /// Row `y` (its texels `line`), built over `lo..hi` if it is not yet.
+    fn row(&mut self, y: usize, line: &[[u8; 4]], (lo, hi): (usize, usize)) -> &[(u32, u8)] {
+        self.0.resize_with(self.0.len().max(y + 1), Vec::new);
+        let runs = &mut self.0[y];
+        if runs.is_empty() {
+            #[cfg(test)]
+            ROW_SCANS.set(ROW_SCANS.get() + 1);
+            let mut push = |end: usize, kind: u8| match runs.last_mut() {
+                Some((last, 2)) if kind == 2 => *last = end as u32,
+                _ => runs.push((end as u32, kind)),
+            };
+            let mut i = lo;
+            push(i, 2);
+            while i < hi {
+                let run = |alpha| alpha_run(&line[i..hi], alpha);
+                let (n, kind) = match (run(255), run(0)) {
+                    (n, _) if n >= RUN_MIN => (n, 1),
+                    (_, n) if n >= RUN_MIN => (n, 0),
+                    (opaque, clear) => (opaque.max(clear).max(1), 2),
+                };
+                i += n;
+                push(i, kind);
+            }
+            push(line.len(), 2);
+        }
+        runs
+    }
+}
 /// Premultiplied source-over of a raster into a damage strip (identical results to tiny-skia's
 /// pipeline). B0202: rows are walked as runs; opaque runs are copied with `memcpy`, transparent
 /// runs skipped, and only partially covered pixels are blended, in exact integer arithmetic.
@@ -3487,10 +3524,14 @@ fn blend_over(
     (dx, dy): (i64, i64),
     opacity: f32,
     (drawn_w, drawn_h): (u32, u32),
+    mut runs: Option<(&mut RowRuns, (usize, usize))>,
 ) {
     let (source_width, source_height) = (raster.pixels.width(), raster.pixels.height());
     let source = raster.pixels.data();
+    let (texels, w) = (source.as_chunks::<4>().0, source_width as usize);
     let alpha = (opacity.clamp(0., 1.) * 255.).round() as u32;
+    // Premultiplied, so every channel scales with the alpha.
+    let dim = |c: &u8| ((u32::from(*c) * alpha + 127) / 255) as u8;
     let mut scaled = Vec::new();
     // B0428: a stretched raster gathers each drawn row through its index maps.
     let columns = raster.stretch.map(|cut| {
@@ -3499,31 +3540,44 @@ fn blend_over(
             .collect::<Vec<_>>()
     });
     let mut gathered = Vec::new();
+    let (n, at) = (clip.w as usize, (i64::from(clip.x) - dx) as usize);
     for row in clip.y..clip.y + clip.h {
-        let y = (i64::from(row) - dy) as u32;
+        let y = (i64::from(row) - dy) as usize;
         let to = ((row - strip_y) as usize * width as usize + clip.x as usize) * 4;
-        let len = clip.w as usize * 4;
         let source = if let (Some(columns), Some(cut)) = (&columns, raster.stretch) {
-            let y = stretch_index(y, drawn_h, source_height, cut) as usize;
-            let line = &source.as_chunks::<4>().0[y * source_width as usize..];
+            let y = stretch_index(y as u32, drawn_h, source_height, cut) as usize;
+            let line = &texels[y * w..];
             gathered.clear();
             gathered.extend(columns.iter().flat_map(|&x| line[x]));
             &gathered[..]
         } else {
-            let from = (y as usize * source_width as usize + (i64::from(clip.x) - dx) as usize) * 4;
-            &source[from..from + len]
+            let from = (y * w + at) * 4;
+            &source[from..from + n * 4]
         };
-        if alpha == 255 {
-            blend_row(source, &mut strip[to..to + len]);
-        } else {
-            // Premultiplied, so every channel scales with the alpha.
-            scaled.clear();
-            scaled.extend(
-                source
-                    .iter()
-                    .map(|&c| ((u32::from(c) * alpha + 127) / 255) as u8),
-            );
-            blend_row(&scaled, &mut strip[to..to + len]);
+        // B0576: a tabled row's runs from texel `sx`; else one mixed run, all scanned.
+        let (sx, row_runs) = match (&mut runs, &columns) {
+            (Some((runs, span)), None) => (at, runs.row(y, &texels[y * w..][..w], *span)),
+            _ => (0, &[(u32::MAX, 2)][..]),
+        };
+        let first = row_runs.partition_point(|r| r.0 as usize <= sx);
+        let mut start = first.checked_sub(1).map_or(0, |i| row_runs[i].0 as usize);
+        for &(end, kind) in &row_runs[first..] {
+            let (a, b) = (start.max(sx) - sx, (end as usize).min(sx + n) - sx);
+            let (s, t) = (&source[a * 4..b * 4], &mut strip[to + a * 4..to + b * 4]);
+            match (kind, alpha) {
+                (0, _) => {}
+                (1, 255) => t.copy_from_slice(s),
+                (_, 255) => blend_row(s, t),
+                _ => {
+                    scaled.clear();
+                    scaled.extend(s.iter().map(dim));
+                    blend_row(&scaled, t);
+                }
+            }
+            start = end as usize;
+            if start >= sx + n {
+                break;
+            }
         }
     }
 }
@@ -3887,6 +3941,7 @@ fn paint_items_on(
                 ),
                 item.primitive.opacity(),
                 raster.extent(r, scale),
+                None,
             );
         } else if let Primitive::Arc {
             start_angle,
@@ -4377,8 +4432,9 @@ pub struct TreeCpuRenderer {
     snapshot_layers: usize,
     cpu_preparation: Option<Arc<CpuPreparation>>,
     worker_fingerprint: Option<SnapshotFingerprint>,
-    /// B0185: the content of a sliding panel, flattened once per slide (see [`SlideContent`]).
-    slide_layer: Option<(u64, Raster)>,
+    /// B0185: the content of a sliding panel, flattened once per slide (see [`SlideContent`]),
+    /// and its rows' runs as composited (B0576).
+    slide_layer: Option<(u64, Raster, RowRuns)>,
     /// B0570: the slide key until the next prepare: a frame hashes its content once, not once
     /// per damage rect.
     slide_key: Option<(SlideStamp, u64)>,
@@ -5068,7 +5124,7 @@ impl TreeCpuRenderer {
         if self
             .slide_layer
             .as_ref()
-            .is_some_and(|(last, _)| *last == key)
+            .is_some_and(|(last, ..)| *last == key)
         {
             self.background_layer = None;
         } else {
@@ -5100,11 +5156,11 @@ impl TreeCpuRenderer {
             if let Some((pixels, charge)) = background {
                 self.background_layer_adoptions += 1;
                 self.slide_layers[2] += 1;
-                self.slide_layer = Some((key, layer_raster(pixels, key, charge)));
+                self.slide_layer = Some((key, layer_raster(pixels, key, charge), RowRuns(vec![])));
                 let mut damage = crate::damage::FrameDamage::default();
                 damage.update(&content, offset, 1., w, h)?;
                 self.slide_damage = Some((shape, damage));
-            } else if let (Some((last, layer)), Some((current, damage))) =
+            } else if let (Some((last, layer, runs)), Some((current, damage))) =
                 (self.slide_layer.as_mut(), self.slide_damage.as_mut())
                 && *current == shape
             {
@@ -5112,6 +5168,7 @@ impl TreeCpuRenderer {
                 // changed (semantic damage of the layer's own items), never the whole layer.
                 let regions = damage.update(&content, offset, 1., w, h)?;
                 let pixels = Arc::make_mut(&mut layer.pixels);
+                *runs = RowRuns::default();
                 for region in regions {
                     repaint_layer(
                         &content.items,
@@ -5146,7 +5203,7 @@ impl TreeCpuRenderer {
                 )?;
                 self.slide_layer_builds += 1;
                 self.slide_layers[0] += 1;
-                self.slide_layer = Some((key, layer_raster(pixels, key, charge)));
+                self.slide_layer = Some((key, layer_raster(pixels, key, charge), RowRuns(vec![])));
                 let mut damage = crate::damage::FrameDamage::default();
                 damage.update(&content, offset, 1., w, h)?;
                 self.slide_damage = Some((shape, damage));
@@ -5294,7 +5351,7 @@ impl TreeCpuRenderer {
             self.prepare_settled(settled, scene.offset, (width, height), scale, format);
         }
         self.ensure_slide_layer(scene, frame, slide, scale, format)?;
-        let (key, layer) = self.slide_layer.as_ref().expect("slide layer built");
+        let (key, layer, runs) = self.slide_layer.as_mut().expect("slide layer built");
         let x = ((scene.offset.0 + slide.offset.0 + scene.bounds.x) * scale).round() as i64;
         let y = ((scene.offset.1 + slide.offset.1 + scene.bounds.y) * scale).round() as i64;
         let window = slide
@@ -5305,8 +5362,9 @@ impl TreeCpuRenderer {
         });
         let extent = (layer.pixels.width(), layer.pixels.height());
         let over = placed((x, y), extent, window);
+        let lo = (i64::from(over.x) - x) as usize;
         let body = &frame.items[..slide.posed_start];
-        let compose = |bytes: &mut [u8], region, scratch: &mut RepairScratch| -> Result<()> {
+        let mut compose = |bytes: &mut [u8], region, scratch: &mut RepairScratch| -> Result<()> {
             let target = ShmTarget {
                 bytes: &mut *bytes,
                 width,
@@ -5318,7 +5376,8 @@ impl TreeCpuRenderer {
             let clip = intersection(region, over);
             if clip.w > 0 && clip.h > 0 {
                 let _profile = bead_core::profile::Span::new("slide_blend");
-                blend_over(bytes, width, 0, clip, layer, (x, y), 1., extent);
+                let runs = Some((&mut *runs, (lo, lo + over.w as usize)));
+                blend_over(bytes, width, 0, clip, layer, (x, y), 1., extent, runs);
             }
             Ok(())
         };
@@ -6292,7 +6351,17 @@ mod tests {
                 Some(&mask),
             );
         let mut actual = background;
-        blend_over(&mut actual, width, 0, clip, &raster, (dx, dy), 1., (24, 12));
+        blend_over(
+            &mut actual,
+            width,
+            0,
+            clip,
+            &raster,
+            (dx, dy),
+            1.,
+            (24, 12),
+            None,
+        );
         let worst = expected
             .iter()
             .zip(&actual)
@@ -6300,6 +6369,84 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(worst, 0, "blend differs from tiny-skia");
+    }
+    #[test]
+    fn row_runs_blend_the_same_pixels_as_the_scan() {
+        // B0576: row runs (built across columns 20-120, mixed outside them) blend the scan's
+        // pixels at any opacity as clips grow past them and the raster moves; a second pass over
+        // the unchanged raster scans no row.
+        let (sw, sh) = (160u32, 8u32);
+        let mut source = Pixmap::new(sw, sh).unwrap();
+        for (i, px) in source
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let (x, c) = (i % sw as usize, (i * 37 % 256) as u8);
+            let a: u8 = match i / sw as usize {
+                0 => 255,
+                1 => 0,
+                2 => 90 + (x % 7) as u8,
+                3 if x < 40 => 255,
+                3 if x < 80 => 0,
+                3 if x < 90 => 140,
+                3 if x < 110 => 255,
+                3 => 0,
+                4 => [0, 255][x % 2],
+                5 => [255, 0][x / 32 % 2],
+                6 if (10..41).contains(&x) || (60..93).contains(&x) => 255,
+                6 => 200,
+                _ => [255, 0][usize::from(x % 40 == 39)],
+            };
+            *px = [c.min(a), (c / 2).min(a), (c / 3).min(a), a];
+        }
+        let budget = bead_core::cache::Budget::new("row-runs-test", 1 << 20);
+        let raster = Raster {
+            pixels: Arc::new(source.clone()),
+            origin: (0, 0),
+            key: 1,
+            base_key: None,
+            changed: Damage::full(sw, sh),
+            stretch: None,
+            _charge: budget.reserve(source.data().len()).unwrap(),
+        };
+        let (width, rows) = (200u32, 12u32);
+        let background: Vec<u8> = (0..width * rows * 4)
+            .map(|i| (i * 11 % 251) as u8)
+            .collect();
+        let blend = |at, clip, o, runs: Option<(&mut RowRuns, (usize, usize))>| {
+            let mut b = background.clone();
+            blend_over(&mut b, width, 0, clip, &raster, at, o, (sw, sh), runs);
+            b
+        };
+        let d = |x, y, w, h| Damage { x, y, w, h };
+        // A clip, one inside it, the whole raster past the built columns, a 9 px band, a move.
+        let passes = [
+            ((17, 2), d(37, 2, 100, 8)),
+            ((17, 2), d(67, 3, 40, 6)),
+            ((17, 2), d(17, 2, 160, 8)),
+            ((17, 2), d(117, 2, 9, 8)),
+            ((5, 3), d(30, 3, 120, 8)),
+        ];
+        let mut runs = RowRuns::default();
+        for round in 0..2 {
+            let before = ROW_SCANS.get();
+            for (at, clip) in passes {
+                for opacity in [1., 0.6, 0.] {
+                    let tabled = blend(at, clip, opacity, Some((&mut runs, (20, 120))));
+                    let scanned = blend(at, clip, opacity, None);
+                    assert!(tabled == scanned, "{clip:?} at {opacity}");
+                }
+            }
+            assert_eq!(ROW_SCANS.get() - before, [8, 0][round], "round {round}");
+        }
+        assert_eq!(runs.0[3], [(40, 2), (80, 0), (160, 2)]);
+        assert_eq!(runs.0[4], [(160, 2)], "alternating: one mixed run");
+        assert_eq!(runs.0[5], [(32, 2), (64, 0), (96, 1), (160, 2)]);
+        let bound = 2 * sw as usize / RUN_MIN + 3;
+        assert!(runs.0.iter().all(|row| row.len() <= bound));
     }
     #[test]
     fn opacity_blit_matches_the_masked_pixmap_composite_and_swaps_channels() {
@@ -8401,6 +8548,54 @@ mod tests {
         assert_eq!(renderer.slide_layer_builds, 1, "frame 1 only poses it");
         let expected = draw(&mut TreeCpuRenderer::default(), &scene(0.25, true));
         assert!(first == expected, "frame 1 differs from a cold frame 1");
+    }
+    #[test]
+    fn a_slide_layer_keeps_its_row_runs_until_its_pixels_change() {
+        // B0576: a second frame over the unchanged layer scans no row; a hold repair that turns an
+        // opaque run partial and a mid-slide edit over clear runs drop the runs (stale ones would
+        // copy or skip those pixels), so each frame equals a cold one.
+        let scene = |progress: f32, partial: bool, block: bool| {
+            let mut scene = plain_reveal(true, progress);
+            let rounded = |rect, fill| Primitive::Rounded {
+                rect,
+                radius: 6.,
+                fill,
+                border: None,
+                radial: None,
+            };
+            if partial {
+                scene.primitives[3] = rounded(Rect::new(30., 30., 90., 40.), [200, 80, 40, 120]);
+            }
+            if block {
+                scene.primitives[4] = rounded(Rect::new(130., 20., 60., 50.), [240, 200, 20, 255]);
+            }
+            scene
+        };
+        let mut renderer = TreeCpuRenderer::default();
+        let mut hold = scene(0., false, false);
+        hold.opacity = 0.;
+        draw_plain(&mut renderer, &hold);
+        let before = ROW_SCANS.get();
+        let first = draw_plain(&mut renderer, &scene(0.75, false, false));
+        let scanned = ROW_SCANS.get() - before;
+        assert!(scanned > 0, "frame 1 scans the rows it blends");
+        let again = draw_plain(&mut renderer, &scene(0.75, false, false));
+        assert!(again == first, "a repeat differs");
+        assert_eq!(ROW_SCANS.get(), before + scanned, "a repeat scans no row");
+        hold = scene(0., true, false);
+        hold.opacity = 0.;
+        draw_plain(&mut renderer, &hold);
+        assert_eq!(renderer.slide_layer_repairs, 1, "the hold repairs");
+        for (progress, block) in [(0.75, false), (0.85, true)] {
+            let edit = scene(progress, true, block);
+            let shown = draw_plain(&mut renderer, &edit);
+            let fresh = draw_plain(&mut TreeCpuRenderer::default(), &edit);
+            assert!(shown == fresh, "progress {progress}: stale row runs");
+        }
+        assert_eq!(
+            (renderer.slide_layer_builds, renderer.slide_layer_repairs),
+            (1, 2)
+        );
     }
     #[test]
     fn a_fresh_layer_is_not_cleared_again() {

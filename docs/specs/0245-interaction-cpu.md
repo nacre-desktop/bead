@@ -518,6 +518,15 @@ already band-only (`clip_difference`, `grown_band`).
   main thread's flatten builds) and in every damage piece, so a 750×1311 px body with 24 px corners
   stores 947 k of its 983 k pixels directly, with pixels equal to the masked fill
   (`an_opaque_fill_stores_its_interior_directly_and_paints_the_same_pixels`; bench pending).
+- B0576: the slide layer keeps each row's runs (clear, opaque, else mixed; a run under 32 px is
+  mixed), scanned across what the first frame to blend the row shows of it, until its pixels change
+  (a flatten, an adoption, the hold's or a mid-slide repair), so what a slide composes again every
+  frame (the edge bands and side margins around its flat region, roughly 50-90 k of a 750×1311 px
+  layer's px an open frame, and a thin body's whole frames) copies and skips those runs without
+  scanning their alpha again, at most `2 × width / 32 + 3` runs a row (1/8 of its bytes) and with
+  pixels equal to the scan (`row_runs_blend_the_same_pixels_as_the_scan`,
+  `a_slide_layer_keeps_its_row_runs_until_its_pixels_change`); worth at most ~3 % of a slide frame,
+  bench pending.
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen
