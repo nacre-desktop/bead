@@ -117,6 +117,8 @@ local ui = require("bead.ui")
 return ui.Button { id="count", text=ui.bind("label"), on_activate=ui.action("increment") }
 ```
 
+An action's stores table is filled lazily (B0566): a store converts on its first read or write, and `for k, v in s do` visits every store, but `pairs(s)`, `next(s)` and `rawget(s, k)` see only the stores the action has already read or written, because Luau's `pairs`, `next` and `rawget` ignore metatables.
+
 For a live display, derive text in `computed` and bind it. `ui.resolve_for_check` resolves a binding to its current value while the view builds, and the build records that read, so the view rebuilds when the store changes (B0541: it is a subscription, not check-only). A view that reads an undeclared host key will not receive that value. Use a store for editable input and bind it directly to `TextInput.text`.
 
 Render a list store with `ui.Repeat { id = "rows", model = ui.bind("NAME"), key = "id", render = function(item) return ui.Text { text = item.name } end }`: one element per record, keyed by that field (see [hello-status](../../examples/hello-status/)). Other helpers: `ui.alpha(role, alpha)` and `ui.tint(base, over, alpha)` build colour values, `ui.text_width(text, family, size[, weight[, features]])` measures text exactly as it paints (pass the node's `font_weight` and `font_features`; `ui.default_font_family` is the default family), `ui.component(name, schema, render)` wraps a render function with property type checks, and `ui.graph(nodes, edges)` hands graph data to Rust once for [`kit.GraphCanvas`](kit.md). `require("./module")` loads a bundle module; a load that failed (under `pcall`) reports its own error again on a retry, not an import cycle (B0541).
