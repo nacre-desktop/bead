@@ -1623,8 +1623,8 @@ fn scene_fonts(scene: &Scene) -> Result<SharedFontSystem> {
 /// B0350: the system database, loaded once per process and locale. fontdb maps
 /// font files lazily, so what stays resident is face metadata, not font bytes.
 type SystemStamp = Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>;
-static SYSTEM_FONTS: std::sync::Mutex<Option<(SystemStamp, String, SharedFontSystem)>> =
-    std::sync::Mutex::new(None);
+type SystemSlot = std::sync::Mutex<Option<(SystemStamp, String, SharedFontSystem)>>;
+static SYSTEM_FONTS: SystemSlot = std::sync::Mutex::new(None);
 /// shortcut: fontdb's fontconfig `<dir>` list is not parsed, so a custom one is
 /// not stamped; upgrade when a host lists fonts outside the standard directories.
 fn system_font_dirs() -> Vec<std::path::PathBuf> {
@@ -1666,13 +1666,12 @@ fn system_font_stamp(dirs: &[std::path::PathBuf]) -> SystemStamp {
     stamp
 }
 fn cached_system_fonts(
+    slot: &SystemSlot,
     stamp: SystemStamp,
     locale: String,
     load: impl FnOnce() -> Result<FontSystem>,
 ) -> Result<SharedFontSystem> {
-    let mut cached = SYSTEM_FONTS
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut cached = slot.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some((old_stamp, old_locale, fonts)) = cached.as_ref()
         && *old_stamp == stamp
         && *old_locale == locale
@@ -1691,7 +1690,7 @@ fn cached_system_fonts(
 }
 fn system_fonts() -> Result<SharedFontSystem> {
     let stamp = system_font_stamp(&system_font_dirs());
-    cached_system_fonts(stamp, scene_locale(), || Ok(FontSystem::new()))
+    cached_system_fonts(&SYSTEM_FONTS, stamp, scene_locale(), || Ok(FontSystem::new()))
 }
 fn load_scene_fonts(scene: &Scene) -> Result<FontSystem> {
     let start = Instant::now();
@@ -5581,13 +5580,17 @@ mod tests {
             let db = fontdb::Database::new();
             Ok(FontSystem::new_with_locale_and_db("en-US".into(), db))
         };
-        let first = cached_system_fonts(stamp.clone(), "b0350-test".into(), load).unwrap();
-        let again =
-            cached_system_fonts(stamp.clone(), "b0350-test".into(), || panic!("reloaded")).unwrap();
+        // A local slot: other tests fill the process-global one concurrently.
+        let slot = SystemSlot::new(None);
+        let first = cached_system_fonts(&slot, stamp.clone(), "b0350-test".into(), load).unwrap();
+        let again = cached_system_fonts(&slot, stamp.clone(), "b0350-test".into(), || {
+            panic!("reloaded")
+        })
+        .unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
         let mut changed = stamp;
         changed[0].1 = Some(std::time::UNIX_EPOCH);
-        let second = cached_system_fonts(changed, "b0350-test".into(), load).unwrap();
+        let second = cached_system_fonts(&slot, changed, "b0350-test".into(), load).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&first, &second));
         std::fs::remove_dir_all(&dir).unwrap();
         // The real system database: an empty file list reuses one Arc, and the
