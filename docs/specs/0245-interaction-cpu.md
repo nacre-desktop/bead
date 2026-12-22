@@ -477,6 +477,18 @@ already band-only (`clip_difference`, `grown_band`).
   corners, the sides): each piece goes through the fill's repair scratch with its curve guard
   (radius × scale + 4 px on every side, 3-10 × a thin band's own area). Test:
   `a_full_depth_fill_slide_copies_after_its_first_frame_and_equals_a_full_compose`.
+- B0548: a rounded fill's repair scratch no longer pads every side by radius × scale + border + 4
+  px. tiny-skia rasterises a curve the scratch's edge cuts otherwise than a whole one, but cuts an
+  axis-aligned line exactly, so the scratch takes in each corner box (the arc plus the item's pad,
+  half the border and 2 px) that reaches the clip, and nothing else; a long clip that a corner box
+  widens splits at the corners' rows (a tall clip) or columns (a wide one), so its straight part
+  pays no guard. A side band of a slide is then its own width (plus a corner box at each end), and
+  the leading band its own rows. Every caller of `paint_items` gains (`paint_slide`'s pieces, plane
+  bands, partial repairs). Pixels equal the old guard's: the B0442 and B0544 slide tests' references
+  compose each damage rect whole with the old guard (`RepairScratch::old_guard`), and the
+  partial-repair corpus (`partial_repairs_match_full_pixels_with_opaque_background_corners_clip_and_alpha`)
+  still equals a full paint. The B0544 test also counts the scratch: the same pieces took over
+  twice the pixels with the old guard. Bench: pending (Phase B).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

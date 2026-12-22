@@ -3219,6 +3219,11 @@ struct RepairScratch {
     timer: bool,
     /// Lowers `CAP` for tests; zero keeps `CAP`.
     limit: usize,
+    /// B0548: a test reference pads every side as before, and the pixels obtained.
+    #[cfg(test)]
+    old_guard: bool,
+    #[cfg(test)]
+    obtained: u64,
 }
 impl RepairScratch {
     const CAP: usize = 16 * bead_core::cache::MIB;
@@ -3276,6 +3281,10 @@ impl RepairScratch {
         self.pixels = Pixmap::from_vec(pixels, size);
         self.mask = Mask::from_vec(mask, size);
         self.used = Some(std::time::Instant::now());
+        #[cfg(test)]
+        {
+            self.obtained += u64::from(w) * u64::from(h);
+        }
         Ok((
             self.pixels.as_mut().ok_or("repair scratch pixels")?,
             self.mask.as_mut().ok_or("repair scratch mask")?,
@@ -3987,100 +3996,94 @@ fn paint_items(
                 // Match `crate::rounded`: the effective corner radius cannot exceed
                 // either half-dimension, even when a theme uses a pill radius like 9999.
                 let radius = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.);
-                let padding = ((radius * scale).ceil() as u32)
-                    .saturating_add(
-                        border
-                            .as_ref()
-                            .map_or(0, |(_, w)| (*w * scale).ceil() as u32),
-                    )
-                    .saturating_add(4);
-                let x = clip.x.saturating_sub(padding);
-                let y = clip.y.saturating_sub(padding);
-                let right = (clip.x + clip.w).saturating_add(padding).min(width);
-                let bottom = (clip.y + clip.h).saturating_add(padding).min(height);
-                let (w, h) = (right - x, bottom - y);
-                match repair_scratch.obtain(w, h) {
-                    Ok((scratch, scratch_mask)) => {
-                        for row in y..bottom {
-                            let source = ((row * width + x) * 4) as usize;
-                            let dest = ((row - y) * w * 4) as usize;
-                            scratch.data_mut()[dest..dest + w as usize * 4]
-                                .copy_from_slice(&bytes[source..source + w as usize * 4]);
-                        }
-                        for row in clip.y..clip.y + clip.h {
-                            let start = ((row - y) * w + clip.x - x) as usize;
-                            scratch_mask.data_mut()[start..start + clip.w as usize].fill(255);
-                        }
-                        let transform = Transform::from_scale(scale, scale).post_translate(
-                            offset.0 * scale - x as f32,
-                            offset.1 * scale - y as f32,
-                        );
-                        let mut color = Paint::default();
-                        color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
-                        scratch.fill_path(
-                            &path,
-                            &color,
-                            FillRule::Winding,
-                            transform,
-                            Some(&*scratch_mask),
-                        );
-                        if let Some((rgba, line)) = border {
-                            color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-                            scratch.stroke_path(
-                                &path,
-                                &color,
-                                &Stroke {
-                                    width: *line,
-                                    ..Stroke::default()
-                                },
-                                transform,
-                                Some(&*scratch_mask),
-                            );
-                        }
-                        for row in clip.y..clip.y + clip.h {
-                            let source = (((row - y) * w + clip.x - x) * 4) as usize;
-                            let dest = ((row * width + clip.x) * 4) as usize;
-                            bytes[dest..dest + clip.w as usize * 4].copy_from_slice(
-                                &scratch.data()[source..source + clip.w as usize * 4],
-                            );
+                // B0548: tiny-skia rasterises a curve the scratch's edge cuts otherwise than a
+                // whole one, but cuts an axis-aligned line exactly. So the scratch takes in each
+                // corner's box (its arc and the item's pad, as `bounds` above) that reaches the
+                // clip, and no more; a long clip one widens splits at the corners' rows (columns),
+                // its straight part unpadded.
+                let o = border.as_ref().map_or(0., |(_, w)| *w * 0.5) + 2. / scale;
+                let b = Rect::new(r.x - o, r.y - o, r.w + 2. * o, r.h + 2. * o)
+                    .translated(offset.0, offset.1);
+                let (x0, y0) = (b.x * scale, b.y * scale);
+                let (x1, y1) = ((b.x + b.w) * scale, (b.y + b.h) * scale);
+                let k = (radius + 2. * o) * scale;
+                let (xs, ys) = ([(x0, x0 + k), (x1 - k, x1)], [(y0, y0 + k), (y1 - k, y1)]);
+                let guard = |c: Damage| {
+                    let e = [c.x, c.y, c.x + c.w, c.y + c.h].map(|v| v as f32);
+                    let mut s = e;
+                    for ((xa, xz), (ya, yz)) in xs.into_iter().flat_map(|x| ys.map(|y| (x, y))) {
+                        if xa < e[2] && xz > e[0] && ya < e[3] && yz > e[1] {
+                            s = [s[0].min(xa), s[1].min(ya), s[2].max(xz), s[3].max(yz)];
                         }
                     }
-                    Err(_) => {
-                        // A curve guard can span most of the surface. Drop both the
-                        // reusable RGBA scratch and strip mask, then paint directly into
-                        // SHM with a charged full-canvas mask so tiny-skia sees the full
-                        // curve while writes remain restricted to this clip.
-                        drop(std::mem::replace(
-                            &mut mask,
-                            Mask::new(1, 1).ok_or("repair mask placeholder")?,
-                        ));
-                        repair_scratch.release();
-                        let full_mask_bytes = (width as usize)
-                            .checked_mul(height as usize)
-                            .ok_or("repair mask overflow")?;
-                        let mask_charge = repair_scratch.charge_mask(full_mask_bytes)?;
-                        let mut full_mask = Mask::new(width, height).ok_or("full repair mask")?;
-                        for row in clip.y..clip.y + clip.h {
-                            let start = (row * width + clip.x) as usize;
-                            full_mask.data_mut()[start..start + clip.w as usize].fill(255);
-                        }
-                        {
-                            let mut full = PixmapMut::from_bytes(bytes, width, height)
-                                .ok_or("full SHM repair target")?;
-                            let transform = Transform::from_scale(scale, scale)
-                                .post_translate(offset.0 * scale, offset.1 * scale);
+                    let (x, y) = (s[0].floor().max(0.) as u32, s[1].floor().max(0.) as u32);
+                    let right = (s[2].ceil() as u32).min(width);
+                    (x, y, right - x, (s[3].ceil() as u32).min(height) - y)
+                };
+                let (tall, (_, _, w, h)) = (clip.h >= clip.w, guard(clip));
+                let (at, end, (_, lo), (hi, _)) = if tall {
+                    (clip.y, clip.y + clip.h, ys[0], ys[1])
+                } else {
+                    (clip.x, clip.x + clip.w, xs[0], xs[1])
+                };
+                let cut = |v: f32| (v.max(at as f32) as u32).min(end);
+                let (lo, hi) = (cut(lo.ceil()), cut(hi.floor()));
+                let split = lo < hi && if tall { w > clip.w } else { h > clip.h };
+                #[cfg(test)]
+                let split = split && !repair_scratch.old_guard;
+                let spans = if split {
+                    [(at, lo), (lo, hi), (hi, end)]
+                } else {
+                    [(at, end), (end, end), (end, end)]
+                };
+                for (from, to) in spans {
+                    let clip = match (tall, from, to - from) {
+                        (_, _, 0) => continue,
+                        (true, y, h) => Damage { y, h, ..clip },
+                        (false, x, w) => Damage { x, w, ..clip },
+                    };
+                    let (x, y, w, h) = guard(clip);
+                    #[cfg(test)]
+                    let (x, y, w, h) = if repair_scratch.old_guard {
+                        // The guard before B0548: radius × scale, the border, 4 px, every side.
+                        let w = border.map_or(0, |(_, w)| (w * scale).ceil() as u32);
+                        let p = (radius * scale).ceil() as u32 + w + 4;
+                        let (x, y) = (clip.x.saturating_sub(p), clip.y.saturating_sub(p));
+                        let right = (clip.x + clip.w).saturating_add(p).min(width);
+                        let bottom = (clip.y + clip.h).saturating_add(p).min(height);
+                        (x, y, right - x, bottom - y)
+                    } else {
+                        (x, y, w, h)
+                    };
+                    let bottom = y + h;
+                    match repair_scratch.obtain(w, h) {
+                        Ok((scratch, scratch_mask)) => {
+                            for row in y..bottom {
+                                let source = ((row * width + x) * 4) as usize;
+                                let dest = ((row - y) * w * 4) as usize;
+                                scratch.data_mut()[dest..dest + w as usize * 4]
+                                    .copy_from_slice(&bytes[source..source + w as usize * 4]);
+                            }
+                            for row in clip.y..clip.y + clip.h {
+                                let start = ((row - y) * w + clip.x - x) as usize;
+                                scratch_mask.data_mut()[start..start + clip.w as usize].fill(255);
+                            }
+                            let transform = Transform::from_scale(scale, scale).post_translate(
+                                offset.0 * scale - x as f32,
+                                offset.1 * scale - y as f32,
+                            );
                             let mut color = Paint::default();
                             color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
-                            full.fill_path(
+                            scratch.fill_path(
                                 &path,
                                 &color,
                                 FillRule::Winding,
                                 transform,
-                                Some(&full_mask),
+                                Some(&*scratch_mask),
                             );
                             if let Some((rgba, line)) = border {
                                 color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-                                full.stroke_path(
+                                scratch.stroke_path(
                                     &path,
                                     &color,
                                     &Stroke {
@@ -4088,14 +4091,69 @@ fn paint_items(
                                         ..Stroke::default()
                                     },
                                     transform,
-                                    Some(&full_mask),
+                                    Some(&*scratch_mask),
+                                );
+                            }
+                            for row in clip.y..clip.y + clip.h {
+                                let source = (((row - y) * w + clip.x - x) * 4) as usize;
+                                let dest = ((row * width + clip.x) * 4) as usize;
+                                bytes[dest..dest + clip.w as usize * 4].copy_from_slice(
+                                    &scratch.data()[source..source + clip.w as usize * 4],
                                 );
                             }
                         }
-                        drop(full_mask);
-                        drop(mask_charge);
-                        mask = Mask::new(width, damage.h).ok_or("restored damage mask")?;
-                        mask_clip = None;
+                        Err(_) => {
+                            // A curve guard can span most of the surface. Drop both the
+                            // reusable RGBA scratch and strip mask, then paint directly into
+                            // SHM with a charged full-canvas mask so tiny-skia sees the full
+                            // curve while writes remain restricted to this clip.
+                            drop(std::mem::replace(
+                                &mut mask,
+                                Mask::new(1, 1).ok_or("repair mask placeholder")?,
+                            ));
+                            repair_scratch.release();
+                            let full_mask_bytes = (width as usize)
+                                .checked_mul(height as usize)
+                                .ok_or("repair mask overflow")?;
+                            let mask_charge = repair_scratch.charge_mask(full_mask_bytes)?;
+                            let mut full_mask = Mask::new(width, height).ok_or("full repair mask")?;
+                            for row in clip.y..clip.y + clip.h {
+                                let start = (row * width + clip.x) as usize;
+                                full_mask.data_mut()[start..start + clip.w as usize].fill(255);
+                            }
+                            {
+                                let mut full = PixmapMut::from_bytes(bytes, width, height)
+                                    .ok_or("full SHM repair target")?;
+                                let transform = Transform::from_scale(scale, scale)
+                                    .post_translate(offset.0 * scale, offset.1 * scale);
+                                let mut color = Paint::default();
+                                color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
+                                full.fill_path(
+                                    &path,
+                                    &color,
+                                    FillRule::Winding,
+                                    transform,
+                                    Some(&full_mask),
+                                );
+                                if let Some((rgba, line)) = border {
+                                    color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+                                    full.stroke_path(
+                                        &path,
+                                        &color,
+                                        &Stroke {
+                                            width: *line,
+                                            ..Stroke::default()
+                                        },
+                                        transform,
+                                        Some(&full_mask),
+                                    );
+                                }
+                            }
+                            drop(full_mask);
+                            drop(mask_charge);
+                            mask = Mask::new(width, damage.h).ok_or("restored damage mask")?;
+                            mask_clip = None;
+                        }
                     }
                 }
             }
@@ -8308,6 +8366,7 @@ mod tests {
             let started = std::time::Instant::now();
             for region in damage.update(&frame, scene.offset, 1., w, h).unwrap() {
                 renderer.whole = full;
+                renderer.repair_scratch.old_guard = full;
                 let target = ShmTarget {
                     bytes: &mut bytes,
                     width: w,
@@ -8415,6 +8474,7 @@ mod tests {
                     renderer.prepare_on_ui(&scene, scale).unwrap();
                     for region in [Damage::full(w, h), small] {
                         renderer.whole = full;
+                        renderer.repair_scratch.old_guard = full;
                         let target = ShmTarget {
                             bytes: &mut bytes,
                             width: w,
@@ -8535,8 +8595,9 @@ mod tests {
                 (base.bounds.w * scale) as u32,
                 (base.bounds.h * scale) as u32,
             );
-            // Each frame owes its damage and the last frame's (a buffer back), as presented.
-            let run = |full: bool| {
+            // Each frame owes its damage and the last frame's (a buffer back), as presented. The
+            // reference composes each damage rect whole, with the guard before B0548 (`old`).
+            let run = |(full, old): (bool, bool)| {
                 let (mut renderer, mut damage) = (
                     TreeCpuRenderer::default(),
                     crate::damage::FrameDamage::default(),
@@ -8557,6 +8618,7 @@ mod tests {
                     let before = (renderer.slide_steps[0], renderer.slide_why[3]);
                     for &region in regions.iter().chain(&last) {
                         renderer.whole = full;
+                        renderer.repair_scratch.old_guard = old;
                         let target = ShmTarget {
                             bytes: &mut bytes,
                             width: w,
@@ -8573,9 +8635,9 @@ mod tests {
                 }
                 (renderer, shown, served)
             };
-            let (renderer, shown, served) = run(false);
+            let (renderer, shown, served) = run((false, false));
             let case = format!("{edge:?} s{scale} open={open} turn={turn} {border:?}");
-            for (step, (a, b)) in shown.iter().zip(&run(true).1).enumerate() {
+            for (step, (a, b)) in shown.iter().zip(&run((true, true)).1).enumerate() {
                 assert!(
                     a == b,
                     "{case} frame {}: differs from a full compose",
@@ -8587,6 +8649,11 @@ mod tests {
             // region it repaints.
             assert_eq!(renderer.slide_why[0], 1, "{case}: {:?}", renderer.slide_why);
             assert_eq!(served[1..], [true; 11], "{case}: {served:?}");
+            // B0548: the same pieces with the old guard (radius × scale + 4 px on every side) took
+            // over twice the scratch: an edge band takes in only the corner boxes it reaches.
+            let old = run((false, true)).0.repair_scratch.obtained;
+            let new = renderer.repair_scratch.obtained;
+            assert!(new * 2 < old, "{case}: {new} vs {old} scratch px");
         }
     }
     #[test]
