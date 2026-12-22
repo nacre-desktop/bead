@@ -1002,11 +1002,10 @@ impl SceneSource for Source {
                         match receiver.recv_timeout(wait) {
                             Ok(job) => job,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                // B0577: the garbage goes first, so the trim can return its pages.
+                                // B0577: the garbage goes first, so the trim can return its
+                                // pages. A shown session drops its render scratch as well.
                                 source.collect_garbage();
-                                if idle {
-                                    cache.trim_idle();
-                                }
+                                cache.trim_idle();
                                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                 unsafe {
                                     libc::malloc_trim(0);
@@ -4826,7 +4825,8 @@ mod tests {
         let resumed = packet(&events);
         assert_eq!(shadow(&resumed).1, 128. / 255., "the newest palette");
     }
-    /// B0577: a shown source that counts its garbage collections.
+    /// B0577: a shown source that counts its garbage collections, shows the `text` of a model as a
+    /// [`clock`] and stages no scene on Relayout, so that packet carries only a fresh mirror.
     struct Shown {
         scene: Scene,
         deadline: Option<std::time::Instant>,
@@ -4848,8 +4848,13 @@ mod tests {
         ) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
-        fn stage(&mut self, _: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
-            Ok(Some(self.scene.clone()))
+        fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+            if let UiEvent::Model(values) = &event
+                && let Some(bead_core::Value::Text(text)) = values.get("text")
+            {
+                self.scene = clock(text);
+            }
+            Ok((!matches!(event, UiEvent::Relayout)).then(|| self.scene.clone()))
         }
         fn validate(&self) -> Result<(), Box<dyn Error>> {
             Ok(())
@@ -4924,6 +4929,98 @@ mod tests {
             [count(&idle_count), count(&quiet_count), count(&live_count)],
             [1, 1, 0],
             "once per bake; a live deadline holds it"
+        );
+    }
+    /// A scene that shows `text` in the fixture font over the `scene()` fill.
+    fn clock(text: &str) -> Scene {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut clock = scene();
+        (clock.width, clock.bounds) = (80., bead_render::Rect::new(0., 0., 80., 24.));
+        clock.font_files = vec![root.join("../bead-test/fonts/IBMPlexSans.ttf")];
+        clock.primitives.push(bead_render::Primitive::Text {
+            rect: bead_render::Rect::new(0., 0., 80., 24.),
+            text: text.into(),
+            family: "IBM Plex Sans".into(),
+            size: 17.,
+            color: [230, 230, 230, 255],
+            weight: 400,
+            align: None,
+            shadow: None,
+            features: Vec::new(),
+        });
+        clock
+    }
+    fn show_text(text: &str) -> UiEvent {
+        let value = bead_core::Value::Text(text.into());
+        UiEvent::Model(BTreeMap::from([("text".into(), value)]))
+    }
+    /// The retained bytes of a fresh mirror: a Relayout stages no scene, it only reads one.
+    fn mirrored(source: &mut dyn SceneSource, events: &mpsc::Receiver<UiEvent>) -> usize {
+        source.stage(UiEvent::Relayout).unwrap();
+        let settled = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(source.stage(settled).unwrap().is_none());
+        source.warm_retained_bytes().unwrap()
+    }
+    /// The pixels of a baked scene's frame at scale 1.
+    fn painted(scene: &Scene) -> Vec<u8> {
+        let (width, height) = (scene.bounds.w.ceil() as u32, scene.bounds.h.ceil() as u32);
+        let mut bytes = vec![0; width as usize * height as usize * 4];
+        let target = bead_render::ShmTarget {
+            bytes: &mut bytes,
+            width,
+            height,
+            scale: 1.,
+            format: bead_render::PixelFormat::Rgba,
+        };
+        let damage = bead_render::Damage::full(width, height);
+        let frame = &scene.prepared[&1_f32.to_bits()];
+        bead_render::tree::paint(frame, (0., 0.), target, damage).unwrap();
+        bytes
+    }
+    #[test]
+    fn a_quiet_shown_session_drops_its_render_scratch_and_paints_the_same() {
+        // B0577: QUIET_TRIM without a job drops the glyph cache, the fonts and the raster variants
+        // its frame does not show; the next paint equals one from a cache that kept them. A live
+        // deadline (an animation, a pose) keeps them.
+        let begun = std::time::Instant::now();
+        let ticked = |deadline| {
+            let (mut source, events, collected) = shown_worker(clock("12:00"), deadline);
+            // The first accepted frame is a new look, whose Ack drops the scratch already.
+            source.stage(show_text("12:01")).unwrap();
+            settle(source.as_mut(), &events);
+            // Not the Accepted mirror: it counts the old frame the host held until its commit.
+            let warm = mirrored(source.as_mut(), &events);
+            (source, events, collected, warm)
+        };
+        let (mut quiet, events, collected, warm) = ticked(None);
+        let (mut live, live_events, _, live_warm) = ticked(Some(begun + Duration::from_secs(600)));
+        // The collection runs just before the drop, in the same quiet turn.
+        while collected.load(Ordering::SeqCst) == 0 {
+            assert!(
+                begun.elapsed() < QUIET_TRIM * 3,
+                "a quiet shown session trims"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The live worker settled after it, so its quiet period has passed too.
+        std::thread::sleep(Duration::from_secs(1));
+        let dropped = mirrored(quiet.as_mut(), &events);
+        assert!(dropped < warm, "dropped: {dropped} of {warm}");
+        let kept = mirrored(live.as_mut(), &live_events);
+        assert_eq!(kept, live_warm, "a live deadline keeps the scratch");
+        // 12:00 again: its raster was the slot's previous variant (B0424), dropped too.
+        quiet.stage(show_text("12:00")).unwrap();
+        let ready = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        let repainted = quiet.stage(ready).unwrap().expect("the Ready scene");
+        let mut cache = bead_render::tree::TreeCache::default();
+        let [mut a, mut b, mut reference] = [clock("12:00"), clock("12:01"), clock("12:00")];
+        for shown in [&mut a, &mut b, &mut reference] {
+            bake(&mut cache, shown, &[1.]).unwrap();
+        }
+        assert!(painted(&b) != painted(&reference), "the text draws");
+        assert!(
+            painted(&repainted) == painted(&reference),
+            "the same pixels after the drop"
         );
     }
 }
