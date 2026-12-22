@@ -367,6 +367,7 @@ dependencies = [
  "bead-core",
  "cosmic-text",
  "femtovg",
+ "foldhash",
  "fontdb",
  "glow",
  "glutin",

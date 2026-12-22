@@ -4,7 +4,14 @@ use crate::{
     Damage, Rect,
     tree::{Frame, hash_primitive, rect},
 };
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+/// B0564: process-local keys hash with fixed-seed foldhash (deterministic), not SipHash.
+const KEYS: foldhash::quality::FixedState = foldhash::quality::FixedState::with_seed(0);
+#[cfg(test)]
+thread_local! {
+    static GRAPH_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[derive(Clone)]
 struct Record {
     key: u64,
@@ -16,7 +23,7 @@ struct Record {
     geometry: Rect,
     clip: Option<Rect>,
     opacity: u32,
-    graph: Option<Box<crate::Primitive>>,
+    graph: Option<Arc<crate::Primitive>>,
 }
 impl Record {
     fn same_pixels(&self, other: &Self) -> bool {
@@ -127,7 +134,7 @@ fn pair_run(
     n: std::ops::Range<usize>,
     pairs: &mut Vec<(Option<usize>, Option<usize>)>,
 ) {
-    let mut ids = std::collections::HashMap::with_capacity(n.len());
+    let mut ids = std::collections::HashMap::with_capacity_and_hasher(n.len(), KEYS);
     for j in n.clone() {
         ids.entry(new[j].id).or_insert(j);
     }
@@ -217,7 +224,7 @@ impl FrameDamage {
         // Pixels painted from a frozen group are not in `previous`: repaint once in full.
         let changed_size = self.group.take().is_some()
             || self.dimensions != Some((width, height, frame.scale.to_bits()));
-        for item in &frame.items {
+        for (index, item) in frame.items.iter().enumerate() {
             let source = if let Some(raster) = &item.raster {
                 let original = rect(&item.primitive);
                 let (w, h) = raster.extent(original, frame.scale);
@@ -252,23 +259,36 @@ impl FrameDamage {
             } else if let Some(image) = &item.image {
                 image.key
             } else {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
+                let mut h = KEYS.build_hasher();
                 hash_primitive(&item.primitive, false, &mut h);
                 h.finish()
             };
             // Raster and image keys leave out the draw-time opacity, which still changes the pixels.
             let key = if item.primitive.opacity() < 1. {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (key, item.primitive.opacity().to_bits()).hash(&mut h);
-                h.finish()
+                KEYS.hash_one((key, item.primitive.opacity().to_bits()))
             } else {
                 key
             };
-            let mut id = std::collections::hash_map::DefaultHasher::new();
-            item.id.hash(&mut id);
+            // B0564: an unchanged graph keeps last frame's copy; its key leaves out `style.groups`.
+            let graph = matches!(item.primitive, crate::Primitive::Graph { .. }).then(|| {
+                let style = |p: &crate::Primitive| match p {
+                    crate::Primitive::Graph { style, .. } => Some(*style),
+                    _ => None,
+                };
+                self.previous
+                    .get(index)
+                    .filter(|old| old.key == key)
+                    .and_then(|old| old.graph.clone())
+                    .filter(|old| style(old) == style(&item.primitive))
+                    .unwrap_or_else(|| {
+                        #[cfg(test)]
+                        GRAPH_COPIES.set(GRAPH_COPIES.get() + 1);
+                        Arc::new(item.primitive.clone())
+                    })
+            });
             let next = Record {
                 key,
-                id: id.finish(),
+                id: KEYS.hash_one(&item.id),
                 solid: match item.primitive {
                     crate::Primitive::Rounded {
                         radius,
@@ -282,8 +302,7 @@ impl FrameDamage {
                 geometry,
                 clip,
                 opacity: opacity.to_bits(),
-                graph: matches!(item.primitive, crate::Primitive::Graph { .. })
-                    .then(|| Box::new(item.primitive.clone())),
+                graph,
             };
             current.push(next);
         }
@@ -760,6 +779,51 @@ mod tests {
             "the shifted bar stayed clean: {dirty:?}"
         );
         assert!(dirty.iter().all(|d| !(d.x < 100 && d.y >= 90)), "{dirty:?}");
+    }
+    #[test]
+    fn a_pure_offset_move_damages_old_and_new_bounds_and_copies_no_graph() {
+        let mut card = frame(vec![
+            solid("body", Rect::new(10., 10., 100., 80.), None),
+            solid("row", Rect::new(14., 14., 92., 20.), None),
+            crate::tree::Item {
+                image: None,
+                id: "graph".into(),
+                primitive: crate::Primitive::Graph {
+                    rect: Rect::new(20., 40., 60., 40.),
+                    geometry: Default::default(),
+                    camera: Default::default(),
+                    style: Default::default(),
+                    hover: None,
+                    selected: None,
+                    focus: None,
+                },
+                clip: None,
+                raster: None,
+            },
+        ]);
+        let body = |dy: f32| Rect::new(9., 9. + dy, 102., 82.).pixels(1., 300, 300);
+        let mut tracker = FrameDamage::default();
+        tracker.update(&card, (0., 0.), 1., 300, 300).unwrap();
+        let mut copies = 0;
+        for step in 1..=8 {
+            let (from, to) = ((step - 1) as f32 * 2.5, step as f32 * 2.5);
+            let before = GRAPH_COPIES.get();
+            let dirty = tracker.update(&card, (0., to), 1., 300, 300).unwrap();
+            copies += GRAPH_COPIES.get() - before;
+            // The same damage as one step from a fresh tracker: both bounds, merged.
+            let mut fresh = FrameDamage::default();
+            fresh.update(&card, (0., from), 1., 300, 300).unwrap();
+            assert_eq!(dirty, fresh.update(&card, (0., to), 1., 300, 300).unwrap());
+            assert_eq!(dirty, vec![body(from).union(body(to))]);
+        }
+        assert_eq!(copies, 0, "an unchanged graph was copied");
+        // A style change its key leaves out still takes a fresh copy.
+        if let crate::Primitive::Graph { style, .. } = &mut card.items[2].primitive {
+            style.groups[0] = [1, 2, 3, 255];
+        }
+        let before = GRAPH_COPIES.get();
+        tracker.update(&card, (0., 20.), 1., 300, 300).unwrap();
+        assert_eq!(GRAPH_COPIES.get() - before, 1);
     }
     #[test]
     fn hover_is_local_and_removing_a_node_erases_its_old_bounds() {

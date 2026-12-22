@@ -12,6 +12,7 @@ Smallest-change fixes for audit items A3, A4, A5, B1, B2, C1-C4 on the worker an
 - B2: `SnapshotFingerprint` hashes borrowed primitives, layer/clip metadata and reveal substitutions; asset identity/content is compared without cloning the scene or building JSON.
 - C1: a completion channel wakes the event loop when a snapshot job finishes, replacing the 2-ms polling timer; a premature channel close reports failure.
 - C2: the bounded alignment table is retained between damage calculations (at most about 256 KiB per damage tracker instead of a per-frame allocation).
+- B0564: `FrameDamage` hashes item keys, ids and its pairing map with fixed-seed foldhash instead of SipHash (keys stay process-local and deterministic), and a graph item whose key and style equal last frame's at the same index shares that frame's copy, so a pure offset move clones no graph (0 copies over 8 frames, was one per item per frame); damage rects are unchanged.
 - C3: raster validation is reused for the same immutable prepared frame; frames with mutable image payloads still validate.
 - C4: `draw_current` borrows `scene.motion` instead of cloning it.
 
