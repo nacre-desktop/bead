@@ -6,8 +6,9 @@ use crate::{
 };
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-/// B0564: process-local keys hash with fixed-seed foldhash (deterministic), not SipHash.
-const KEYS: foldhash::quality::FixedState = foldhash::quality::FixedState::with_seed(0);
+/// B0564: process-local keys hash with fixed-seed foldhash (deterministic), not SipHash; B0570:
+/// the content, raster and layer keys too.
+pub(crate) const KEYS: foldhash::quality::FixedState = foldhash::quality::FixedState::with_seed(0);
 #[cfg(test)]
 thread_local! {
     static GRAPH_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

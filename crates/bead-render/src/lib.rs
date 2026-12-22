@@ -6,7 +6,7 @@ use cosmic_text::{
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     error::Error,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Instant,
@@ -1026,13 +1026,11 @@ impl Scene {
             if self.motion.as_ref().is_some_and(|m| m.progress == progress) {
                 return;
             }
-            use std::hash::{Hash, Hasher};
             let draw_profile = bead_core::profile::Span::new("reveal_art_draw");
             let (rect, bytes) = (art.draw)(now, None);
             drop(draw_profile);
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut hash);
-            let path = std::path::PathBuf::from(format!("@reveal-art-{:x}.svg", hash.finish()));
+            let hash = damage::KEYS.hash_one(&bytes);
+            let path = std::path::PathBuf::from(format!("@reveal-art-{hash:x}.svg"));
             self.asset_data
                 .retain(|p, _| !p.to_string_lossy().starts_with("@reveal-art-"));
             self.asset_data.insert(path.clone(), bytes);
@@ -2752,7 +2750,7 @@ thread_local! {
 
 fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<std::sync::Arc<Pixmap>> {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = damage::KEYS.build_hasher();
     data.hash(&mut hasher);
     w.hash(&mut hasher);
     h.hash(&mut hasher);
@@ -3278,11 +3276,9 @@ impl ImageCacheKey {
         fit: ImageFit,
         tint: Option<[u8; 4]>,
     ) -> Self {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hasher);
         Self {
             path: path.to_owned(),
-            content_hash: hasher.finish(),
+            content_hash: damage::KEYS.hash_one(bytes),
             width,
             height,
             fit,

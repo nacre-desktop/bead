@@ -2,10 +2,11 @@
 //! Retained subtree ownership and immutable local rasters, independent of pose/clip.
 use crate::{
     CpuRenderer, Damage, PixelFormat, Primitive, Rect, Renderer, Result, Scene, ShmTarget,
+    damage::KEYS,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     path::PathBuf,
     sync::{Arc, OnceLock, Weak},
 };
@@ -615,7 +616,7 @@ impl Frame {
                     return pose.clone();
                 };
                 let own = own.into_iter().cloned().collect::<Vec<_>>();
-                let mut key = std::collections::hash_map::DefaultHasher::new();
+                let mut key = KEYS.build_hasher();
                 pose.layer.key.hash(&mut key);
                 own.hash(&mut key);
                 LayerPose {
@@ -631,7 +632,7 @@ impl Frame {
                 }
             })
             .collect();
-        let mut key = std::collections::hash_map::DefaultHasher::new();
+        let mut key = KEYS.build_hasher();
         self.key.hash(&mut key);
         kept_indices.hash(&mut key);
         Some(Self {
@@ -720,7 +721,7 @@ struct FillTail {
     start: usize,
     first_layer: usize,
     bounds: [u32; 4],
-    hash: std::collections::hash_map::DefaultHasher,
+    hash: foldhash::quality::FoldHasher<'static>,
 }
 /// The trailing run of parentless layers that each own one fill and nothing else (scroll
 /// feedback thumbs): its first primitive and first layer.
@@ -744,7 +745,7 @@ fn rect_bits(r: Rect) -> [u32; 4] {
 }
 fn same_primitive(a: &Primitive, b: &Primitive) -> bool {
     let hash = |p| {
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut hash = KEYS.build_hasher();
         hash_primitive(p, false, &mut hash);
         hash.finish()
     };
@@ -757,7 +758,7 @@ fn layer_key<'a>(
     keys: &[u64],
     child_ids: &[&str],
 ) -> Result<(u64, Vec<&'a str>)> {
-    let mut key = std::collections::hash_map::DefaultHasher::new();
+    let mut key = KEYS.build_hasher();
     let mut own = Vec::new();
     for index in layer.own.clone() {
         let item = items.get(index).ok_or("retained node range invalid")?;
@@ -806,7 +807,7 @@ fn cpu_content_scene(scene: &Scene) -> Scene {
 
 impl SnapshotFingerprint {
     fn content_hash(scene: &Scene, scale: f32) -> u64 {
-        let mut metadata = std::collections::hash_map::DefaultHasher::new();
+        let mut metadata = KEYS.build_hasher();
         scale.to_bits().hash(&mut metadata);
         scene.width.to_bits().hash(&mut metadata);
         for value in [
@@ -1138,7 +1139,7 @@ fn signature(
     scale: f32,
     assets: &mut BTreeMap<std::path::PathBuf, u64>,
 ) -> u64 {
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut hash = KEYS.build_hasher();
     scale.to_bits().hash(&mut hash);
     hash_primitive(primitive, true, &mut hash);
     if matches!(primitive, Primitive::Text { .. }) {
@@ -1150,11 +1151,9 @@ fn signature(
         }
         // Icons repeat across tiles; hash each asset's bytes once per prepare.
         if !assets.contains_key(path) {
-            let mut bytes = std::collections::hash_map::DefaultHasher::new();
-            scene.asset_data.get(path).hash(&mut bytes);
             #[cfg(test)]
             ASSET_HASH_COUNT.set(ASSET_HASH_COUNT.get() + 1);
-            assets.insert(path.clone(), bytes.finish());
+            assets.insert(path.clone(), KEYS.hash_one(scene.asset_data.get(path)));
         }
         assets[path].hash(&mut hash);
     }
@@ -1508,8 +1507,6 @@ impl TreeCache {
         let own = item.clip;
         let mut clipped = item.clone();
         clipped.clip = Some(own.map_or(clip, |own| own.intersect(clip)));
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (template.key, start, band).hash(&mut hasher);
         let (w, h) = (pixels.width(), pixels.height());
         let piece = Item {
             image: None,
@@ -1523,7 +1520,7 @@ impl TreeCache {
                 } else {
                     (start as u32, 0)
                 },
-                key: hasher.finish(),
+                key: KEYS.hash_one((template.key, start, band)),
                 base_key: None,
                 changed: Damage::full(w, h),
                 stretch: None,
@@ -1533,7 +1530,7 @@ impl TreeCache {
         Ok(Some((clipped, piece)))
     }
     fn edge_key(spec: &EdgeSpec<'_>, item: &Item, scale: f32) -> u64 {
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut hash = KEYS.build_hasher();
         let base = item.raster.as_ref().map_or(0, |r| r.key);
         (
             base,
@@ -1901,21 +1898,13 @@ impl TreeCache {
                         _ => None,
                     };
                     let (pixels, key) = if let Some(pixels) = sliced {
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        (
-                            motion.progress.to_bits(),
-                            scale.to_bits(),
-                            pixels.width(),
-                            pixels.height(),
-                        )
-                            .hash(&mut hasher);
-                        (pixels, hasher.finish())
+                        let pose = (motion.progress.to_bits(), scale.to_bits());
+                        let key = KEYS.hash_one((pose, pixels.width(), pixels.height()));
+                        (pixels, key)
                     } else {
                         self.raster.prepare(&content, scale)?;
                         let texture = crate::key(&content.primitives[0], scale);
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        texture.hash(&mut hasher);
-                        let key = hasher.finish();
+                        let key = KEYS.hash_one(&texture);
                         let pixels = self
                             .raster
                             .textures
@@ -1963,7 +1952,7 @@ impl TreeCache {
         for (at, piece) in edge_pieces.into_iter().rev() {
             items.insert(at, piece);
         }
-        let mut key = std::collections::hash_map::DefaultHasher::new();
+        let mut key = KEYS.build_hasher();
         frame.key.hash(&mut key);
         motion.progress.to_bits().hash(&mut key);
         Ok(Some(Frame {
@@ -2426,7 +2415,7 @@ impl TreeCache {
         let mut items = Vec::with_capacity(scene.primitives.len());
         let mut keys = Vec::with_capacity(scene.primitives.len());
         let mut asset_keys = self.seeded_asset_hashes(scene);
-        let mut frame_hash = std::collections::hash_map::DefaultHasher::new();
+        let mut frame_hash = KEYS.build_hasher();
         let mut raster_scene = None;
         let mut fresh_rasters: BTreeMap<u64, (Arc<Pixmap>, (u32, u32))> = BTreeMap::new();
         // Bounds are four finite f32 values. Hash their bits directly instead of
@@ -2591,7 +2580,7 @@ impl TreeCache {
                         )?;
                         let payload = Arc::new(ImagePayload {
                             key: {
-                                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                                let mut hash = KEYS.build_hasher();
                                 key.hash(&mut hash);
                                 "upload-image".hash(&mut hash);
                                 hash.finish()
@@ -2689,9 +2678,8 @@ impl TreeCache {
                 _ => None,
             };
             let (key, stretch) = if let Some((size, cut, shape)) = template {
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                (size, shape.map(f32::to_bits), scale.to_bits()).hash(&mut hash);
-                (hash.finish(), Some(cut))
+                let resized = KEYS.hash_one((size, shape.map(f32::to_bits), scale.to_bits()));
+                (resized, Some(cut))
             } else if self.image_policy == ImagePolicy::Dense && baked.is_some() {
                 (source_key, Some(0))
             } else {
@@ -3153,7 +3141,7 @@ fn plane_copy_plan(
     if !kind.is_empty() || shift.0 != 0. {
         return Err(kind);
     }
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut hash = KEYS.build_hasher();
     let bits = [at.0, at.1, scale].map(f32::to_bits);
     (clip, format == PixelFormat::Bgra, bits).hash(&mut hash);
     (flat, item.raster.as_ref().map(|r| r.key)).hash(&mut hash);
@@ -4568,7 +4556,7 @@ impl SlideContent {
     }
     /// Identity of the content's pixels: its primitives, own clips and rasters at a scale and format.
     fn key(&self, scene: &Scene, frame: &Frame, scale: f32, format: PixelFormat) -> u64 {
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut hash = KEYS.build_hasher();
         (
             scale.to_bits(),
             format == PixelFormat::Rgba,
@@ -4769,7 +4757,7 @@ impl TreeCpuRenderer {
         // while the (adopted) frame stays the same, so the bounds belong to its key.
         let content = {
             use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let mut hasher = KEYS.build_hasher();
             frame.key.hash(&mut hasher);
             let b = scene.bounds;
             [b.x, b.y, b.w, b.h].map(f32::to_bits).hash(&mut hasher);
@@ -9860,6 +9848,41 @@ mod tests {
         assert!(Arc::ptr_eq(&old, &previous));
     }
     #[test]
+    fn content_keys_change_with_one_field_and_one_font_file() {
+        // B0570: the shared fixed-seed hasher still keys each hashed field.
+        let mut view = scene();
+        view.layers.clear();
+        view.font_files = vec!["a.ttf".into(), "b.ttf".into()];
+        view.primitives = vec![Primitive::Text {
+            rect: Rect::new(0., 0., 64., 24.),
+            text: "same".into(),
+            family: "IBM Plex Sans".into(),
+            size: 14.,
+            color: [255, 255, 255, 255],
+            weight: 400,
+            align: None,
+            shadow: None,
+            features: Vec::new(),
+        }];
+        let keys = |view: &Scene| {
+            let raster = signature(view, &view.primitives[0], 1., &mut BTreeMap::new());
+            (raster, SnapshotFingerprint::content_hash(view, 1.))
+        };
+        let base = keys(&view);
+        assert_eq!(keys(&view.clone()), base, "deterministic");
+        let mut field = view.clone();
+        if let Primitive::Text { weight, .. } = &mut field.primitives[0] {
+            *weight = 401;
+        }
+        let mut font = view.clone();
+        font.font_files[1] = "c.ttf".into();
+        for (what, changed) in [("one field", field), ("one font file", font)] {
+            let (raster, content) = keys(&changed);
+            assert_ne!(raster, base.0, "{what}: raster key");
+            assert_ne!(content, base.1, "{what}: content hash");
+        }
+    }
+    #[test]
     fn duplicate_text_shares_immutable_pixels_and_keeps_its_own_delta() {
         let mut view = scene();
         view.layers.clear();
@@ -10963,7 +10986,7 @@ mod tests {
                 .items
                 .iter()
                 .map(|item| {
-                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    let mut hash = KEYS.build_hasher();
                     hash_primitive(&item.primitive, false, &mut hash);
                     let raster = item
                         .raster
@@ -12174,13 +12197,13 @@ mod tests {
         ));
         assert_eq!(cache.entries.len(), 1);
         // The frame and damage identity still see the change.
-        let mut a = std::collections::hash_map::DefaultHasher::new();
-        let mut b = std::collections::hash_map::DefaultHasher::new();
+        let mut a = KEYS.build_hasher();
+        let mut b = KEYS.build_hasher();
         hash_primitive(&image_scene_at(1.).primitives[0], false, &mut a);
         hash_primitive(&image_scene_at(0.5).primitives[0], false, &mut b);
         assert_ne!(a.finish(), b.finish());
         let key = |opacity| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = KEYS.build_hasher();
             hash_primitive(&image_scene_at(opacity).primitives[0], true, &mut h);
             h.finish()
         };
@@ -12196,7 +12219,7 @@ mod tests {
             scene
         };
         let key = |opacity| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = KEYS.build_hasher();
             hash_primitive(&tinted(opacity, 200).primitives[0], true, &mut h);
             h.finish()
         };
