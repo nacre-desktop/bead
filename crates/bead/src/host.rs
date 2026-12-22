@@ -1435,6 +1435,9 @@ impl SceneSource for FolderView {
     fn wakeup_at(&self) -> Option<std::time::Instant> {
         self.session.preview_deadline()
     }
+    fn collect_garbage(&mut self) {
+        self.session.collect_garbage();
+    }
     fn frame_interval(&mut self, interval: Duration) {
         self.session.set_frame_interval(interval);
     }

@@ -899,6 +899,13 @@ impl LuauFrontEnd {
         *self.vm.borrow_mut() = None;
         self.vm_reason.set("idle_release");
     }
+    /// B0577: a full collection of the markup VM between builds; the bytes it holds after it.
+    pub(super) fn collect_garbage(&self) -> usize {
+        self.vm.borrow().as_ref().map_or(0, |vm| {
+            let _ = vm.lua.gc_collect();
+            vm.lua.used_memory()
+        })
+    }
     pub(super) fn animation_deadline(&self) -> Option<Instant> {
         let animations = self.animations.borrow();
         animations.next_frame(animations.armed?)

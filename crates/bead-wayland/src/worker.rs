@@ -9,6 +9,8 @@ use std::{
     thread::JoinHandle,
 };
 const STACK_BYTES: usize = 2 * bead_core::cache::MIB;
+/// B0577: a shown session (a bar, an open panel) with no job for this long trims like an idle one.
+const QUIET_TRIM: std::time::Duration = std::time::Duration::from_secs(5);
 fn stack_charge(requested: Option<&str>) -> usize {
     requested
         .and_then(|value| value.parse::<usize>().ok())
@@ -772,6 +774,22 @@ fn next_job(
     }
     receiver.recv()
 }
+/// B0577: how long to wait for a job before the trim a bake made due: 250 ms once idle, and
+/// `QUIET_TRIM` while shown unless a deadline (animation, pose) or an image to hydrate is live.
+fn quiet(
+    needs_trim: bool,
+    idle: bool,
+    source: &dyn SceneSource,
+    cache: &bead_render::tree::TreeCache,
+) -> Option<std::time::Duration> {
+    if !needs_trim {
+        None
+    } else if idle {
+        Some(std::time::Duration::from_millis(250))
+    } else {
+        (source.wakeup_at().is_none() && cache.next_prefetch().is_none()).then_some(QUIET_TRIM)
+    }
+}
 fn release_cached_prepared(
     cache: &mut bead_render::tree::TreeCache,
     expected: &[Weak<bead_render::tree::Frame>],
@@ -980,11 +998,15 @@ impl SceneSource for Source {
                     }
                     let job = if let Some(job) = queue.pop_front() {
                         job
-                    } else if idle && needs_trim {
-                        match receiver.recv_timeout(std::time::Duration::from_millis(250)) {
+                    } else if let Some(wait) = quiet(needs_trim, idle, source.as_ref(), &cache) {
+                        match receiver.recv_timeout(wait) {
                             Ok(job) => job,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                cache.trim_idle();
+                                // B0577: the garbage goes first, so the trim can return its pages.
+                                source.collect_garbage();
+                                if idle {
+                                    cache.trim_idle();
+                                }
                                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                 unsafe {
                                     libc::malloc_trim(0);
@@ -1053,6 +1075,7 @@ impl SceneSource for Source {
                                 continue;
                             }
                             needs_trim = false;
+                            source.collect_garbage();
                             cache.trim_idle();
                             #[cfg(all(target_os = "linux", target_env = "gnu"))]
                             unsafe {
@@ -4802,5 +4825,105 @@ mod tests {
         assert!(source.resume().unwrap().is_none());
         let resumed = packet(&events);
         assert_eq!(shadow(&resumed).1, 128. / 255., "the newest palette");
+    }
+    /// B0577: a shown source that counts its garbage collections.
+    struct Shown {
+        scene: Scene,
+        deadline: Option<std::time::Instant>,
+        collected: Arc<AtomicUsize>,
+    }
+    impl SceneSource for Shown {
+        fn warm_retained_bytes(&self) -> Option<usize> {
+            Some(0)
+        }
+        fn wakeup_at(&self) -> Option<std::time::Instant> {
+            self.deadline
+        }
+        fn collect_garbage(&mut self) {
+            self.collected.fetch_add(1, Ordering::SeqCst);
+        }
+        fn watch(
+            &mut self,
+            _: Box<dyn Fn(Result<(), String>) + Send>,
+        ) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn stage(&mut self, _: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+            Ok(Some(self.scene.clone()))
+        }
+        fn validate(&self) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn state_summary(&self) -> String {
+            String::new()
+        }
+        fn commit(&mut self) -> bool {
+            true
+        }
+        fn error_scene(&mut self, _: String) -> Scene {
+            scene()
+        }
+    }
+    /// A worker that shows `shown` (accepted), and its garbage collection count.
+    fn shown_worker(
+        shown: Scene,
+        deadline: Option<std::time::Instant>,
+    ) -> (
+        Box<dyn SceneSource>,
+        mpsc::Receiver<UiEvent>,
+        Arc<AtomicUsize>,
+    ) {
+        let collected = Arc::new(AtomicUsize::new(0));
+        let count = collected.clone();
+        let mut source: Box<dyn SceneSource> = Box::new(Source::new(
+            Box::new(move || {
+                Ok(Box::new(Shown {
+                    scene: shown,
+                    deadline,
+                    collected: count,
+                }))
+            }),
+            scene(),
+        ));
+        let (sender, receiver) = mpsc::channel();
+        source.services(Box::new(move |event| {
+            let _ = sender.send(event);
+        }));
+        source.stage(UiEvent::Reload).unwrap();
+        settle(source.as_mut(), &receiver);
+        (source, receiver, collected)
+    }
+    #[test]
+    fn idle_and_quiet_shown_sessions_collect_their_luau_garbage() {
+        // B0577: Idle(true) collects at once; a shown session once it had no job for QUIET_TRIM,
+        // and not while a deadline (an animation, a pose) is live.
+        let begun = std::time::Instant::now();
+        let far = begun + Duration::from_secs(600);
+        let (mut idle, _idle_events, idle_count) = shown_worker(scene(), None);
+        let (_quiet, _quiet_events, quiet_count) = shown_worker(scene(), None);
+        let (_live, _live_events, live_count) = shown_worker(scene(), Some(far));
+        idle.set_idle(true);
+        while idle_count.load(Ordering::SeqCst) == 0 {
+            assert!(
+                begun.elapsed() < Duration::from_secs(4),
+                "idle collects at once"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while quiet_count.load(Ordering::SeqCst) == 0 {
+            assert!(
+                begun.elapsed() < QUIET_TRIM * 3,
+                "a quiet shown session collects"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(begun.elapsed() >= QUIET_TRIM, "only after the quiet period");
+        std::thread::sleep(Duration::from_secs(1));
+        let count = |n: &AtomicUsize| n.load(Ordering::SeqCst);
+        assert_eq!(
+            [count(&idle_count), count(&quiet_count), count(&live_count)],
+            [1, 1, 0],
+            "once per bake; a live deadline holds it"
+        );
     }
 }

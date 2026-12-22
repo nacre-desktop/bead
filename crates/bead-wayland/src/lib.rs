@@ -733,6 +733,9 @@ pub trait SceneSource {
         None
     }
     fn set_idle(&mut self, _idle: bool) {}
+    /// B0577: a full collection of the source's Luau garbage, on the worker before it trims: after
+    /// `set_idle(true)`, and once a shown source has had no job for 5 s with no deadline live.
+    fn collect_garbage(&mut self) {}
     /// Content viewports; other wheel targets keep their original single gesture event.
     fn scroll_regions(&self) -> Vec<Rect> {
         Vec::new()

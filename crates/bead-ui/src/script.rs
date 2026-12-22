@@ -349,6 +349,12 @@ impl Script {
             result
         }
     }
+    /// B0577: a full collection of the behaviour VM; the bytes both VMs hold after it. The action
+    /// VM needs none: a successful action ends with two (`reset_action`), a failed one drops it.
+    pub fn collect_garbage(&self) -> usize {
+        let _ = self.lua.gc_collect();
+        self.memory_bytes()
+    }
     pub fn memory_bytes(&self) -> usize {
         self.lua.used_memory()
             + self

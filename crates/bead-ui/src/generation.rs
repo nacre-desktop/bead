@@ -400,6 +400,10 @@ impl Generation {
             frontend.release_vm();
         }
     }
+    pub(super) fn collect_garbage(&self) -> usize {
+        let markup = self.markup_frontend.as_ref();
+        self.script.collect_garbage() + markup.map_or(0, frontend::LuauFrontEnd::collect_garbage)
+    }
     pub(super) fn markup_resource_bytes(&self) -> (usize, usize, usize) {
         self.markup_frontend
             .as_ref()

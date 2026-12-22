@@ -1511,6 +1511,13 @@ impl Session {
             generation.release_markup_vm();
         }
     }
+    /// B0577: a full collection of the behaviour and markup VMs, so a trim after it can return the
+    /// pages their garbage held; the bytes the VMs hold after it.
+    pub fn collect_garbage(&self) -> usize {
+        self.generation
+            .as_ref()
+            .map_or(0, Generation::collect_garbage)
+    }
     pub fn resource_counts(&self) -> String {
         let (compiled, values, markup_vm) = self
             .generation
@@ -1577,6 +1584,30 @@ fn merged_palette(base: &Palette, overlay: Option<&Palette>) -> Palette {
 #[cfg(test)]
 mod warm_tests {
     use super::*;
+    #[test]
+    fn collect_garbage_frees_what_the_behaviour_load_and_the_markup_build_left() {
+        // B0577: each leaves its junk (about 2.4 MB) allocated until a collection.
+        let fixture = crate::tests::Fixture::new();
+        let junk = "local junk = {} for i = 1, 30000 do junk[i] = {i} end\n";
+        let behavior = format!("{junk}return {{stores = {{}}, actions = {{}}, computed = {{}}}}");
+        let main = format!("{junk}return require('bead.ui').Panel{{id='p',width=100,height=40}}");
+        fs::create_dir_all(fixture.0.join("ui")).unwrap();
+        fs::write(fixture.0.join("ui/behavior.luau"), behavior).unwrap();
+        fs::write(fixture.0.join("ui/main.luau"), main).unwrap();
+        let mut session = fixture.session();
+        session.entry = "ui/main.luau".into();
+        let scene = session.reload().unwrap();
+        session.check_sources().unwrap();
+        session.commit(scene);
+        let generation = session.generation.as_ref().unwrap();
+        let script = generation.script.memory_bytes();
+        let markup = generation.markup_resource_bytes().2;
+        let after = session.collect_garbage();
+        let script_after = generation.script.memory_bytes();
+        let mib = bead_core::cache::MIB;
+        assert!(script_after + mib < script, "{script_after} of {script}");
+        assert!(after - script_after + mib < markup, "{after} of {markup}");
+    }
     #[test]
     fn accepted_sources_and_palette_are_checked_without_a_pending_reload() {
         let fixture = crate::tests::Fixture::new();

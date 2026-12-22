@@ -46,6 +46,7 @@ Fix 3 is the Bead half of the closed-panel keep-alive: the host pauses by reacti
 
 Not changed: markup VMs of kept-alive or parked panels (warm panels spend that memory on purpose, B0270/N0231); the 120 s `PANEL_KEEP_ALIVE`. Nacre gets fixes 1 and 2 at its next pin bump; fix 3 needs the adapter change above.
 B0540: a surface's frame samples (render, frame, callback, presentation, and GL acquire, swap and activate), read only at exit by the `METRICS` lines and the report, keep the newest 4096 of each (up to twice that between trims); before, each grew by about one per committed frame for the life of the process.
+B0577: before it trims, the worker asks its source for a full Luau collection (`SceneSource::collect_garbage`, a no-op by default; the folder host forwards it to `Session::collect_garbage`, which collects the behaviour and markup VMs, and a host's own adapter does the same): after `set_idle(true)`, and for a shown session (a bar, an open panel) once it has had no job for 5 s with no deadline live and no image to hydrate, which then also runs `malloc_trim`; before, a never-idle session never collected or trimmed, so its VMs kept every build's garbage (measured on a host bar: markup VM 1.5-4.6 MB with garbage, behaviour and action VMs 0.61-0.76 MB; the action VM was already collected after each action).
 
 ## Budget overruns degrade (B0318)
 
