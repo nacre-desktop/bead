@@ -51,11 +51,13 @@ impl Mirror {
     /// Read `source` into a new `last`, sharing `last`'s accessibility tree, summary and
     /// saved state while the source's state revision is unchanged, and through an animation
     /// (B0391): every frame commits, but the copies are rebuilt only on the frame that ends it.
+    /// B0562: the summary and the resource line are built only when a diagnostic reads them.
     fn read(
         source: &dyn SceneSource,
         cache: &bead_render::tree::TreeCache,
         stack_bytes: usize,
         (resource_jobs, restores): (u64, u64),
+        (read_summary, read_resources): (bool, bool),
         animation_frame: bool,
         last: &mut Arc<Self>,
     ) -> Arc<Self> {
@@ -96,10 +98,16 @@ impl Mirror {
             },
             summary: if same {
                 last.summary.clone()
-            } else {
+            } else if read_summary {
                 source.state_summary().into()
+            } else {
+                Arc::default()
             },
-            resources: source.resource_counts(),
+            resources: if read_resources {
+                source.resource_counts()
+            } else {
+                String::new()
+            },
             saved_state: if same {
                 last.saved_state.clone()
             } else {
@@ -522,6 +530,9 @@ pub struct Source {
     /// staged them all comes back, its state is the saved state (the mirror holds an older one).
     restoring: Option<serde_json::Value>,
     restores: u64,
+    /// B0562: (summary, resource line) for mirror reads; only diagnostics print them: the
+    /// summary under verbose logging or `BEAD_PRIVATE_INPUT_PROOF`, the resources under verbose.
+    diagnostics: (bool, bool),
     current: Scene,
     candidate: Option<Scene>,
     viewport: Option<(u32, u32)>,
@@ -550,6 +561,11 @@ impl Source {
             resource_jobs: 0,
             restoring: None,
             restores: 0,
+            diagnostics: (
+                bead_core::profile::verbose()
+                    || std::env::var_os("BEAD_PRIVATE_INPUT_PROOF").is_some(),
+                bead_core::profile::verbose(),
+            ),
             current: fallback,
             candidate: None,
             viewport: None,
@@ -879,6 +895,7 @@ impl SceneSource for Source {
         let retired = self.retired.clone();
         let dead = self.dead.clone();
         let pending = self.pending.clone();
+        let diagnostics = self.diagnostics;
         // Leave Rust's stack-size policy intact; only admission accounting reads
         // the request, conservatively charging at least the ordinary default.
         let stack_bytes = stack_charge(std::env::var("RUST_MIN_STACK").ok().as_deref());
@@ -1114,6 +1131,7 @@ impl SceneSource for Source {
                                             &cache,
                                             stack_bytes,
                                             (resource_jobs, restores),
+                                            diagnostics,
                                             animation_frame,
                                             &mut mirrored,
                                         )),
@@ -1173,6 +1191,7 @@ impl SceneSource for Source {
                                         &cache,
                                         stack_bytes,
                                         (resource_jobs, restores),
+                                        diagnostics,
                                         animation_frame,
                                         &mut mirrored,
                                     )),
@@ -1341,6 +1360,7 @@ impl SceneSource for Source {
                                                         &cache,
                                                         stack_bytes,
                                                         (resource_jobs, restores),
+                                                        diagnostics,
                                                         animation_frame,
                                                         &mut mirrored,
                                                     )),
@@ -1363,6 +1383,7 @@ impl SceneSource for Source {
                                                             &cache,
                                                             stack_bytes,
                                                             (resource_jobs, restores),
+                                                            diagnostics,
                                                             animation_frame,
                                                             &mut mirrored,
                                                         )),
@@ -2481,6 +2502,53 @@ mod tests {
         };
         assert!(mock.scroll_viewports().is_empty());
     }
+    /// B0562: a mirror read builds the summary and the resource line only for a diagnostic.
+    #[test]
+    fn b0562_mirror_builds_summary_and_resources_only_for_diagnostics() {
+        struct Counted(Arc<AtomicUsize>);
+        impl SceneSource for Counted {
+            fn watch(
+                &mut self,
+                _: Box<dyn Fn(Result<(), String>) + Send>,
+            ) -> Result<(), Box<dyn Error>> {
+                Ok(())
+            }
+            fn stage(&mut self, _: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+                Ok(None)
+            }
+            fn validate(&self) -> Result<(), Box<dyn Error>> {
+                Ok(())
+            }
+            fn state_summary(&self) -> String {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                r#"{"count":1}"#.into()
+            }
+            fn resource_counts(&self) -> String {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                "markup_vm_bytes=4096".into()
+            }
+            fn commit(&mut self) -> bool {
+                true
+            }
+            fn error_scene(&mut self, _: String) -> Scene {
+                scene()
+            }
+        }
+        let builds = Arc::new(AtomicUsize::new(0));
+        let source = Counted(builds.clone());
+        let cache = bead_render::tree::TreeCache::default();
+        let mut last = Arc::new(Mirror::default());
+        let read = |wanted, last: &mut Arc<Mirror>| {
+            Mirror::read(&source, &cache, 0, (0, 0), wanted, false, last)
+        };
+        let quiet = read((false, false), &mut last);
+        assert_eq!(builds.load(Ordering::SeqCst), 0, "no diagnostic, no build");
+        assert_eq!((&*quiet.summary, quiet.resources.as_str()), ("", ""));
+        let verbose = read((true, true), &mut last);
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        assert_eq!(*verbose.summary, source.state_summary());
+        assert_eq!(verbose.resources, source.resource_counts());
+    }
     #[test]
     fn settled_packets_share_state_copies_until_the_source_revision_changes() {
         struct Settled {
@@ -2531,6 +2599,7 @@ mod tests {
                 }),
                 scene(),
             );
+            source.diagnostics = (true, true); // as under verbose logging (B0562)
             let (sender, receiver) = mpsc::channel();
             source.services(Box::new(move |event| {
                 let _ = sender.send(event);
@@ -2626,6 +2695,7 @@ mod tests {
                 }),
                 scene(),
             );
+            source.diagnostics = (true, true); // as under verbose logging (B0562)
             let (sender, receiver) = mpsc::channel();
             source.services(Box::new(move |event| {
                 let _ = sender.send(event);
@@ -3315,6 +3385,7 @@ mod tests {
             }),
             scene(),
         );
+        source.diagnostics = (true, true); // as under verbose logging (B0562)
         let (sender, receiver) = mpsc::channel();
         source.services(Box::new(move |event| {
             let _ = sender.send(event);
