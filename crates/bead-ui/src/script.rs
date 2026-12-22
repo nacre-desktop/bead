@@ -773,6 +773,47 @@ return {stores={x=slot.x,y=slot.y},actions={},computed={}}"#,
         );
     }
 
+    #[test]
+    fn calendar_module_builds_month_grids_in_behavior_scripts() {
+        let script = Script::load(
+            br#"local c=require("bead.widgets.calendar")
+local function eq(a,b,what) assert(a==b,what..": "..tostring(a).." vs "..tostring(b)) end
+-- weekday: 0 is Sunday
+eq(c.weekday(2000,1,1),6,"2000-01-01") eq(c.weekday(2026,12,22),2,"2026-12-22")
+eq(c.weekday(1900,3,1),4,"1900-03-01") eq(c.weekday(2100,2,28),0,"2100-02-28")
+-- step
+local function st(y,m,d) local a,b=c.step(y,m,d) return a*100+b end
+eq(st(2026,12,1),202701,"+1 from Dec") eq(st(2026,1,-1),202512,"-1 from Jan")
+eq(st(2026,12,25),202901,"+25") eq(st(2026,3,-13),202502,"-13") eq(st(2026,5,0),202605,"0")
+-- every month starts on every weekday under both first weekdays; always 42 cells, in-month days are 1..n in order
+local seen={}
+for y=2026,2028 do for m=1,12 do for first=0,1 do
+    local g=c.grid(y,m,first,"")
+    eq(#g,42,"cells") eq((c.weekday(y,m,1)-first)%7,(function() for i,x in g do if x.in_month then return i-1 end end end)(),"lead")
+    local n=0 for _,x in g do if x.in_month then n+=1 eq(x.day,n,"order") end eq(x.is_today,false,"no today") end
+    seen[first.."/"..c.weekday(y,m,1)]=true
+    local days={31,28,31,30,31,30,31,31,30,31,30,31} days[2]=(y==2028) and 29 or 28
+    eq(n,days[m],"days in month")
+end end end
+local n=0 for _ in seen do n+=1 end eq(n,14,"each start weekday under both first weekdays")
+-- leap February 2028 (Tuesday 1st): Sunday-first leads 2, Monday-first leads 1; 29th is in month, 30th is not
+local g=c.grid(2028,2,0,"") eq(g[3].day,1,"leap start") eq(g[31].day,29,"29th") eq(g[31].in_month,true,"29 in") eq(g[32].day,1,"March 1") eq(g[32].in_month,false,"March out")
+eq(g[1].day,30,"Jan 30") eq(g[1].in_month,false,"Jan out") eq(g[1].month,1,"Jan month")
+eq(c.grid(2028,2,1,"")[2].day,1,"monday-first leap start")
+-- a 6-row month: May 2026 starts Friday, so Sunday-first it spans six rows
+local six=c.grid(2026,5,0,"") eq(six[1].day,26,"May 2026 starts Friday: leads Apr 26") eq(six[36].day,31,"May 31 in row 6") eq(six[36].in_month,true,"row 6")
+-- today marks only its own in-month cell
+local t=c.grid(2026,12,1,"2026-12-22") local marked=0
+for i,x in t do if x.is_today then marked+=1 eq(x.day,22,"today day") eq(x.in_month,true,"today in") end end eq(marked,1,"one today")
+-- the same date text on an out-of-month cell (Nov 30 shown in December) is never today
+for _,x in c.grid(2026,12,1,"2026-11-30") do eq(x.is_today,false,"adjacent month today") end
+return {stores={ok=true},actions={},computed={}}"#,
+            Path::new("behavior.luau"),
+        )
+        .unwrap();
+        assert_eq!(script.schema().unwrap().get("ok"), Some(&Value::Bool(true)));
+    }
+
     fn napping(src: &str) -> Script {
         let script = Script::load(src.as_bytes(), Path::new("nap.luau")).unwrap();
         let nap = script
