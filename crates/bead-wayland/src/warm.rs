@@ -2,6 +2,9 @@
 //! Dormant sources own no surfaces. Payload-free model hints wait for resume.
 use crate::{SceneSource, UiEvent};
 use std::collections::{BTreeMap, VecDeque};
+/// B0565: a prepare never shown waits this long in its closing slot for its packets, so a slow
+/// first prepare still parks.
+const PREWARM_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub(super) struct Entry {
     pub epoch: u64,
@@ -12,10 +15,10 @@ pub(super) struct Entry {
     name: String,
     bytes: usize,
 }
-/// Dormant entries, oldest first, (B0392) one source retired mid-close with its budget, and
-/// (B0416) the newest palette commit's generation.
+/// Dormant entries, oldest first, (B0392) sources retired mid-close with their budgets, (B0565)
+/// one per view, and (B0416) the newest palette commit's generation.
 #[derive(Default)]
-pub(super) struct Cache(VecDeque<Entry>, Option<(Entry, usize)>, u64);
+pub(super) struct Cache(VecDeque<Entry>, Vec<(Entry, usize)>, u64);
 /// The admission charge of a dormant source named with `name` bytes, if it fits `budget`.
 pub(super) fn charge(source: &dyn SceneSource, name: usize, budget: usize) -> Option<usize> {
     if !source.dormant_ready() {
@@ -84,7 +87,7 @@ impl Cache {
         self.trace();
     }
     /// B0392: a source retired before its close transaction was acknowledged waits here, replacing
-    /// an older one; `handle_event` acknowledges its own packets and parks it once it is dormant.
+    /// its view's older one; `handle_event` acknowledges its own packets and parks it once dormant.
     pub fn park_closing(
         &mut self,
         overlay: bool,
@@ -102,7 +105,10 @@ impl Cache {
                 source.warm_retained_bytes()
             );
         }
-        self.1 = admitted.then(|| {
+        // B0565: another view's closing source stays.
+        self.1
+            .retain(|(entry, _)| entry.overlay != overlay || entry.name != name);
+        if admitted {
             let entry = Entry {
                 overlay,
                 name,
@@ -111,12 +117,12 @@ impl Cache {
                 extent: None,
                 bytes: 0,
             };
-            (entry, budget)
-        });
+            self.1.push((entry, budget));
+        }
     }
     /// B0405: a closed source parks. One that never heard its close (a prepared panel never
     /// shown) hears it once and waits in the closing slot; true when it does, so the caller
-    /// arms `drop_closing`.
+    /// arms `expire_closing`.
     pub fn park_closed(
         &mut self,
         overlay: bool,
@@ -139,7 +145,7 @@ impl Cache {
     }
     /// B0412: the parked or closing source `epoch` remembers its view's last open content extent.
     pub fn set_extent(&mut self, overlay: bool, epoch: u64, extent: Option<(u32, u32)>) {
-        let closing = self.1.as_mut().map(|(entry, _)| entry);
+        let closing = self.1.iter_mut().map(|(entry, _)| entry);
         for entry in self.0.iter_mut().chain(closing) {
             if entry.overlay == overlay && entry.epoch == epoch {
                 entry.extent = extent;
@@ -164,32 +170,44 @@ impl Cache {
     }
     /// B0416: unless a newer commit armed since, each parked source takes `palette` in the
     /// background; `handle_event` acknowledges its packets. One that cannot stage it retires.
+    /// B0565: a closing one takes it after its own packets, so a late park is not stale.
     pub fn dormant_palette(&mut self, generation: u64, palette: &BTreeMap<String, [u8; 4]>) {
         if generation == self.2 {
-            self.0
-                .retain_mut(|entry| entry.source.dormant_palette(palette.clone()).is_ok());
+            let staged = |entry: &mut Entry| entry.source.dormant_palette(palette.clone()).is_ok();
+            self.0.retain_mut(staged);
+            self.1.retain_mut(|(entry, _)| staged(entry));
         }
     }
-    /// A closing source not acknowledged in time retires as a cold one does.
+    /// A panel's closing source not acknowledged in time retires as a cold one does: a shown one
+    /// after `grace`, (B0565) a prepare never shown after PREWARM_BACKSTOP.
+    pub fn expire_closing<T: 'static>(
+        handle: &calloop::LoopHandle<'static, T>,
+        epoch: u64,
+        shown: bool,
+        grace: std::time::Duration,
+        cache: fn(&mut T) -> &mut Self,
+    ) -> Result<calloop::RegistrationToken, calloop::InsertError<calloop::timer::Timer>> {
+        let after = if shown { grace } else { PREWARM_BACKSTOP };
+        let timer = calloop::timer::Timer::from_duration(after);
+        handle.insert_source(timer, move |_, _, state| {
+            cache(state).drop_closing(false, epoch);
+            calloop::timer::TimeoutAction::Drop
+        })
+    }
+    fn closing(&self, overlay: bool, wanted: impl Fn(&Entry) -> bool) -> Option<usize> {
+        (self.1.iter()).position(|(entry, _)| entry.overlay == overlay && wanted(entry))
+    }
     pub fn drop_closing(&mut self, overlay: bool, epoch: u64) {
-        if self
-            .1
-            .as_ref()
-            .is_some_and(|(entry, _)| entry.overlay == overlay && entry.epoch == epoch)
-        {
+        if let Some(index) = self.closing(overlay, |entry| entry.epoch == epoch) {
             bead_core::vprintln!("WARM_CLOSING_EXPIRED epoch={epoch}");
-            self.1 = None;
+            self.1.swap_remove(index);
         }
     }
     pub fn take(&mut self, overlay: bool, name: &str) -> Option<Entry> {
         // A requested view still closing goes cold: one source per view.
-        if self
-            .1
-            .as_ref()
-            .is_some_and(|(entry, _)| entry.overlay == overlay && entry.name == name)
-        {
+        if let Some(index) = self.closing(overlay, |entry| entry.name == name) {
             bead_core::vprintln!("WARM_CLOSING_RETIRED event=take name={name}");
-            self.1 = None;
+            self.1.swap_remove(index);
         }
         let index = self
             .0
@@ -206,10 +224,8 @@ impl Cache {
     /// A source's own clean packets (a closing one's, or B0416 a parked one's background palette)
     /// are acknowledged as a host without a surface would.
     pub fn handle_event(&mut self, overlay: bool, epoch: u64, event: &UiEvent) -> bool {
-        if let Some((mut entry, budget)) = self
-            .1
-            .take_if(|(entry, _)| entry.overlay == overlay && entry.epoch == epoch)
-        {
+        if let Some(index) = self.closing(overlay, |entry| entry.epoch == epoch) {
+            let (mut entry, budget) = self.1.swap_remove(index);
             // B0414: the closing view's own request to be closed carries no state.
             let kept = matches!(event, UiEvent::CompanionVisibility(false))
                 || stays_dormant(entry.source.as_mut(), event);
@@ -221,7 +237,7 @@ impl Cache {
                     "WARM_CLOSING_WAIT epoch={epoch} event={}",
                     bead_core::profile::variant_name(event)
                 );
-                self.1 = Some((entry, budget));
+                self.1.push((entry, budget));
             } else {
                 // A Worker without packet_error failed to stage.
                 bead_core::vprintln!(

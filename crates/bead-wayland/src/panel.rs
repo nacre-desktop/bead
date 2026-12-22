@@ -1642,15 +1642,15 @@ impl App {
             self.fail(e);
         }
     }
-    /// A closing source not acknowledged within PANEL_PARK_GRACE retires cold.
+    /// A closing source not acknowledged within PANEL_PARK_GRACE retires cold; (B0565) a prepare
+    /// never shown (it has no surface) waits longer for its first packets.
     fn expire_closing_panel(&mut self, epoch: u64) {
-        if let Err(error) = self.loop_handle.insert_source(
-            Timer::from_duration(PANEL_PARK_GRACE),
-            move |_, _, app| {
-                app.warm_sources.drop_closing(false, epoch);
-                TimeoutAction::Drop
-            },
-        ) {
+        let shown = self.surfaces.iter().any(|s| s.companion);
+        let cache: fn(&mut App) -> &mut warm::Cache = |app| &mut app.warm_sources;
+        let handle = &self.loop_handle;
+        if let Err(error) =
+            warm::Cache::expire_closing(handle, epoch, shown, PANEL_PARK_GRACE, cache)
+        {
             self.fail(error);
         }
     }

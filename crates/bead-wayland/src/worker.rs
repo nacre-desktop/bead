@@ -4594,9 +4594,8 @@ mod tests {
         let raster = frame.items.iter().find_map(|item| item.raster.clone());
         (raster.unwrap(), alpha.unwrap())
     }
-    /// A closed view parked as its host parks it (idle once it holds the closed scene), whose
-    /// shadow raster shows the palette that baked it.
-    fn parked_tinted() -> (crate::warm::Cache, mpsc::Receiver<UiEvent>) {
+    /// A closed view whose shadow raster shows the palette that baked it.
+    fn tinted() -> (Box<dyn SceneSource>, mpsc::Receiver<UiEvent>) {
         let mut shown = scene();
         shown.motion = Some(motion(false));
         shown.primitives.push(bead_render::Primitive::Shadow {
@@ -4607,12 +4606,16 @@ mod tests {
             dy: 0.,
             alpha: 1.,
         });
-        let (mut source, events) = warm_worker_showing(
+        warm_worker_showing(
             shown,
             Default::default(),
             Default::default(),
             Default::default(),
-        );
+        )
+    }
+    /// A tinted view parked as its host parks it (idle once it holds the closed scene).
+    fn parked_tinted() -> (crate::warm::Cache, mpsc::Receiver<UiEvent>) {
+        let (mut source, events) = tinted();
         source.set_idle(true);
         let mut cache = crate::warm::Cache::default();
         cache.park(false, "A".into(), 1, source, usize::MAX);
@@ -4651,20 +4654,21 @@ mod tests {
             "0 palette bakes at the resume"
         );
     }
+    /// A host's warm cache and its committed palette, run on a calloop loop.
+    struct Host(crate::warm::Cache, BTreeMap<String, [u8; 4]>);
+    fn run_until(
+        event_loop: &mut calloop::EventLoop<'static, Host>,
+        host: &mut Host,
+        start: std::time::Instant,
+        at: Duration,
+    ) {
+        while let Some(wait) = at.checked_sub(start.elapsed()) {
+            event_loop.dispatch(wait, host).unwrap();
+        }
+    }
     #[test]
     fn palette_commits_every_half_second_stage_nothing_then_the_newest_once_they_stop() {
         // A trailing debounce, never a periodic timer: palette churn (a video wallpaper) costs nothing.
-        struct Host(crate::warm::Cache, BTreeMap<String, [u8; 4]>);
-        fn run_until(
-            event_loop: &mut calloop::EventLoop<'static, Host>,
-            host: &mut Host,
-            start: std::time::Instant,
-            at: Duration,
-        ) {
-            while let Some(wait) = at.checked_sub(start.elapsed()) {
-                event_loop.dispatch(wait, host).unwrap();
-            }
-        }
         let (cache, events) = parked_tinted();
         let mut host = Host(cache, tint(0));
         let mut event_loop = calloop::EventLoop::<Host>::try_new().unwrap();
@@ -4736,5 +4740,53 @@ mod tests {
             "its background bake was in flight"
         );
         assert_eq!(shown, 200. / 255., "the newest palette is shown");
+    }
+    #[test]
+    fn late_prewarms_of_two_views_both_park_and_one_never_ready_drops_at_the_backstop() {
+        // B0565: three prepares never shown are released at the 2 s window, each one's own
+        // transaction still in flight; their packets arrive after the 2 s park grace.
+        let mut event_loop = calloop::EventLoop::<Host>::try_new().unwrap();
+        let (handle, start) = (event_loop.handle(), std::time::Instant::now());
+        let (mut cache, mut late) = (crate::warm::Cache::default(), Vec::new());
+        let warm: fn(&mut Host) -> &mut crate::warm::Cache = |host| &mut host.0;
+        let grace = Duration::from_secs(2);
+        for (epoch, name) in [(1, "A"), (2, "B"), (3, "C")] {
+            let (mut source, events) =
+                warm_worker(Default::default(), Default::default(), Default::default());
+            source.stage(UiEvent::Relayout).unwrap();
+            assert!(cache.park_closed(false, name.into(), epoch, source, usize::MAX, false));
+            crate::warm::Cache::expire_closing(&handle, epoch, false, grace, warm).unwrap();
+            late.push(events);
+        }
+        let mut host = Host(cache, tint(0));
+        run_until(&mut event_loop, &mut host, start, Duration::from_secs(3));
+        for (epoch, events) in [1, 2].into_iter().zip(&late) {
+            // Its transaction, then its close: a Ready and an Accepted each.
+            for _ in 0..4 {
+                let event = UiEvent::Worker(packet(events));
+                assert!(host.0.handle_event(false, epoch, &event));
+            }
+        }
+        assert_eq!(host.0.stats().0, 2, "both late prewarms parked");
+        run_until(&mut event_loop, &mut host, start, Duration::from_secs(16));
+        let ready = UiEvent::Worker(packet(&late[2]));
+        assert!(!host.0.handle_event(false, 3, &ready), "C retired");
+        assert_eq!(host.0.stats().0, 2);
+    }
+    #[test]
+    fn a_late_prewarm_parks_with_the_palette_committed_while_it_waited() {
+        // B0565: the palette debounce fires while a prepare waits in its closing slot.
+        let (mut source, events) = tinted();
+        source.stage(UiEvent::Relayout).unwrap();
+        let mut cache = crate::warm::Cache::default();
+        assert!(cache.park_closed(false, "A".into(), 1, source, usize::MAX, false));
+        cache.dormant_palette(0, &tint(128));
+        while cache.stats().0 == 0 {
+            assert!(cache.handle_event(false, 1, &UiEvent::Worker(packet(&events))));
+        }
+        let mut source = cache.take(false, "A").expect("parked").source;
+        assert!(source.resume().unwrap().is_none());
+        let resumed = packet(&events);
+        assert_eq!(shadow(&resumed).1, 128. / 255., "the newest palette");
     }
 }
