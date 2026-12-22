@@ -74,6 +74,27 @@ fn lift(value: [u8; 4], bg: [u8; 4], fg: [u8; 4], minimum: f64) -> [u8; 4] {
     }
     target
 }
+/// The last result per template (B0563): a palette equal to the one it was built for re-themes nothing.
+pub(crate) type Memo = std::collections::BTreeMap<PathBuf, (Palette, PathBuf, std::sync::Arc<[u8]>)>;
+#[cfg(test)]
+thread_local!(static FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+/// `themed_asset`, remembering the last result per template; same names and bytes.
+pub(crate) fn themed_asset_memo(
+    path: &Path,
+    palette: &Palette,
+    assets: &mut std::collections::BTreeMap<PathBuf, std::sync::Arc<[u8]>>,
+    memo: &mut Memo,
+) -> Result<PathBuf, String> {
+    if let Some((was, name, bytes)) = memo.get(path)
+        && (std::sync::Arc::ptr_eq(&was.0, &palette.0) || was.0 == palette.0)
+    {
+        assets.entry(name.clone()).or_insert_with(|| bytes.clone());
+        return Ok(name.clone());
+    }
+    let name = themed_asset(path, palette, assets)?;
+    memo.insert(path.to_owned(), (palette.clone(), name.clone(), assets[&name].clone()));
+    Ok(name)
+}
 /// Fill a themed SVG template from the live palette and register it as an in-memory asset.
 pub(crate) fn themed_asset(
     path: &Path,
@@ -81,6 +102,8 @@ pub(crate) fn themed_asset(
     assets: &mut std::collections::BTreeMap<PathBuf, std::sync::Arc<[u8]>>,
 ) -> Result<PathBuf, String> {
     use std::hash::{Hash, Hasher};
+    #[cfg(test)]
+    FILLS.set(FILLS.get() + 1);
     let bg = palette.get("surface").map_err(|e| e.to_string())?;
     let fg = palette.get("onSurface").unwrap_or(bg);
     let bytes = assets
@@ -152,6 +175,32 @@ mod tests {
         let color = [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 255];
         assert!(contrast(color, [9, 19, 18, 255]) >= 3.4);
         assert_eq!(fill("<a fill='@primary+@'/>", &dark), lifted);
+    }
+    #[test]
+    fn a_memoised_palette_re_themes_nothing_and_a_change_re_themes_once() {
+        let svg = "<a fill='@primary@'/>";
+        let path = PathBuf::from("a.themed.svg");
+        let base = std::collections::BTreeMap::from([(
+            path.clone(),
+            std::sync::Arc::from(svg.as_bytes()),
+        )]);
+        let a = palette(&[("surface", [0, 0, 0, 255]), ("primary", [20, 60, 55, 255])]);
+        let b = palette(&[("surface", [0, 0, 0, 255]), ("primary", [200, 60, 55, 255])]);
+        let (mut memo, mut assets) = (Memo::new(), base.clone());
+        FILLS.set(0);
+        let first = themed_asset_memo(&path, &a, &mut assets, &mut memo).unwrap();
+        // A fresh scene's assets and an equal but separately built palette hit the memo.
+        let mut fresh = base.clone();
+        let equal = palette(&[("surface", [0, 0, 0, 255]), ("primary", [20, 60, 55, 255])]);
+        assert_eq!(themed_asset_memo(&path, &equal, &mut fresh, &mut memo).unwrap(), first);
+        assert_eq!(FILLS.get(), 1);
+        assert_eq!(fresh[&first], assets[&first]);
+        let second = themed_asset_memo(&path, &b, &mut fresh, &mut memo).unwrap();
+        assert_eq!(FILLS.get(), 2);
+        assert_eq!(&*fresh[&second], fill(svg, &b).as_bytes());
+        assert_eq!(&*fresh[&first], fill(svg, &a).as_bytes());
+        // One entry per template, however many palettes pass through.
+        assert_eq!(memo.len(), 1);
     }
     #[test]
     fn an_unknown_role_or_open_token_is_an_error() {

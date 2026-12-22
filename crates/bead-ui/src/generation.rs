@@ -250,6 +250,7 @@ pub struct Generation {
     markup_frontend: Option<frontend::LuauFrontEnd>,
     materialized: std::cell::RefCell<Option<crate::materialized::Cached>>,
     poses: std::cell::RefCell<crate::materialized::Poses>,
+    themed: std::cell::RefCell<crate::themed::Memo>,
     view_reads: std::cell::RefCell<BTreeSet<String>>,
     view_reads_overflow: std::cell::Cell<bool>,
     pub(super) root: PathBuf,
@@ -652,6 +653,7 @@ impl Generation {
             markup_frontend: None,
             materialized: Default::default(),
             poses: Default::default(),
+            themed: Default::default(),
             view_reads: Default::default(),
             view_reads_overflow: Default::default(),
             root: loader.root.clone(),
@@ -887,6 +889,7 @@ impl Generation {
             markup_frontend,
             materialized: Default::default(),
             poses: Default::default(),
+            themed: Default::default(),
             view_reads: Default::default(),
             view_reads_overflow: Default::default(),
             root: loader.root,
@@ -918,7 +921,12 @@ impl Generation {
             if let Primitive::Image { path, .. } = primitive
                 && path.to_str().is_some_and(|p| p.ends_with(".themed.svg"))
             {
-                *path = crate::themed::themed_asset(path, palette, &mut scene.asset_data)
+                *path = crate::themed::themed_asset_memo(
+                    path,
+                    palette,
+                    &mut scene.asset_data,
+                    &mut self.themed.borrow_mut(),
+                )
                     .map_err(|e| Diagnostic::new(path, 1, 1, e))?;
             }
         }
