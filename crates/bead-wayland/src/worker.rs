@@ -942,6 +942,8 @@ impl SceneSource for Source {
                     bead_render::tree::TreeCache::default().with_image_policy(image_policy);
                 let mut queue = VecDeque::new();
                 let mut token = 0;
+                // B0573: the key of the frame the last bake prepared (worker_scene same_frame).
+                let mut last_key = None;
                 let mut idle = false;
                 // B0363: once an open scene was staged, a close must reach the host before stages settle.
                 let mut opened = false;
@@ -1112,6 +1114,11 @@ impl SceneSource for Source {
                             let _profile = bead_core::profile::Span::new("worker");
                             let started = std::time::Instant::now();
                             token += 1;
+                            let stage = if bead_core::profile::frame_trace() {
+                                event_kind(&event)
+                            } else {
+                                String::new()
+                            };
                             let staged = if resume {
                                 source.resume().and_then(|scene| {
                                     scene
@@ -1270,9 +1277,12 @@ impl SceneSource for Source {
                                 window.rasters += rasters;
                             }
                             bead_core::profile::mark("worker_paint_ready");
+                            let key = cache.frame.as_ref().map(|frame| frame.key);
+                            let same_frame = key.is_some() && key == last_key;
+                            last_key = key;
                             bead_core::profile::trace("worker_scene", || {
                                 format!(
-                                    "token={token} reload={reload} wall_ms={:.3} thread_cpu_ms={:.3} builds={}",
+                                    "token={token} reload={reload} wall_ms={:.3} thread_cpu_ms={:.3} builds={} same_frame={same_frame} stage={stage}",
                                     started.elapsed().as_secs_f64() * 1000.,
                                     bead_core::profile::thread_cpu_ns() as f64 / 1e6,
                                     cache.builds

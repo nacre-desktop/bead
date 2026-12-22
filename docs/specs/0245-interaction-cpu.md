@@ -542,3 +542,5 @@ A numeric `ui.bind` on `ui.Arc` `start_angle` or `sweep_angle` is a patch slot l
 ### Pose-only frames skip proven re-checks (B0459)
 
 A markup cache hit skips re-resolving its recorded reads, windows and bound targets when the stores are the very same snapshot (`Stores::snapshot`, weak identity, never the revision counter), the viewport and reduced motion are unchanged; width dependencies stay checked because they also read font state. `Script::resolve` fails fast on a name that is neither a store nor a computed value (no span, no Lua), so `panel.leave_delay` and `panel.close_on_leave` cost nothing on hosts that omit them.
+
+B0573: the `worker_scene` trace line ends with `same_frame=<bool>` (the bake's frame key equals the previous bake's, so the stage was a visual no-op) and `stage=<UiEvent kind>` (the event that started the stage, `event_kind`, formatted only under `BEAD_FRAME_TRACE`).
