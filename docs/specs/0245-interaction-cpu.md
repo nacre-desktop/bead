@@ -510,6 +510,14 @@ already band-only (`clip_difference`, `grown_band`).
   750×1311 px body, now 0.1-0.3 MB), and a slide that turns back saves nothing; `CPU_SLIDE_STEPS`
   appends `layer_builds`, `layer_repairs`, `layer_adoptions`, `restore_px` and `save_px`. Test:
   `an_open_slide_saves_each_flat_pixel_once`. Bench: pending.
+- B0574: an opaque `Primitive::Rounded` fill stores the larger band its path covers 255 (between
+  the corners' columns or their rows, rounded inward) straight into the target and sends only the
+  rest through tiny-skia's masked fill (the mask is zero over the band, then 255 again), because
+  under a mask tiny-skia drops its memset and ran mask, load, source-over and store per pixel for
+  the colour's own bytes, in a layer flatten (an all-255 strip mask; rounded fills were 37 % of the
+  main thread's flatten builds) and in every damage piece, so a 750×1311 px body with 24 px corners
+  stores 947 k of its 983 k pixels directly, with pixels equal to the masked fill
+  (`an_opaque_fill_stores_its_interior_directly_and_paints_the_same_pixels`; bench pending).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

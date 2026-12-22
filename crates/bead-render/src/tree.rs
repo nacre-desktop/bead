@@ -715,6 +715,9 @@ thread_local! {
     static FILL_TAIL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EDGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SLIDE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// B0574: opaque fill pixels stored without the mask; a test reference fills them through it.
+    static DIRECT_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 struct FillTail {
     /// The frame it describes, by address and content key (a Weak would block `Arc::get_mut`).
@@ -3054,6 +3057,61 @@ fn fill_covers(primitive: &Primitive, offset: (f32, f32), scale: f32, clip: Dama
         && arc(left + radius - x, y1 - (bottom - radius))
         && arc(x1 - (right - radius), y1 - (bottom - radius))
 }
+/// B0574: the larger band of `clip` (the target starts at `o` in it) that tiny-skia's 4x
+/// supersampled scan covers 255 filling `crate::rounded(r, k)` by `t`: between the corners'
+/// columns (a corner cubic stays in its corner box) or between their rows (only the straight
+/// sides are edges there), rounded inward; a span starts at round(x) of x truncated to 1/64.
+fn fill_interior(r: Rect, k: f32, t: Transform, clip: Damage, o: (u32, u32)) -> Damage {
+    let k = k.min(r.w * 0.5).min(r.h * 0.5).max(0.);
+    let cut = |lo: f32, hi: f32, (s, d): (f32, f32), from: u32, len: u32| {
+        let (a, b) = (from as f32, (from + len) as f32);
+        let start = (lo * s + d).ceil().max(a).min(b);
+        let end = (hi * s + d).floor().max(start).min(b);
+        (start as u32, (end - start) as u32)
+    };
+    let band = |(x0, x1): (f32, f32), (y0, y1): (f32, f32)| {
+        let (x, w) = cut(x0, x1, (t.sx, t.tx), clip.x - o.0, clip.w);
+        let (y, h) = cut(y0, y1, (t.sy, t.ty), clip.y - o.1, clip.h);
+        Damage { x, y, w, h }
+    };
+    let (x1, y1) = (r.x + r.w, r.y + r.h);
+    let narrow = band((r.x + k, x1 - k), (r.y, y1));
+    let wide = band((r.x, x1), (r.y + k, y1 - k));
+    std::cmp::max_by_key(narrow, wide, |d| u64::from(d.w) * u64::from(d.h))
+}
+/// B0574: a fill through `mask` (255 over its clip) that stores an opaque colour's `inner`
+/// directly. Under a mask tiny-skia drops its memset, so each pixel there ran mask_u8, load_dst,
+/// source_over and store for the same bytes (lowp, coverage and mask 255: div255(s * 255) = s,
+/// then s + div255(d * 0) = s). The mask is 0 there for the paint (a zero lane stores d, an
+/// all-zero chunk returns early), then 255 again.
+fn fill_holed(
+    target: &mut PixmapMut<'_>,
+    mask: &mut Mask,
+    path: &tiny_skia::Path,
+    paint: &Paint,
+    transform: Transform,
+    inner: Damage,
+    fill: [u8; 4],
+) {
+    let h = if fill[3] == 255 { inner.h } else { 0 };
+    #[cfg(test)]
+    let h = if OLD_FILL.get() { 0 } else { h };
+    let (w, len) = (target.width() as usize, inner.w as usize);
+    let rows = inner.y as usize..(inner.y + h) as usize;
+    for y in rows.clone() {
+        let s = y * w + inner.x as usize;
+        mask.data_mut()[s..s + len].fill(0);
+    }
+    target.fill_path(path, paint, FillRule::Winding, transform, Some(&*mask));
+    for y in rows {
+        let s = y * w + inner.x as usize;
+        mask.data_mut()[s..s + len].fill(255);
+        let pixels = &mut target.data_mut()[s * 4..(s + len) * 4];
+        pixels.as_chunks_mut::<4>().0.fill(fill);
+        #[cfg(test)]
+        DIRECT_FILLS.set(DIRECT_FILLS.get() + len);
+    }
+}
 /// A scroll plane: its item range, its clip (the viewport) and the shift (baked - live).
 pub(crate) type Shift = (std::ops::Range<usize>, Rect, (f32, f32));
 /// The sum of the shifts of every plane containing item `index` (nested planes compose).
@@ -3986,7 +4044,9 @@ fn paint_items_on(
                     PixmapMut::from_bytes(bytes, width, height).ok_or("rounded canvas")?;
                 let mut color = Paint::default();
                 color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
-                full.fill_path(&path, &color, FillRule::Winding, transform, mask.as_ref());
+                let inner = fill_interior(r, *radius, transform, clip, (0, 0));
+                let m = mask.as_mut().ok_or("rounded mask")?;
+                fill_holed(&mut full, m, &path, &color, transform, inner, *fill);
                 if let Some((rgba, line)) = border {
                     color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
                     full.stroke_path(
@@ -4087,13 +4147,9 @@ fn paint_items_on(
                             );
                             let mut color = Paint::default();
                             color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
-                            scratch.fill_path(
-                                &path,
-                                &color,
-                                FillRule::Winding,
-                                transform,
-                                Some(&*scratch_mask),
-                            );
+                            let inner = fill_interior(r, radius, transform, clip, (x, y));
+                            let to = &mut scratch.as_mut();
+                            fill_holed(to, scratch_mask, &path, &color, transform, inner, *fill);
                             if let Some((rgba, line)) = border {
                                 color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
                                 scratch.stroke_path(
@@ -13703,6 +13759,92 @@ mod tests {
             scratch.obtained
         );
         assert_eq!(scratch.strip_masks, 1, "the polyline's piece only");
+    }
+    /// B0574: an opaque fill stores its interior band without the mask, and every full paint
+    /// (a layer flatten) and damage piece equals the masked fill from before (`OLD_FILL`).
+    #[test]
+    fn an_opaque_fill_stores_its_interior_directly_and_paints_the_same_pixels() {
+        fn draw(items: &[Item], at: (f32, f32), (w, h): (u32, u32), s: f32, d: Damage) -> Vec<u8> {
+            let mut bytes: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+            let target = ShmTarget {
+                bytes: &mut bytes,
+                width: w,
+                height: h,
+                scale: s,
+                format: PixelFormat::Rgba,
+            };
+            paint_items(items, at, target, d, &mut RepairScratch::default(), &[]).unwrap();
+            bytes
+        }
+        let item = |primitive, clip| Item {
+            id: String::new(),
+            primitive,
+            clip,
+            raster: None,
+            image: None,
+        };
+        let opaque = [40, 70, 100, 255];
+        let card = Rect::new(10.4, 8.7, 70.3, 44.6);
+        let clip = Some(Rect::new(14.2, 4., 50.6, 41.3));
+        let cases = [
+            (card, 0., None, None),
+            (card, 3., None, None),
+            (card, 12., Some(([200, 30, 40, 180], 2.)), None),
+            (card, 12., None, clip),
+            // A pill (no rows between its corners) and a circle (no interior).
+            (card, 9999., None, None),
+            (Rect::new(30.2, 17.6, 30., 30.), 15., None, None),
+            (card, 3., Some(([90, 90, 110, 255], 1.5)), clip),
+        ];
+        let mut pieces = vec![
+            Rect::new(8., 6., 14., 12.),
+            Rect::new(70., 40., 14., 16.),
+            Rect::new(30., 6., 30., 5.),
+            Rect::new(6., 20., 6., 30.),
+            Rect::new(20., 15., 50., 30.),
+            Rect::new(0., 0., 96., 12.),
+            Rect::new(76., 0., 10., 64.),
+        ];
+        pieces.extend((0..24).map(|i| {
+            let (x, y) = (((i * 17 + 3) % 90) as f32, ((i * 11 + 1) % 60) as f32);
+            Rect::new(x, y, 1. + (i % 23) as f32, 1. + (i % 19) as f32)
+        }));
+        let mut stored = 0;
+        for scale in [1_f32, 1.25, 1.5, 2.] {
+            let size = ((96. * scale) as u32, (64. * scale) as u32);
+            let under = Primitive::rounded(Rect::new(0., 0., 96., 64.), 0., [10, 200, 90, 120]);
+            for (rect, radius, border, clip) in cases {
+                let fill = Primitive::Rounded {
+                    rect,
+                    radius,
+                    fill: opaque,
+                    border,
+                    radial: None,
+                };
+                let items = [item(under.clone(), None), item(fill, clip)];
+                for at in [(0., 0.), (0.5, -0.25), (-2.25, 1.125), (0.3333, -0.6667)] {
+                    let case = format!("s{scale} r{radius} {border:?} {clip:?} {at:?}");
+                    let pieces = pieces.iter().map(|p| p.pixels(scale, size.0, size.1));
+                    for damage in std::iter::once(Damage::full(size.0, size.1)).chain(pieces) {
+                        let before = DIRECT_FILLS.get();
+                        OLD_FILL.set(true);
+                        let old = draw(&items, at, size, scale, damage);
+                        assert_eq!(DIRECT_FILLS.get(), before, "the reference stores none");
+                        OLD_FILL.set(false);
+                        let new = draw(&items, at, size, scale, damage);
+                        stored += DIRECT_FILLS.get() - before;
+                        assert!(old == new, "{case} {damage:?}: not the masked fill");
+                    }
+                }
+            }
+        }
+        assert!(stored > 0);
+        // Scale 1: the band between the corners' columns, 19..62 by 11..50, is the larger.
+        let card = Primitive::rounded(Rect::new(10.5, 10.25, 60., 40.), 8., opaque);
+        let before = DIRECT_FILLS.get();
+        let full = Damage::full(80, 64);
+        draw(&[item(card, None)], (0., 0.), (80, 64), 1., full);
+        assert_eq!(DIRECT_FILLS.get() - before, 43 * 39);
     }
     #[test]
     fn translated_fractional_scale_polyline_matches_retained_pixels_inside_damage_clip() {
