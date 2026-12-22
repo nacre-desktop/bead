@@ -3582,6 +3582,18 @@ fn paint_items(
     repair_scratch: &mut RepairScratch,
     shifts: &[Shift],
 ) -> Result<()> {
+    paint_items_on(items, offset, target, damage, repair_scratch, shifts, false)
+}
+/// B0569: `zeroed`: the damage is all zero already (a new layer), so it is not cleared again.
+fn paint_items_on(
+    items: &[Item],
+    offset: (f32, f32),
+    target: ShmTarget<'_>,
+    damage: Damage,
+    repair_scratch: &mut RepairScratch,
+    shifts: &[Shift],
+    zeroed: bool,
+) -> Result<()> {
     if items.iter().any(|item| item.image.is_some()) {
         return Err("CPU paint requires worker-materialized dense images".into());
     }
@@ -3603,7 +3615,7 @@ fn paint_items(
         return Err("repair mask exceeds budget".into());
     }
     let start = opaque_start(items, offset, scale, damage, width, height, shifts);
-    if start.is_none() {
+    if !zeroed && start.is_none() {
         let clear_profile = bead_core::profile::Span::new("paint_clear");
         for y in damage.y..damage.y + damage.h {
             let i = (y * width + damage.x) as usize * 4;
@@ -4606,7 +4618,7 @@ fn flatten_layer(
     let mut pixels = Pixmap::new(w, h).ok_or("slide layer size")?;
     let band = (RepairScratch::CAP / w as usize).clamp(1, h as usize) as u32;
     for y in (0..h).step_by(band as usize) {
-        paint_items(
+        paint_items_on(
             items,
             offset,
             ShmTarget {
@@ -4624,6 +4636,7 @@ fn flatten_layer(
             },
             scratch,
             &[],
+            true,
         )?;
     }
     Ok(pixels)
@@ -5754,20 +5767,27 @@ impl Renderer for TreeCpuRenderer {
             );
         }
         self.end_slide_steps();
-        self.slide_layer = None;
-        self.slide_damage = None;
         self.close_due = None;
-        if scene.opacity <= 0. {
+        // B0569: a non-fade opening is hidden while its progress is at most 0.001
+        // (`Motion::opacity`), so such a step is the hold too: it keeps or repairs the hold's layer
+        // and paints no group.
+        let opening = scene.motion.as_ref().is_some_and(|m| m.open && !m.fade);
+        let held = frame
+            .as_ref()
+            .filter(|_| scene.opacity <= 0.001 && opening)
+            .and_then(|frame| SlideContent::of(scene, frame).map(|slide| (frame, slide)));
+        if held.is_none() {
+            self.slide_layer = None;
+            self.slide_damage = None;
+        }
+        if scene.opacity <= 0. || held.is_some() {
             if !frozen_snapshot && scene.motion.as_ref().is_some_and(|m| m.fade && m.open) {
                 // The held first pose of an opening: flatten now so the first moving frame only blits.
                 self.cache_content(scene)?;
-            } else if let Some(frame) = frame
-                && scene.motion.as_ref().is_some_and(|m| m.open && !m.fade)
-                && let Some(slide) = SlideContent::of(scene, &frame)
-            {
+            } else if let Some((frame, slide)) = held {
                 // A plain reveal's held first pose (B0312): flatten the content layer now, not on frame 1.
                 let (scale, format) = (target.scale, target.format);
-                self.ensure_slide_layer(scene, &frame, &slide, scale, format)?;
+                self.ensure_slide_layer(scene, frame, &slide, scale, format)?;
             } else if !self.keep_hidden_group {
                 self.flattened = None;
                 self.group_charge = None;
@@ -8163,6 +8183,125 @@ mod tests {
             first == expected,
             "frame 1 differs from a layer built on it"
         );
+    }
+    #[test]
+    fn a_hidden_first_step_keeps_the_holds_layer() {
+        // B0569: a redraw at 0 < progress <= 0.001 is still invisible (opacity = progress): it
+        // paints zeros, as the group at alpha 0 did, and neither drops the layer nor builds a
+        // group.
+        for panel in [plain_reveal, sliding_panel] {
+            let mut renderer = TreeCpuRenderer::default();
+            let mut hold = panel(true, 0.);
+            hold.opacity = 0.;
+            draw_plain(&mut renderer, &hold);
+            let mut step = panel(true, 0.0005);
+            step.opacity = step.motion.as_ref().unwrap().opacity(0.0005);
+            assert_eq!(step.opacity, 0.0005);
+            let hidden = draw_plain(&mut renderer, &step);
+            assert!(hidden.iter().all(|b| *b == 0), "the hidden step shows");
+            let first = draw_plain(&mut renderer, &panel(true, 0.25));
+            assert_eq!(
+                (
+                    renderer.slide_layer_builds,
+                    renderer.slide_layer_repairs,
+                    renderer.opacity_builds,
+                ),
+                (1, 0, 0),
+                "the hold's layer serves frame 1"
+            );
+            let expected = draw_plain(&mut TreeCpuRenderer::default(), &panel(true, 0.25));
+            assert!(first == expected, "frame 1 differs from a cold frame 1");
+        }
+    }
+    #[test]
+    fn a_hold_repeated_with_new_content_repairs_its_layer() {
+        // B0569: each hold frame is two render calls (two owed rects); the second has new content.
+        let (w, h) = (396u32, 246 + 120);
+        let scene = |progress: f32, edit: bool| {
+            let mut scene = plain_reveal(true, progress);
+            if edit {
+                scene.primitives[3] = Primitive::Rounded {
+                    rect: Rect::new(30., 30., 90., 40.),
+                    radius: 6.,
+                    fill: [20, 160, 90, 255],
+                    border: None,
+                    radial: None,
+                };
+            }
+            scene
+        };
+        let draw = |renderer: &mut TreeCpuRenderer, scene: &Scene| {
+            let mut bytes = vec![7u8; (w * h * 4) as usize];
+            renderer.prepare_on_ui(scene, 1.5).unwrap();
+            for y in [0, h / 2] {
+                let target = ShmTarget {
+                    bytes: &mut bytes,
+                    width: w,
+                    height: h,
+                    scale: 1.5,
+                    format: PixelFormat::Rgba,
+                };
+                let half = Damage {
+                    x: 0,
+                    y,
+                    w,
+                    h: h / 2,
+                };
+                renderer.render(scene, target, half).unwrap();
+            }
+            bytes
+        };
+        let mut renderer = TreeCpuRenderer::default();
+        for edit in [false, true] {
+            let mut hold = scene(0., edit);
+            hold.opacity = 0.;
+            draw(&mut renderer, &hold);
+        }
+        assert_eq!(
+            (renderer.slide_layer_builds, renderer.slide_layer_repairs),
+            (1, 1),
+            "the second hold repairs the first's layer"
+        );
+        let first = draw(&mut renderer, &scene(0.25, true));
+        assert_eq!(renderer.slide_layer_builds, 1, "frame 1 only poses it");
+        let expected = draw(&mut TreeCpuRenderer::default(), &scene(0.25, true));
+        assert!(first == expected, "frame 1 differs from a cold frame 1");
+    }
+    #[test]
+    fn a_fresh_layer_is_not_cleared_again() {
+        // B0569: `flatten_layer` paints into a zeroed pixmap, so its paint skips the clear.
+        let items = [Item {
+            id: String::new(),
+            primitive: Primitive::Rounded {
+                rect: Rect::new(10., 10., 12., 12.),
+                radius: 3.,
+                fill: [200, 80, 40, 255],
+                border: None,
+                radial: None,
+            },
+            clip: None,
+            raster: None,
+            image: None,
+        }];
+        let (w, h) = (40u32, 40u32);
+        let paint = |fill: u8, zeroed: bool| {
+            let mut bytes = vec![fill; (w * h * 4) as usize];
+            let target = ShmTarget {
+                bytes: &mut bytes,
+                width: w,
+                height: h,
+                scale: 1.,
+                format: PixelFormat::Rgba,
+            };
+            let (full, scratch) = (Damage::full(w, h), &mut RepairScratch::default());
+            paint_items_on(&items, (0., 0.), target, full, scratch, &[], zeroed).unwrap();
+            bytes
+        };
+        assert_eq!(paint(7, false)[..4], [0; 4], "a paint clears its damage");
+        assert_eq!(paint(7, true)[..4], [7; 4], "a zeroed target was cleared");
+        let scratch = &mut RepairScratch::default();
+        let layer = flatten_layer(&items, (0., 0.), (w, h), 1., PixelFormat::Rgba, scratch);
+        assert!(layer.unwrap().data() == paint(0, false), "the layer differs");
     }
     #[test]
     fn a_warm_reopen_of_a_slid_panel_builds_its_layer_in_the_hold() {
