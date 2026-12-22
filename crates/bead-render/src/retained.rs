@@ -2,7 +2,7 @@
 //! Immutable cached content, independent of animated position and opacity.
 use crate::{CpuRenderer, Damage, PixelFormat, Renderer, Result, Scene, ShmTarget};
 use std::{
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     sync::Arc,
     time::Instant,
 };
@@ -105,10 +105,11 @@ impl LayerCache {
         Ok(())
     }
 }
-/// Hash deliberately excludes animated pose. Content changes invalidate the layer.
+/// Hash deliberately excludes animated pose. Content changes invalidate the layer. B0576: the key
+/// is process-local, so it hashes with the shared fixed-seed `KEYS`.
 fn content_key(scene: &Scene, scale: f32) -> u64 {
     use crate::Primitive;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = crate::damage::KEYS.build_hasher();
     scale.to_bits().hash(&mut h);
     scene.resource_revision.hash(&mut h);
     scene.font_files.hash(&mut h);
