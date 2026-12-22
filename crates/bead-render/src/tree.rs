@@ -4345,6 +4345,10 @@ pub struct TreeCpuRenderer {
     /// B0442b: full-compose slide paints over a flat region by why no copy served: first frame, new
     /// layer key, other colour, damage off the region, damage the copy does not reach.
     slide_why: [u32; 5],
+    /// B0569: flat-region pixels a slide restored from its copy and saved into it, and its layer's
+    /// builds, repairs and adoptions (CPU_SLIDE_STEPS; test hooks).
+    slide_px: [u64; 2],
+    slide_layers: [u32; 3],
     /// B0442: the body raster (key, region) last checked for one flat colour, and the colour.
     flat_under: Option<((u64, Damage), Option<Flat>)>,
     /// B0544: a test reference composes each damage rect in one piece, with no flat region.
@@ -5002,6 +5006,7 @@ impl TreeCpuRenderer {
                 });
             if let Some((pixels, charge)) = background {
                 self.background_layer_adoptions += 1;
+                self.slide_layers[2] += 1;
                 self.slide_layer = Some((key, layer_raster(pixels, key, charge)));
                 let mut damage = crate::damage::FrameDamage::default();
                 damage.update(&content, offset, 1., w, h)?;
@@ -5028,6 +5033,7 @@ impl TreeCpuRenderer {
                 *last = key;
                 layer.key = key;
                 self.slide_layer_repairs += 1;
+                self.slide_layers[1] += 1;
             } else {
                 self.slide_layer = None;
                 self.slide_damage = None;
@@ -5046,6 +5052,7 @@ impl TreeCpuRenderer {
                     &mut self.repair_scratch,
                 )?;
                 self.slide_layer_builds += 1;
+                self.slide_layers[0] += 1;
                 self.slide_layer = Some((key, layer_raster(pixels, key, charge)));
                 let mut damage = crate::damage::FrameDamage::default();
                 damage.update(&content, offset, 1., w, h)?;
@@ -5061,9 +5068,14 @@ impl TreeCpuRenderer {
         let [first, key, colour, off, short] = std::mem::take(&mut self.slide_why);
         let steps = copy + full + unproven;
         if steps > 0 {
+            // Taken with the line, so a layer built in the hold counts on its slide.
+            let [builds, repairs, adoptions] = std::mem::take(&mut self.slide_layers);
+            let [restored, saved] = std::mem::take(&mut self.slide_px);
             bead_core::profile::eline(format_args!(
                 "CPU_SLIDE_STEPS steps={steps} copy={copy} full={full} unproven={unproven} \
-                 why_first={first} why_key={key} why_colour={colour} why_off={off} why_short={short}"
+                 why_first={first} why_key={key} why_colour={colour} why_off={off} why_short={short} \
+                 layer_builds={builds} layer_repairs={repairs} layer_adoptions={adoptions} \
+                 restore_px={restored} save_px={saved}"
             ));
         }
     }
@@ -5212,6 +5224,7 @@ impl TreeCpuRenderer {
             paint_items(body, scene.offset, target, region, scratch, &[])?;
             let clip = intersection(region, over);
             if clip.w > 0 && clip.h > 0 {
+                let _profile = bead_core::profile::Span::new("slide_blend");
                 blend_over(bytes, width, 0, clip, layer, (x, y), 1., extent);
             }
             Ok(())
@@ -5313,6 +5326,8 @@ impl TreeCpuRenderer {
             let from = (i64::from(c.rect.x) + dx, i64::from(c.rect.y) + dy);
             moved = placed(from, (c.rect.w, c.rect.h), intersection(r, damage));
             let (stride, len) = (c.rect.w as usize * 4, moved.w as usize * 4);
+            let _profile = bead_core::profile::Span::new("slide_restore");
+            self.slide_px[0] += u64::from(moved.w) * u64::from(moved.h);
             // No rows when no columns: an empty cut keeps its rows and the offsets go negative.
             for row in moved.y..moved.y + moved.h * u32::from(moved.w > 0) {
                 let from = (i64::from(row) - dy - i64::from(c.rect.y)) as usize * stride
@@ -5380,6 +5395,8 @@ impl TreeCpuRenderer {
         } else {
             let mut pixels = reuse.map_or_else(Vec::new, |c| c.pixels);
             pixels.clear();
+            let _profile = bead_core::profile::Span::new("slide_save");
+            self.slide_px[1] += u64::from(s.w) * u64::from(s.h);
             for row in s.y..s.y + s.h {
                 let i = (row * width + s.x) as usize * 4;
                 pixels.extend_from_slice(&bytes[i..i + s.w as usize * 4]);
