@@ -3888,13 +3888,7 @@ fn paint_items_on(
                     // B0318: over the scratch cap, stroke straight into the masked strip.
                     let transform = Transform::from_scale(scale, scale)
                         .post_translate(offset.0 * scale, offset.1 * scale - damage.y as f32);
-                    strip.stroke_path(
-                        &path,
-                        &paint,
-                        &stroke,
-                        transform,
-                        mask.as_ref(),
-                    );
+                    strip.stroke_path(&path, &paint, &stroke, transform, mask.as_ref());
                 }
                 painted = true;
             }
@@ -4003,13 +3997,7 @@ fn paint_items_on(
                     PixmapMut::from_bytes(bytes, width, height).ok_or("rounded canvas")?;
                 let mut color = Paint::default();
                 color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
-                full.fill_path(
-                    &path,
-                    &color,
-                    FillRule::Winding,
-                    transform,
-                    mask.as_ref(),
-                );
+                full.fill_path(&path, &color, FillRule::Winding, transform, mask.as_ref());
                 if let Some((rgba, line)) = border {
                     color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
                     full.stroke_path(
@@ -4144,7 +4132,8 @@ fn paint_items_on(
                                 .checked_mul(height as usize)
                                 .ok_or("repair mask overflow")?;
                             let mask_charge = repair_scratch.charge_mask(full_mask_bytes)?;
-                            let mut full_mask = Mask::new(width, height).ok_or("full repair mask")?;
+                            let mut full_mask =
+                                Mask::new(width, height).ok_or("full repair mask")?;
                             for row in clip.y..clip.y + clip.h {
                                 let start = (row * width + clip.x) as usize;
                                 full_mask.data_mut()[start..start + clip.w as usize].fill(255);
@@ -8318,7 +8307,10 @@ mod tests {
         assert_eq!(paint(7, true)[..4], [7; 4], "a zeroed target was cleared");
         let scratch = &mut RepairScratch::default();
         let layer = flatten_layer(&items, (0., 0.), (w, h), 1., PixelFormat::Rgba, scratch);
-        assert!(layer.unwrap().data() == paint(0, false), "the layer differs");
+        assert!(
+            layer.unwrap().data() == paint(0, false),
+            "the layer differs"
+        );
     }
     #[test]
     fn a_warm_reopen_of_a_slid_panel_builds_its_layer_in_the_hold() {
@@ -8889,7 +8881,10 @@ mod tests {
                 (renderer, shown, saved, kept)
             };
             let (renderer, shown, saved, kept) = run(false);
-            assert!(shown == run(true).1, "{edge:?}: differs from a full compose");
+            assert!(
+                shown == run(true).1,
+                "{edge:?}: differs from a full compose"
+            );
             assert!(
                 saved[11] > 0 && saved[11] <= kept * 2,
                 "{edge:?}: saved {saved:?} px for a copy of {kept}"
@@ -8898,7 +8893,11 @@ mod tests {
                 saved[11] - saved[6] <= kept / 2,
                 "{edge:?}: the way back saved {saved:?} of {kept}"
             );
-            assert_eq!(renderer.slide_why[4], 0, "{edge:?}: {:?}", renderer.slide_why);
+            assert_eq!(
+                renderer.slide_why[4], 0,
+                "{edge:?}: {:?}",
+                renderer.slide_why
+            );
         }
     }
     #[test]
