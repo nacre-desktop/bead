@@ -4048,9 +4048,14 @@ fn paint_items_on(
                 let cut = |v: f32| (v.max(at as f32) as u32).min(end);
                 let (lo, hi) = (cut(lo.ceil()), cut(hi.floor()));
                 let split = lo < hi && if tall { w > clip.w } else { h > clip.h };
+                // A border's stroke is quads whose end tangents are only nearly axis-aligned: a
+                // clipped scratch chops them at their x extrema, and the chop's f32 rounding moves
+                // with the scratch's origin, so a corner-sized scratch can flip a border pixel on a
+                // subpixel tie. A bordered fill keeps the guard from before B0548.
+                let padded = border.is_some();
                 #[cfg(test)]
-                let split = split && !repair_scratch.old_guard;
-                let spans = if split {
+                let padded = padded || repair_scratch.old_guard;
+                let spans = if split && !padded {
                     [(at, lo), (lo, hi), (hi, end)]
                 } else {
                     [(at, end), (end, end), (end, end)]
@@ -4061,18 +4066,18 @@ fn paint_items_on(
                         (true, y, h) => Damage { y, h, ..clip },
                         (false, x, w) => Damage { x, w, ..clip },
                     };
-                    let (x, y, w, h) = guard(clip);
-                    #[cfg(test)]
-                    let (x, y, w, h) = if repair_scratch.old_guard {
+                    let (x, y, w, h) = if padded {
                         // The guard before B0548: radius × scale, the border, 4 px, every side.
                         let w = border.map_or(0, |(_, w)| (w * scale).ceil() as u32);
-                        let p = (radius * scale).ceil() as u32 + w + 4;
+                        let p = ((radius * scale).ceil() as u32)
+                            .saturating_add(w)
+                            .saturating_add(4);
                         let (x, y) = (clip.x.saturating_sub(p), clip.y.saturating_sub(p));
                         let right = (clip.x + clip.w).saturating_add(p).min(width);
                         let bottom = (clip.y + clip.h).saturating_add(p).min(height);
                         (x, y, right - x, bottom - y)
                     } else {
-                        (x, y, w, h)
+                        guard(clip)
                     };
                     let bottom = y + h;
                     match repair_scratch.obtain(w, h) {
@@ -8834,10 +8839,15 @@ mod tests {
             assert_eq!(renderer.slide_why[0], 1, "{case}: {:?}", renderer.slide_why);
             assert_eq!(served[1..], [true; 11], "{case}: {served:?}");
             // B0548: the same pieces with the old guard (radius × scale + 4 px on every side) took
-            // over twice the scratch: an edge band takes in only the corner boxes it reaches.
+            // over twice the scratch: an edge band takes in only the corner boxes it reaches. A
+            // bordered fill keeps the old guard.
             let old = run((false, true)).0.repair_scratch.obtained;
             let new = renderer.repair_scratch.obtained;
-            assert!(new * 2 < old, "{case}: {new} vs {old} scratch px");
+            if border.is_some() {
+                assert_eq!(new, old, "{case}: a bordered fill keeps the guard");
+            } else {
+                assert!(new * 2 < old, "{case}: {new} vs {old} scratch px");
+            }
         }
     }
     #[test]

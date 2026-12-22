@@ -485,10 +485,15 @@ already band-only (`clip_difference`, `grown_band`).
   pays no guard. A side band of a slide is then its own width (plus a corner box at each end), and
   the leading band its own rows. Every caller of `paint_items` gains (`paint_slide`'s pieces, plane
   bands, partial repairs). Pixels equal the old guard's: the B0442 and B0544 slide tests' references
-  compose each damage rect whole with the old guard (`RepairScratch::old_guard`), and the
-  partial-repair corpus (`partial_repairs_match_full_pixels_with_opaque_background_corners_clip_and_alpha`)
-  still equals a full paint. The B0544 test also counts the scratch: the same pieces took over
-  twice the pixels with the old guard. Bench: pending (Phase B).
+  compose each damage rect whole with the old guard (`RepairScratch::old_guard`). A bordered fill
+  keeps the old guard: tiny-skia strokes a border into quads whose end tangents are only nearly
+  axis-aligned, a clipped scratch chops them at their x extrema, and the chop's f32 rounding moves
+  with the scratch's origin, so the corner-only scratch flipped a border pixel on a subpixel tie in
+  the partial-repair corpus
+  (`partial_repairs_match_full_pixels_with_opaque_background_corners_clip_and_alpha`, scale 1.25,
+  offset (0.5, -0.25)), where the old guard's scratch starts at the canvas edge as a full paint
+  does. The B0544 test also counts the scratch: the same unbordered pieces took over twice the
+  pixels with the old guard, a bordered one the same. Bench: pending (Phase B).
 - B0559: a polyline shares the arc's padded-bounds test in `paint_items` (it paints only inside its
   rect, its points inset by half its stroke, and its antialiasing), so a damage piece it misses no
   longer rasterises it into a scratch and draws it through the strip mask; a slide body's
