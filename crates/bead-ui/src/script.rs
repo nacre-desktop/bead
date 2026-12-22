@@ -490,19 +490,56 @@ impl Script {
             .lua
             .create_table()
             .map_err(|e| lua_error(&self.path, e))?;
-        for (key, value) in stores.values() {
-            let value = value_to_lua(&self.lua, value).map_err(|e| lua_error(&self.path, e))?;
-            table
-                .set(key.as_str(), value)
-                .map_err(|e| lua_error(&self.path, e))?;
-        }
-        self.bounded(|| action.call::<()>((table.clone(), value_to_lua(&self.lua, &arg)?)))
-            .map_err(|e| lua_error(&self.path, e))?;
+        // B0566: a store converts into `table` on its first read or write, so only the stores an
+        // action touches go to Luau and back. `for k, v in stores` converts them all; `pairs`,
+        // `next` and `rawget` ignore metatables in Luau and see only touched stores.
+        let touched = RefCell::new(std::collections::BTreeSet::new());
+        let load = |lua: &Lua, t: &Table, id: &str| -> mlua::Result<mlua::Value> {
+            match stores.values().get_key_value(id) {
+                Some((id, value)) if touched.borrow_mut().insert(id.as_str()) => {
+                    let value = value_to_lua(lua, value)?;
+                    t.raw_set(id.as_str(), &value)?;
+                    Ok(value)
+                }
+                _ => Ok(mlua::Value::Nil),
+            }
+        };
+        let called = self.lua.scope(|scope| {
+            let index = scope.create_function(|lua, (t, key): (Table, mlua::Value)| {
+                let id = key.as_string().and_then(|id| id.to_str().ok());
+                id.map_or(Ok(mlua::Value::Nil), |id| load(lua, &t, &id))
+            })?;
+            let write = scope.create_function(
+                |_, (t, key, value): (Table, mlua::Value, mlua::Value)| {
+                    if let Some(id) = key.as_string().and_then(|id| id.to_str().ok())
+                        && let Some((id, _)) = stores.values().get_key_value(&*id)
+                    {
+                        touched.borrow_mut().insert(id.as_str());
+                    }
+                    t.raw_set(key, value)
+                },
+            )?;
+            let iter = scope.create_function(|lua, t: Table| {
+                for id in stores.values().keys() {
+                    load(lua, &t, id)?;
+                }
+                Ok((lua.globals().get::<Function>("next")?, t))
+            })?;
+            let meta = self.lua.create_table()?;
+            meta.raw_set("__index", index)?;
+            meta.raw_set("__newindex", write)?;
+            meta.raw_set("__iter", iter)?;
+            table.set_metatable(Some(meta))?;
+            self.bounded(|| action.call::<()>((table.clone(), value_to_lua(&self.lua, &arg)?)))
+        });
+        called.map_err(|e| lua_error(&self.path, e))?;
         // Decode the outer list using its durable schema. Inferring the entire
         // untagged Value tree as JSON would turn opaque empty objects into arrays.
         let mut changes = BTreeMap::new();
         for pair in table.pairs::<String, mlua::Value>() {
             let (id, value) = pair.map_err(|e| lua_error(&self.path, e))?;
+            #[cfg(test)]
+            ACTION_DECODES.set(ACTION_DECODES.get() + 1);
             let parsed = if matches!(stores.get(&id), Some(Value::List(_))) {
                 let items = self
                     .lua
@@ -519,7 +556,11 @@ impl Script {
             };
             changes.insert(id, parsed);
         }
-        if changes.keys().ne(stores.values().keys()) {
+        // Untouched stores are as given; a touched one missing from `table` was removed.
+        let touched = touched.into_inner();
+        if changes.keys().any(|id| stores.get(id).is_none())
+            || touched.iter().any(|id| !changes.contains_key(*id))
+        {
             return Err(self.error("actions cannot create or remove durable stores"));
         }
         for (id, value) in &changes {
@@ -682,6 +723,7 @@ fn evaluate(
 #[cfg(test)]
 thread_local! {
     static COMPUTED_SLOW: Cell<usize> = const { Cell::new(0) };
+    static ACTION_DECODES: Cell<usize> = const { Cell::new(0) };
 }
 fn lua_error(path: &Path, error: mlua::Error) -> Diagnostic {
     let message = error.to_string();
@@ -1119,6 +1161,101 @@ mod action_isolation_tests {
         }
         assert!(script.memory_bytes() <= warmed + 4096);
         assert!(script.memory_bytes() <= 16 * bead_core::cache::MIB);
+    }
+
+    // B0566: three scalar stores and two lists, one of them Rust-owned.
+    fn lazy() -> (Script, Stores) {
+        use serde_json::json;
+        let script = Script::load(
+            br##"return {stores={a=0, c="x", out=""}, computed={}, actions={
+                bump=function(s) s.a = s.a + 1 end,
+                poke=function(s) s.list[1].x = 5 end,
+                scan=function(s)
+                    s.a = 7
+                    local seen = {}
+                    for k, v in s do
+                        table.insert(seen, k .. "=" .. (type(v) == "table" and "#" .. #v or tostring(v)))
+                    end
+                    table.sort(seen)
+                    s.out = table.concat(seen, ",")
+                end,
+                create=function(s) s.extra = 1 end,
+                remove=function(s) s.c = nil end,
+                remove_read=function(s) local _ = s.c; s.c = nil end,
+                churn=function(s) s.extra = 1; s.extra = nil; s.c = nil; s.c = "y" end,
+                host=function(s) s["bead.host.cells"][1].x = 9 end,
+                host_same=function(s) s["bead.host.cells"] = s["bead.host.cells"] end,
+            }}"##,
+            Path::new("lazy.luau"),
+        )
+        .unwrap();
+        let cells = Value::list(vec![json!({"x": 1}), json!({"x": 2})]);
+        let mut schema = script.schema().unwrap();
+        schema.insert("list".into(), cells.clone());
+        schema.insert("bead.host.cells".into(), cells);
+        (script, Stores::default().reconcile(&schema).unwrap())
+    }
+
+    fn run(script: &Script, stores: &Stores, name: &str) -> Result<Stores, crate::Diagnostic> {
+        script.action(name, stores, Value::Bool(true))
+    }
+
+    #[test]
+    fn lazy_action_decodes_only_the_store_it_touches() {
+        let (script, stores) = lazy();
+        ACTION_DECODES.set(0);
+        let next = run(&script, &stores, "bump").unwrap();
+        assert_eq!(ACTION_DECODES.get(), 1, "only `a` was decoded");
+        assert_eq!(next.get("a"), Some(&Value::Number(1.)));
+        for id in ["c", "out", "list", "bead.host.cells"] {
+            assert_eq!(next.version(id), stores.version(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn lazy_action_commits_in_place_mutation_of_a_read_list() {
+        use serde_json::json;
+        let (script, stores) = lazy();
+        let next = run(&script, &stores, "poke").unwrap();
+        let poked = Value::list(vec![json!({"x": 5}), json!({"x": 2})]);
+        assert_eq!(next.get("list"), Some(&poked));
+        assert_ne!(next.version("list"), stores.version("list"));
+    }
+
+    #[test]
+    fn lazy_action_iteration_sees_every_store_with_its_value() {
+        let (script, stores) = lazy();
+        let next = run(&script, &stores, "scan").unwrap();
+        let seen = "a=7,bead.host.cells=#2,c=x,list=#2,out=";
+        assert_eq!(next.get("out"), Some(&Value::Text(seen.into())));
+        for id in ["c", "list", "bead.host.cells"] {
+            assert_eq!(next.version(id), stores.version(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn lazy_action_creating_or_removing_a_store_errors_as_before() {
+        let (script, stores) = lazy();
+        let want = "lazy.luau:1:1: actions cannot create or remove durable stores";
+        for name in ["create", "remove", "remove_read"] {
+            let error = run(&script, &stores, name).unwrap_err();
+            assert_eq!(error.to_string(), want, "{name}");
+        }
+        // Gone again, or back, before the action returns: nothing was created or removed.
+        let next = run(&script, &stores, "churn").unwrap();
+        assert_eq!(next.get("c"), Some(&Value::Text("y".into())));
+    }
+
+    #[test]
+    fn lazy_action_writing_a_rust_owned_store_errors_as_before() {
+        let (script, stores) = lazy();
+        let want = "lazy.luau:1:1: bead.host.cells is Rust-owned and read-only to actions";
+        let error = run(&script, &stores, "host").unwrap_err();
+        assert_eq!(error.to_string(), want);
+        // Written back unchanged, it is not a write.
+        let next = run(&script, &stores, "host_same").unwrap();
+        let id = "bead.host.cells";
+        assert_eq!(next.version(id), stores.version(id));
     }
 }
 
