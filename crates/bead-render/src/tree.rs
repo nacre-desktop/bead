@@ -714,6 +714,7 @@ pub struct TreeCache {
 thread_local! {
     static FILL_TAIL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EDGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SLIDE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 struct FillTail {
     /// The frame it describes, by address and content key (a Weak would block `Arc::get_mut`).
@@ -4303,6 +4304,9 @@ pub struct TreeCpuRenderer {
     worker_fingerprint: Option<SnapshotFingerprint>,
     /// B0185: the content of a sliding panel, flattened once per slide (see [`SlideContent`]).
     slide_layer: Option<(u64, Raster)>,
+    /// B0570: the slide key until the next prepare: a frame hashes its content once, not once
+    /// per damage rect.
+    slide_key: Option<(SlideStamp, u64)>,
     /// Slide layers flattened (a test hook: one per slide, none per frame).
     pub slide_layer_builds: usize,
     /// B0205: the close slide's layer, flattened on a low-priority thread while the panel rests open.
@@ -4351,6 +4355,9 @@ pub struct TreeCpuRenderer {
 }
 /// B0442: one flat opaque colour, and whether it is a raster texel (else a fill).
 type Flat = (bool, [u8; 4]);
+/// B0570: what a slide key is for: the scene and frame by address (the frame also by key), the
+/// content's split, the scale's bits and whether the format is RGBA.
+type SlideStamp = ([usize; 2], [usize; 2], u64, u32, bool);
 /// B0442: a slide's composite where its layer lies over one flat colour; `key` is the layer's and
 /// that colour (a raster texel or a fill). B0569: kept in LAYER space, which no pose changes:
 /// `pixels` has the layer's size and holds the composite inside `rect` (layer px).
@@ -4556,6 +4563,8 @@ impl SlideContent {
     }
     /// Identity of the content's pixels: its primitives, own clips and rasters at a scale and format.
     fn key(&self, scene: &Scene, frame: &Frame, scale: f32, format: PixelFormat) -> u64 {
+        #[cfg(test)]
+        SLIDE_KEYS.set(SLIDE_KEYS.get() + 1);
         let mut hash = KEYS.build_hasher();
         (
             scale.to_bits(),
@@ -4966,7 +4975,21 @@ impl TreeCpuRenderer {
         scale: f32,
         format: PixelFormat,
     ) -> Result<()> {
-        let key = slide.key(scene, frame, scale, format);
+        let stamp = (
+            [
+                scene as *const Scene as usize,
+                frame as *const Frame as usize,
+            ],
+            [slide.scene_start, slide.posed_start],
+            frame.key,
+            scale.to_bits(),
+            format == PixelFormat::Rgba,
+        );
+        let key = match self.slide_key {
+            Some((last, key)) if last == stamp => key,
+            _ => slide.key(scene, frame, scale, format),
+        };
+        self.slide_key = Some((stamp, key));
         if self
             .slide_layer
             .as_ref()
@@ -5556,6 +5579,7 @@ impl Renderer for TreeCpuRenderer {
         Ok(false)
     }
     fn prepare_on_ui(&mut self, scene: &Scene, scale: f32) -> Result<()> {
+        self.slide_key = None;
         let motion = scene.motion.as_ref().filter(|motion| motion.reveal);
         let native_images = scene
             .prepared
@@ -5662,6 +5686,7 @@ impl Renderer for TreeCpuRenderer {
         Err(Box::new(CpuResourcesPending { request }))
     }
     fn prepare(&mut self, scene: &Scene, scale: f32) -> Result<()> {
+        self.slide_key = None;
         if let Some(snapshot) = &self.snapshot_fingerprint {
             if snapshot.matches_snapshot(scene, scale)? {
                 return Ok(());
@@ -8144,6 +8169,42 @@ mod tests {
             "the close slide never flattens on the UI thread"
         );
         assert_eq!(fresh.slide_layer_builds, 1);
+    }
+    #[test]
+    fn a_slide_frame_keys_its_content_once_for_all_its_damage_rects() {
+        // B0570: the key is kept for the frame being painted; a new frame or content keys again.
+        let (w, h) = (396u32, 246 + 120);
+        let mut renderer = TreeCpuRenderer::default();
+        let mut draw = |scene: &Scene| {
+            renderer.prepare_on_ui(scene, 1.5).unwrap();
+            let before = SLIDE_KEYS.get();
+            let mut bytes = vec![7u8; (w * h * 4) as usize];
+            for y in [0, h / 2] {
+                let target = ShmTarget {
+                    bytes: &mut bytes,
+                    width: w,
+                    height: h,
+                    scale: 1.5,
+                    format: PixelFormat::Rgba,
+                };
+                let half = Damage {
+                    x: 0,
+                    y,
+                    w,
+                    h: h / 2,
+                };
+                renderer.render(scene, target, half).unwrap();
+            }
+            assert_eq!(SLIDE_KEYS.get() - before, 1, "one slide key per frame");
+            renderer.slide_layer.as_ref().unwrap().0
+        };
+        let first = draw(&sliding_panel(true, 0.5));
+        assert_eq!(draw(&sliding_panel(true, 0.6)), first, "same content");
+        let mut edited = sliding_panel(true, 0.6);
+        if let Primitive::Arc { color, .. } = &mut edited.primitives[4] {
+            color[0] = 10;
+        }
+        assert_ne!(draw(&edited), first, "new content, new key");
     }
     /// A plain reveal: a slid panel's scene without `slide_distance`, so the body reshapes both ways.
     fn plain_reveal(open: bool, progress: f32) -> Scene {
