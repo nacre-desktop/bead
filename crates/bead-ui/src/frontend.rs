@@ -80,6 +80,29 @@ pub(crate) fn bytecode(source: &[u8]) -> mlua::Result<Arc<[u8]>> {
     Ok(code)
 }
 
+/// B0561: the scope prefix of a `Repeat` row, `<id>.k<hex of the key bytes>.`, built in one String.
+fn repeat_prefix(id: &str, key: &str) -> String {
+    use std::fmt::Write;
+    let mut prefix = String::with_capacity(id.len() + 3 + key.len() * 2);
+    let _ = write!(prefix, "{id}.k");
+    for b in key.bytes() {
+        let _ = write!(prefix, "{b:02x}");
+    }
+    prefix.push('.');
+    prefix
+}
+
+/// B0561: the first recorded read whose value now differs (named only, never the value).
+fn first_changed_read<'a>(
+    reads: &'a BTreeMap<String, Value>,
+    resolve: &Resolve<'_>,
+) -> Option<&'a str> {
+    reads
+        .iter()
+        .find(|(name, value)| !resolve(name).is_ok_and(|next| next == **value))
+        .map(|(name, _)| name.as_str())
+}
+
 /// Fixed embedded compiler inputs shared while at least one frontend is alive.
 struct CompiledPrelude {
     kit: Vec<u8>,
@@ -469,7 +492,7 @@ pub struct LuauFrontEnd {
     text_meters: RefCell<BTreeMap<String, crate::transcript::Meter>>,
     /// Generation-owned selector, so sessions never depend on process-global init order.
     font_picker: Option<crate::transcript::Picker>,
-    compiled: Sources,
+    compiled: BTreeMap<PathBuf, Arc<[u8]>>,
     fragments: RefCell<bead_core::cache::Lru<(String, String), std::rc::Rc<Fragment>>>,
     fragment_budget: bead_core::cache::Budget,
     materialized: RefCell<Option<Materialized>>,
@@ -480,6 +503,8 @@ pub struct LuauFrontEnd {
     values_budget: bead_core::cache::Budget,
     vm_build_bytes: std::cell::Cell<usize>,
     vm: RefCell<Option<Vm>>,
+    /// Why the next (or last) markup build made a fresh `Vm` instead of reusing one.
+    vm_reason: std::cell::Cell<&'static str>,
     animations: std::rc::Rc<RefCell<Animations>>,
     /// Active plugins' grants and the UI root their faults are recorded against (spec 0203).
     plugins: Option<(PathBuf, Arc<BTreeMap<String, crate::plugins::Grants>>)>,
@@ -769,12 +794,12 @@ impl LuauFrontEnd {
         plugins: Option<(PathBuf, crate::plugins::Mount)>,
     ) -> Result<Self, Diagnostic> {
         let compiler = mlua::chunk::Compiler::new();
-        let mut compiled = Sources::new();
+        let mut compiled = BTreeMap::new();
         let mut size = 0;
         let mounted = plugins.as_ref().map(|(_, mount)| &mount.sources);
         for (path, bytes) in sources.iter().chain(mounted.into_iter().flatten()) {
             if path.extension().is_some_and(|ext| ext == "luau") {
-                let code = bytecode(bytes).map_err(|e| diagnostic(path, e))?.to_vec();
+                let code = bytecode(bytes).map_err(|e| diagnostic(path, e))?;
                 size += code.len();
                 if size > 8 * 1024 * 1024 {
                     return Err(Diagnostic::new(
@@ -790,7 +815,7 @@ impl LuauFrontEnd {
         let prelude = compiled_prelude(&compiler, entry)?;
         let source_bytes = compiled
             .iter()
-            .map(|(p, b)| p.as_os_str().len() + b.capacity() + 96)
+            .map(|(p, b)| p.as_os_str().len() + b.len() + 96)
             .sum::<usize>();
         if source_bytes.saturating_add(prelude._charge.bytes()) > 8 * 1024 * 1024 {
             return Err(Diagnostic::new(
@@ -820,6 +845,7 @@ impl LuauFrontEnd {
             compiled,
             vm_build_bytes: std::cell::Cell::new(0),
             vm: RefCell::new(None),
+            vm_reason: std::cell::Cell::new("first_build"),
             materialized: RefCell::new(None),
             tracks: RefCell::default(),
             prelude,
@@ -871,6 +897,7 @@ impl LuauFrontEnd {
     }
     pub(super) fn release_vm(&self) {
         *self.vm.borrow_mut() = None;
+        self.vm_reason.set("idle_release");
     }
     pub(super) fn animation_deadline(&self) -> Option<Instant> {
         let animations = self.animations.borrow();
@@ -1185,11 +1212,7 @@ impl LuauFrontEnd {
                 .is_some_and(|cached| *cached.stamp.borrow() == stamp);
         if !self.animations.borrow().eager_active(Instant::now())
             && let Some(cached) = &*self.materialized.borrow()
-            && (same
-                || cached
-                    .reads
-                    .iter()
-                    .all(|(name, value)| resolve(name).is_ok_and(|next| next == *value)))
+            && (same || first_changed_read(&cached.reads, resolve).is_none())
             && cached.widths.iter().all(|dependency| {
                 matches!(resolve(&dependency.binding), Ok(Value::Text(text))
                     if text.len() <= 16 * 1024
@@ -1223,6 +1246,13 @@ impl LuauFrontEnd {
             *cached.stamp.borrow_mut() = stamp;
             return Ok(cached.raw.clone());
         }
+        if bead_core::profile::enabled() {
+            let cached = self.materialized.borrow();
+            match cached.as_ref().and_then(|c| first_changed_read(&c.reads, resolve)) {
+                Some(name) => println!("MARKUP_REBUILD read={name}"),
+                None => println!("MARKUP_REBUILD read=none"),
+            }
+        }
         let reads = RefCell::new(BTreeMap::new());
         let widths = RefCell::new(Vec::<WidthDependency>::new());
         let windows = RefCell::new(Vec::<WindowDependency>::new());
@@ -1254,14 +1284,18 @@ impl LuauFrontEnd {
         // The budget is thread CPU time, not wall time: a suspend/resume, CPU
         // starvation or a descheduled thread must not fail a healthy markup.
         let deadline = bead_core::profile::thread_cpu_ns() + 50_000_000;
-        let kept = self
-            .vm
-            .borrow_mut()
-            .take()
-            .filter(|vm| vm.epoch == crate::i18n::epoch());
-        let vm = match kept {
+        let kept = self.vm.borrow_mut().take();
+        if kept.as_ref().is_some_and(|vm| vm.epoch != crate::i18n::epoch()) {
+            self.vm_reason.set("i18n_epoch");
+        }
+        let vm = match kept.filter(|vm| vm.epoch == crate::i18n::epoch()) {
             Some(vm) => Ok(vm),
-            None => Vm::new(self),
+            None => {
+                if bead_core::profile::enabled() {
+                    println!("MARKUP_VM_NEW reason={}", self.vm_reason.get());
+                }
+                Vm::new(self)
+            }
         }
         .map_err(|error| diagnostic(entry, error))?;
         vm.deadline.set(deadline);
@@ -1671,10 +1705,7 @@ impl LuauFrontEnd {
                             continue;
                         }
                         let row: Table = render.call(crate::script::json_value(lua, item)?)?;
-                        let prefix = format!(
-                            "{id}.k{}.",
-                            key.bytes().map(|b| format!("{b:02x}")).collect::<String>()
-                        );
+                        let prefix = repeat_prefix(&id, key);
                         row.set("scope", prefix)?;
                         children.set(children.raw_len() + 1, row)?;
                     }
@@ -1740,7 +1771,7 @@ impl LuauFrontEnd {
                                 path.display()
                             ))
                         })?;
-                        owned.as_slice()
+                        &owned[..]
                     };
                     let before = (vm.calls.get(), vm.built.call::<u64>(())?);
                     if !loading.borrow_mut().insert(path.clone()) {
@@ -1836,6 +1867,9 @@ impl LuauFrontEnd {
         // A failed build may have left modules half-loaded: start the next one fresh.
         if result.is_ok() && vm.globals_clean() {
             *self.vm.borrow_mut() = Some(owned);
+        } else {
+            let why = if result.is_ok() { "globals_not_clean" } else { "failed_build" };
+            self.vm_reason.set(why);
         }
         self.animations.borrow_mut().finish_build();
         if let Ok((raw, raw_bytes)) = &result {
@@ -2322,5 +2356,65 @@ return ui.Box{id="root",text=tostring(ui.window_index(ui.bind("scroll"),10,0,200
             2,
             "crossing a row boundary should re-evaluate Luau"
         );
+    }
+
+    fn counter_entry() -> (PathBuf, Sources) {
+        let entry = PathBuf::from("ui/main.luau");
+        let mut sources = Sources::new();
+        sources.insert(
+            entry.clone(),
+            br#"local ui=require("bead.ui")
+return ui.Box{id="root",text=tostring(ui.bind("n"))}"#
+                .to_vec(),
+        );
+        (entry, sources)
+    }
+
+    #[test]
+    fn b0561_a_changed_read_is_named_and_a_fresh_vm_names_its_reason() {
+        let (entry, sources) = counter_entry();
+        let frontend = LuauFrontEnd::new(&entry, &sources).unwrap();
+        assert_eq!(frontend.vm_reason.get(), "first_build");
+        let n = Cell::new(1.);
+        let resolve = |name: &str| match name {
+            "n" => Ok(Value::Number(n.get())),
+            _ => Err(Diagnostic::new(Path::new("test"), 1, 1, "unknown store")),
+        };
+        frontend.build(&entry, &resolve).unwrap();
+        assert!(frontend.vm.borrow().is_some());
+        let reads = frontend.materialized.borrow().as_ref().unwrap().reads.clone();
+        assert_eq!(first_changed_read(&reads, &resolve), None);
+        n.set(2.);
+        assert_eq!(first_changed_read(&reads, &resolve), Some("n"));
+        frontend.release_vm();
+        assert_eq!(frontend.vm_reason.get(), "idle_release");
+    }
+
+    #[test]
+    fn b0561_repeat_prefix_matches_the_per_byte_format() {
+        let old = |id: &str, key: &str| {
+            format!("{id}.k{}.", key.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for round in 0..200 {
+            let key: String = (0..1 + round % 40)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    char::from_u32((seed % 0x3000) as u32 + 1).unwrap_or('x')
+                })
+                .collect();
+            assert_eq!(repeat_prefix("bar.list", &key), old("bar.list", &key));
+        }
+        assert_eq!(repeat_prefix("a", "k\u{e5}\u{1f600}"), old("a", "k\u{e5}\u{1f600}"));
+    }
+
+    #[test]
+    fn b0561_the_frontend_shares_the_cached_bytecode() {
+        let (entry, sources) = counter_entry();
+        let frontend = LuauFrontEnd::new(&entry, &sources).unwrap();
+        let shared = bytecode(&sources[&entry]).unwrap();
+        assert!(Arc::ptr_eq(&frontend.compiled[&entry], &shared));
     }
 }
