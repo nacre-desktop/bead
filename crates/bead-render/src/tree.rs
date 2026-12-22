@@ -4369,11 +4369,11 @@ pub struct TreeCpuRenderer {
 }
 /// B0442: one flat opaque colour, and whether it is a raster texel (else a fill).
 type Flat = (bool, [u8; 4]);
-/// B0442: a slide's composite in `rect` (device px), painted with the layer at `at`; `key` is
-/// the layer's and the flat colour under it (a raster texel or a fill).
+/// B0442: a slide's composite where its layer lies over one flat colour; `key` is the layer's and
+/// that colour (a raster texel or a fill). B0569: kept in LAYER space, which no pose changes:
+/// `pixels` has the layer's size and holds the composite inside `rect` (layer px).
 struct SlideCopy {
     key: (u64, Flat),
-    at: (i64, i64),
     rect: Damage,
     pixels: Vec<u8>,
 }
@@ -5333,19 +5333,31 @@ impl TreeCpuRenderer {
             _ => None,
         });
         let reuse = copy.filter(|c| flat.is_some_and(|(_, under)| c.key == (*key, under)));
+        // B0569: the flat region this call owes, and a rect of it in layer px (`r` is inside
+        // `over`, so inside the layer as posed).
+        let s = flat.map_or(Damage::full(0, 0), |(r, _)| intersection(r, damage));
+        let in_layer = |d: Damage| Damage {
+            x: (i64::from(d.x) - x) as u32,
+            y: (i64::from(d.y) - y) as u32,
+            ..d
+        };
+        let stride = extent.0 as usize * 4;
         let mut moved = Damage::full(0, 0);
-        if let (Some(c), Some((r, _))) = (&reuse, flat) {
-            let (dx, dy) = (x - c.at.0, y - c.at.1);
-            let from = (i64::from(c.rect.x) + dx, i64::from(c.rect.y) + dy);
-            moved = placed(from, (c.rect.w, c.rect.h), intersection(r, damage));
-            let (stride, len) = (c.rect.w as usize * 4, moved.w as usize * 4);
+        if let Some(c) = reuse.as_ref().filter(|_| s.w > 0 && s.h > 0) {
+            let cut = intersection(c.rect, in_layer(s));
+            if cut.w > 0 && cut.h > 0 {
+                moved = Damage {
+                    x: (i64::from(cut.x) + x) as u32,
+                    y: (i64::from(cut.y) + y) as u32,
+                    ..cut
+                };
+            }
+            let len = moved.w as usize * 4;
             let _profile = bead_core::profile::Span::new("slide_restore");
             self.slide_px[0] += u64::from(moved.w) * u64::from(moved.h);
-            // No rows when no columns: an empty cut keeps its rows and the offsets go negative.
-            for row in moved.y..moved.y + moved.h * u32::from(moved.w > 0) {
-                let from = (i64::from(row) - dy - i64::from(c.rect.y)) as usize * stride
-                    + (i64::from(moved.x) - dx - i64::from(c.rect.x)) as usize * 4;
-                let to = (row * width + moved.x) as usize * 4;
+            for row in 0..moved.h {
+                let from = (cut.y + row) as usize * stride + cut.x as usize * 4;
+                let to = ((moved.y + row) * width + moved.x) as usize * 4;
                 bytes[to..to + len].copy_from_slice(&c.pixels[from..from + len]);
             }
         }
@@ -5392,35 +5404,40 @@ impl TreeCpuRenderer {
         for region in rest.filter(|r| r.w > 0 && r.h > 0) {
             compose(&mut *bytes, region, &mut self.repair_scratch)?;
         }
-        let Some((r, under)) = flat else {
+        let Some((_, under)) = flat else {
             return Ok(());
         };
-        // Saved where this call painted, so several damage rects per frame stay exact.
-        let s = intersection(r, damage);
-        // A later, smaller damage rect keeps the larger copy (its own pose stays exact).
-        if s.w == 0
-            || s.h == 0
-            || reuse
-                .as_ref()
-                .is_some_and(|c| c.rect.w * c.rect.h > s.w * s.h)
-        {
+        if s.w == 0 || s.h == 0 {
             self.slide_copy = reuse;
-        } else {
-            let mut pixels = reuse.map_or_else(Vec::new, |c| c.pixels);
-            pixels.clear();
-            let _profile = bead_core::profile::Span::new("slide_save");
-            self.slide_px[1] += u64::from(s.w) * u64::from(s.h);
-            for row in s.y..s.y + s.h {
-                let i = (row * width + s.x) as usize * 4;
-                pixels.extend_from_slice(&bytes[i..i + s.w as usize * 4]);
-            }
-            self.slide_copy = Some(SlideCopy {
-                key: (*key, under),
-                at: (x, y),
-                rect: s,
-                pixels,
-            });
+            return Ok(());
         }
+        // B0569: only what this call composed of the flat region is saved, at its place in the
+        // layer (several damage rects per frame and rotating buffers stay exact).
+        let mut copy = reuse.unwrap_or_else(|| SlideCopy {
+            key: (*key, under),
+            rect: Damage::full(0, 0),
+            pixels: vec![0; stride * extent.1 as usize],
+        });
+        let _profile = bead_core::profile::Span::new("slide_save");
+        for piece in around(s, moved) {
+            let (len, at) = (piece.w as usize * 4, in_layer(piece));
+            self.slide_px[1] += u64::from(piece.w) * u64::from(piece.h);
+            for row in 0..piece.h * u32::from(piece.w > 0) {
+                let from = ((piece.y + row) * width + piece.x) as usize * 4;
+                let to = (at.y + row) as usize * stride + at.x as usize * 4;
+                copy.pixels[to..to + len].copy_from_slice(&bytes[from..from + len]);
+            }
+        }
+        // The copy grows by a rect that keeps it one rectangle; else the larger stays (B0442b: a
+        // later, smaller damage rect keeps the larger copy).
+        let (n, area) = (in_layer(s), |d: Damage| u64::from(d.w) * u64::from(d.h));
+        let (both, shared) = (copy.rect.union(n), intersection(copy.rect, n));
+        if area(both) + area(shared) == area(copy.rect) + area(n) {
+            copy.rect = both;
+        } else if area(n) > area(copy.rect) {
+            copy.rect = n;
+        }
+        self.slide_copy = Some(copy);
         Ok(())
     }
     pub fn with_opaque_composition(mode: OpaqueComposition) -> Self {
@@ -8829,6 +8846,59 @@ mod tests {
             let old = run((false, true)).0.repair_scratch.obtained;
             let new = renderer.repair_scratch.obtained;
             assert!(new * 2 < old, "{case}: {new} vs {old} scratch px");
+        }
+    }
+    #[test]
+    fn an_open_slide_saves_each_flat_pixel_once() {
+        // B0569: the copy lives in layer space, so a frame saves only the band it composed and a
+        // slide that turns back after frame 7 finds its pixels already there.
+        for (edge, scale) in [(bead_core::Edge::Top, 1.), (bead_core::Edge::Right, 1.5)] {
+            let base = fill_slide(edge, (560., 400.), scale, None);
+            let (w, h) = (
+                (base.bounds.w * scale) as u32,
+                (base.bounds.h * scale) as u32,
+            );
+            let run = |full: bool| {
+                let mut renderer = TreeCpuRenderer::default();
+                let mut bytes = vec![7u8; (w * h * 4) as usize];
+                let (mut shown, mut saved, mut kept) = (Vec::new(), Vec::new(), 0);
+                for step in 1..=12u16 {
+                    let (opening, p) = if step > 7 {
+                        (false, f32::from(14 - step) / 13.)
+                    } else {
+                        (true, f32::from(step) / 13.)
+                    };
+                    let mut scene = base.clone();
+                    scene.panel_offset(p, opening);
+                    renderer.prepare_on_ui(&scene, scale).unwrap();
+                    renderer.whole = full;
+                    let target = ShmTarget {
+                        bytes: &mut bytes,
+                        width: w,
+                        height: h,
+                        scale,
+                        format: PixelFormat::Bgra,
+                    };
+                    renderer.render(&scene, target, Damage::full(w, h)).unwrap();
+                    shown.push(bytes.clone());
+                    saved.push(renderer.slide_px[1]);
+                    if let Some(copy) = &renderer.slide_copy {
+                        kept = kept.max(u64::from(copy.rect.w) * u64::from(copy.rect.h));
+                    }
+                }
+                (renderer, shown, saved, kept)
+            };
+            let (renderer, shown, saved, kept) = run(false);
+            assert!(shown == run(true).1, "{edge:?}: differs from a full compose");
+            assert!(
+                saved[11] > 0 && saved[11] <= kept * 2,
+                "{edge:?}: saved {saved:?} px for a copy of {kept}"
+            );
+            assert!(
+                saved[11] - saved[6] <= kept / 2,
+                "{edge:?}: the way back saved {saved:?} of {kept}"
+            );
+            assert_eq!(renderer.slide_why[4], 0, "{edge:?}: {:?}", renderer.slide_why);
         }
     }
     #[test]

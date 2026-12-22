@@ -498,6 +498,13 @@ already band-only (`clip_difference`, `grown_band`).
   first item that draws through it (an arc, a polyline, a fill painted on the whole canvas), not on
   every call: a direct fill needs none and a fill's repair has its own scratch mask, so a slide's
   fill-only pieces no longer allocate it. Same test (`strip_masks`). Bench: pending (Phase B).
+- B0569: the slide copy is kept in layer space (the layer's size, valid inside one rect of layer
+  px, since the composite over a flat colour does not depend on the pose), so a call restores what
+  the copy holds of its flat region and saves only the pieces it composed, the exposed band,
+  instead of saving the whole region back from SHM every open frame (about 3.7 MB a frame for a
+  750×1311 px body, now 0.1-0.3 MB), and a slide that turns back saves nothing; `CPU_SLIDE_STEPS`
+  appends `layer_builds`, `layer_repairs`, `layer_adoptions`, `restore_px` and `save_px`. Test:
+  `an_open_slide_saves_each_flat_pixel_once`. Bench: pending.
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen
