@@ -254,7 +254,11 @@ mod tests {
     #[test]
     fn commit_sizes_only_changed_lists_and_still_rejects_oversize() {
         let rows = |n: usize, pad: usize| {
-            Value::list((0..n).map(|i| serde_json::json!({"id": i, "p": "x".repeat(pad)})).collect())
+            Value::list(
+                (0..n)
+                    .map(|i| serde_json::json!({"id": i, "p": "x".repeat(pad)}))
+                    .collect(),
+            )
         };
         let mut stores = Stores::default()
             .reconcile(&BTreeMap::from([
@@ -263,15 +267,29 @@ mod tests {
             ]))
             .unwrap();
         SIZED.with(|c| c.set(0));
-        let same = BTreeMap::from([("rows".into(), rows(1000, 1)), ("n".into(), Value::Number(1.))]);
+        let same = BTreeMap::from([
+            ("rows".into(), rows(1000, 1)),
+            ("n".into(), Value::Number(1.)),
+        ]);
         assert!(stores.commit(same).unwrap());
-        assert_eq!(SIZED.with(|c| c.get()), 0, "an unchanged list is never serialised");
+        assert_eq!(
+            SIZED.with(|c| c.get()),
+            0,
+            "an unchanged list is never serialised"
+        );
         let before = stores.revision();
         let big = BTreeMap::from([("rows".into(), rows(2000, 600))]);
-        assert_eq!(stores.commit(big), Err("invalid value/type for rows".into()));
+        assert_eq!(
+            stores.commit(big),
+            Err("invalid value/type for rows".into())
+        );
         assert_eq!(SIZED.with(|c| c.get()), 1);
         assert_eq!(stores.revision(), before);
-        assert!(stores.commit(BTreeMap::from([("rows".into(), rows(1000, 2))])).unwrap());
+        assert!(
+            stores
+                .commit(BTreeMap::from([("rows".into(), rows(1000, 2))]))
+                .unwrap()
+        );
     }
     #[test]
     fn failed_batch_is_atomic_and_equal_values_do_not_notify() {

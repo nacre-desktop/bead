@@ -1690,7 +1690,9 @@ fn cached_system_fonts(
 }
 fn system_fonts() -> Result<SharedFontSystem> {
     let stamp = system_font_stamp(&system_font_dirs());
-    cached_system_fonts(&SYSTEM_FONTS, stamp, scene_locale(), || Ok(FontSystem::new()))
+    cached_system_fonts(&SYSTEM_FONTS, stamp, scene_locale(), || {
+        Ok(FontSystem::new())
+    })
 }
 fn load_scene_fonts(scene: &Scene) -> Result<FontSystem> {
     let start = Instant::now();

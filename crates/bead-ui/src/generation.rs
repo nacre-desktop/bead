@@ -927,7 +927,7 @@ impl Generation {
                     &mut scene.asset_data,
                     &mut self.themed.borrow_mut(),
                 )
-                    .map_err(|e| Diagnostic::new(path, 1, 1, e))?;
+                .map_err(|e| Diagnostic::new(path, 1, 1, e))?;
             }
         }
         Ok((scene, nodes))
