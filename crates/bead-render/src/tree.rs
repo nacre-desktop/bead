@@ -696,6 +696,8 @@ pub struct TreeCache {
     font_files: Vec<std::path::PathBuf>,
     serial: u64,
     nodes: BTreeMap<(String, u32), (Arc<RetainedLayer>, u64)>,
+    /// B0574: the key a `nodes` lookup borrows, refilled in place.
+    node_key: (String, u32),
     pub node_updates: usize,
     raster_budget: Option<bead_core::cache::Budget>,
     node_budget: Option<bead_core::cache::Budget>,
@@ -718,6 +720,8 @@ thread_local! {
     /// B0574: opaque fill pixels stored without the mask; a test reference fills them through it.
     static DIRECT_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// B0574: the `(id, scale)` keys `slot_key` made.
+    static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 struct FillTail {
     /// The frame it describes, by address and content key (a Weak would block `Arc::get_mut`).
@@ -756,14 +760,13 @@ fn same_primitive(a: &Primitive, b: &Primitive) -> bool {
     hash(a) == hash(b)
 }
 /// A retained layer's content key and its own item ids.
-fn layer_key<'a>(
+fn layer_key(
     layer: &crate::SceneLayer,
-    items: &'a [Item],
+    items: &[Item],
     keys: &[u64],
     child_ids: &[&str],
-) -> Result<(u64, Vec<&'a str>)> {
+) -> Result<u64> {
     let mut key = KEYS.build_hasher();
-    let mut own = Vec::new();
     for index in layer.own.clone() {
         let item = items.get(index).ok_or("retained node range invalid")?;
         let r = rect(&item.primitive);
@@ -773,12 +776,22 @@ fn layer_key<'a>(
         keys[index].hash(&mut key);
         // Keys leave out the draw-time opacity, which the layer's pixels carry.
         item.primitive.opacity().to_bits().hash(&mut key);
-        own.push(item.id.as_str());
     }
-    own.hash(&mut key);
+    // B0574: the ids as a `Vec<&str>` hashes them (its length, then each), without the list.
+    layer.own.len().hash(&mut key);
+    for index in layer.own.clone() {
+        items[index].id.hash(&mut key);
+    }
     child_ids.hash(&mut key);
     layer.parent.hash(&mut key);
-    Ok((key.finish(), own))
+    Ok(key.finish())
+}
+/// An owned `(id, scale)` cache key. B0574: only an insert makes one; a raster's lookup moves its
+/// item's id in and out, a node's refills `TreeCache::node_key`.
+fn slot_key(id: &str, scale: f32) -> (String, u32) {
+    #[cfg(test)]
+    KEY_ALLOCS.set(KEY_ALLOCS.get() + 1);
+    (id.to_owned(), scale.to_bits())
 }
 
 /// Exact content identity for worker-prepared or frozen CPU panel content.
@@ -2191,9 +2204,9 @@ impl TreeCache {
         let mut layers = Vec::with_capacity(scene.layers.len());
         layers.extend_from_slice(&previous.layers[..first]);
         for layer in tail_layers {
-            let (key, own) = layer_key(layer, &items, &keys, &[])?;
+            let key = layer_key(layer, &items, &keys, &[])?;
             layers.push(LayerPose {
-                layer: self.retained_node(layer, own, Vec::new(), key, scale)?,
+                layer: self.retained_node(layer, &items, Vec::new(), key, scale)?,
                 bounds: layer.bounds,
             });
         }
@@ -2234,14 +2247,17 @@ impl TreeCache {
     fn retained_node(
         &mut self,
         layer: &crate::SceneLayer,
-        own: Vec<&str>,
+        items: &[Item],
         child_ids: Vec<&str>,
         key: u64,
         scale: f32,
     ) -> Result<Arc<RetainedLayer>> {
-        let slot = (layer.id.clone(), scale.to_bits());
-        if self.nodes.get(&slot).is_none_or(|(old, _)| old.key != key) {
-            let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
+        self.node_key.0.clear();
+        self.node_key.0.push_str(&layer.id);
+        self.node_key.1 = scale.to_bits();
+        let held = self.nodes.get(&self.node_key);
+        if held.is_none_or(|(old, _)| old.key != key) {
+            let own: Vec<String> = layer.own.clone().map(|i| items[i].id.clone()).collect();
             let child_ids: Vec<String> = child_ids.into_iter().map(str::to_owned).collect();
             let bytes = 192
                 + 2 * layer.id.capacity()
@@ -2274,7 +2290,7 @@ impl TreeCache {
                 }
             };
             self.nodes.insert(
-                slot.clone(),
+                slot_key(&layer.id, scale),
                 (
                     Arc::new(RetainedLayer {
                         _charge: charge,
@@ -2289,7 +2305,8 @@ impl TreeCache {
             );
             self.node_updates += 1;
         }
-        let (retained, touched) = self.nodes.get_mut(&slot).ok_or("retained node missing")?;
+        let node = self.nodes.get_mut(&self.node_key);
+        let (retained, touched) = node.ok_or("retained node missing")?;
         *touched = self.serial;
         Ok(retained.clone())
     }
@@ -2459,7 +2476,7 @@ impl TreeCache {
             };
             let owner = owners[index].as_ref();
             let ordinal = ordinals.entry((owner, kind)).or_default();
-            let id = format!("{owner}/{kind}/{ordinal}");
+            let mut id = format!("{owner}/{kind}/{ordinal}");
             *ordinal += 1;
             let key = signature(scene, primitive, scale, &mut asset_keys);
             keys.push(key);
@@ -2699,7 +2716,7 @@ impl TreeCache {
             {
                 None
             } else {
-                let slot = (id.clone(), scale.to_bits());
+                let slot = (std::mem::take(&mut id), scale.to_bits());
                 if matches!(kind, "image" | "text")
                     && let Some(entry) = self.entries.get_mut(&slot)
                     && entry.raster.key != key
@@ -2756,7 +2773,7 @@ impl TreeCache {
                                 .or_else(|| {
                                     previous_frame_item
                                         .as_ref()
-                                        .filter(|(previous_id, _)| previous_id == &id)
+                                        .filter(|(previous_id, _)| *previous_id == slot.0)
                                         .and_then(|(_, raster)| raster.as_ref())
                                         .filter(|raster| raster.key == key)
                                         .cloned()
@@ -2826,7 +2843,7 @@ impl TreeCache {
                     );
                     // Retain the same conservative per-entry byte cap even when
                     // identical nodes in this prepare share immutable pixels.
-                    let bytes = pixels.data().len() + id.capacity() + 192;
+                    let bytes = pixels.data().len() + slot.0.capacity() + 192;
                     let budget = self.raster_budget.get_or_insert_with(|| {
                         bead_core::cache::Budget::new("retained-cpu-rasters", LIVE_RASTER_LIMIT)
                     });
@@ -2907,7 +2924,7 @@ impl TreeCache {
                         None
                     };
                     self.entries.insert(
-                        slot.clone(),
+                        slot_key(&slot.0, scale),
                         Entry {
                             raster,
                             previous,
@@ -2917,7 +2934,8 @@ impl TreeCache {
                     if !reused {
                         self.builds += 1;
                         bead_core::vprintln!(
-                            "PROFILE stage=layer_bake id={id} total_ms={:.3} builds={}",
+                            "PROFILE stage=layer_bake id={} total_ms={:.3} builds={}",
+                            slot.0,
                             started.elapsed().as_secs_f64() * 1000.,
                             self.builds
                         );
@@ -2926,6 +2944,7 @@ impl TreeCache {
                 let entry = self.entries.get_mut(&slot).ok_or("layer cache missing")?;
                 entry.touched = self.serial;
                 let raster = entry.raster.clone();
+                id = slot.0;
                 let previous = self
                     .frame
                     .as_ref()
@@ -2977,9 +2996,9 @@ impl TreeCache {
         let mut layers = Vec::with_capacity(scene.layers.len());
         for layer in &scene.layers {
             let child_ids = children.remove(layer.id.as_str()).unwrap_or_default();
-            let (key, own) = layer_key(layer, &items, &keys, &child_ids)?;
+            let key = layer_key(layer, &items, &keys, &child_ids)?;
             layers.push(LayerPose {
-                layer: self.retained_node(layer, own, child_ids, key, scale)?,
+                layer: self.retained_node(layer, &items, child_ids, key, scale)?,
                 bounds: layer.bounds,
             });
         }
@@ -11246,6 +11265,60 @@ mod tests {
             cache.frame.as_ref().unwrap().items[1].id,
             "primitive-1/fill/0"
         );
+    }
+
+    /// B0574: an unchanged prepare makes no `(id, scale)` key: a raster's lookup moves its item's
+    /// id, a node's refills one key, and a layer's key hashes its ids without a list. Before, each
+    /// raster item and each layer cloned its id for the lookup (7 + 7 here, every prepare).
+    #[test]
+    fn an_unchanged_prepare_makes_no_cache_keys() {
+        let mut scene = scene();
+        let (image, fill) = (scene.primitives[0].clone(), scene.primitives[1].clone());
+        let shadow = Primitive::Shadow {
+            rect: Rect::new(2., 2., 20., 16.),
+            radius: 4.,
+            blur: 3.,
+            spread: 0.,
+            dy: 1.,
+            alpha: 0.5,
+        };
+        scene.primitives = vec![shadow, fill.clone()];
+        let layer = |id: String, parent: Option<&str>, at: usize, end: usize| crate::SceneLayer {
+            id,
+            parent: parent.map(str::to_owned),
+            own: at..at + 2,
+            subtree_end: end,
+            bounds: Rect::new(2., 2., 20., 16.),
+            scroll: None,
+        };
+        scene.layers = vec![layer("card".into(), None, 0, 14)];
+        for row in 0..6 {
+            let at = scene.primitives.len();
+            let moved = image.translated(0., row as f32);
+            let id = format!("card.row{row}");
+            scene.primitives.extend([moved, fill.clone()]);
+            scene.layers.push(layer(id, Some("card"), at, at + 2));
+        }
+        let (mut cache, made) = (TreeCache::default(), KEY_ALLOCS.get());
+        cache.prepare(&scene, 1.5).unwrap();
+        let first = cache.frame.clone().unwrap();
+        let (inserted, updates, builds) = (KEY_ALLOCS.get(), cache.node_updates, cache.builds);
+        cache.prepare(&scene, 1.5).unwrap();
+        // One per raster and per layer on the first prepare; none on the unchanged second.
+        let keys = (inserted - made, KEY_ALLOCS.get() - inserted);
+        assert_eq!(keys, (7 + 7, 0), "first prepare, unchanged one");
+        assert_eq!((cache.node_updates, cache.builds), (updates, builds));
+        let second = cache.frame.as_ref().unwrap();
+        assert_eq!(second.key, first.key);
+        let raster = |item: &Item| item.raster.as_ref().map(Arc::as_ptr);
+        for (a, b) in first.items.iter().zip(&second.items) {
+            assert_eq!((&a.id, raster(a)), (&b.id, raster(b)));
+        }
+        for (a, b) in first.layers.iter().zip(&second.layers) {
+            assert!(Arc::ptr_eq(&a.layer, &b.layer), "{}", a.layer.id);
+        }
+        let own = &first.layers[1].layer.own;
+        assert_eq!(*own, ["card.row0/image/0", "card.row0/fill/0"]);
     }
 
     #[test]
