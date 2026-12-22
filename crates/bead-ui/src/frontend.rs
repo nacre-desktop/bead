@@ -1248,7 +1248,10 @@ impl LuauFrontEnd {
         }
         if bead_core::profile::enabled() {
             let cached = self.materialized.borrow();
-            match cached.as_ref().and_then(|c| first_changed_read(&c.reads, resolve)) {
+            match cached
+                .as_ref()
+                .and_then(|c| first_changed_read(&c.reads, resolve))
+            {
                 Some(name) => println!("MARKUP_REBUILD read={name}"),
                 None => println!("MARKUP_REBUILD read=none"),
             }
@@ -1285,7 +1288,10 @@ impl LuauFrontEnd {
         // starvation or a descheduled thread must not fail a healthy markup.
         let deadline = bead_core::profile::thread_cpu_ns() + 50_000_000;
         let kept = self.vm.borrow_mut().take();
-        if kept.as_ref().is_some_and(|vm| vm.epoch != crate::i18n::epoch()) {
+        if kept
+            .as_ref()
+            .is_some_and(|vm| vm.epoch != crate::i18n::epoch())
+        {
             self.vm_reason.set("i18n_epoch");
         }
         let vm = match kept.filter(|vm| vm.epoch == crate::i18n::epoch()) {
@@ -1868,7 +1874,11 @@ impl LuauFrontEnd {
         if result.is_ok() && vm.globals_clean() {
             *self.vm.borrow_mut() = Some(owned);
         } else {
-            let why = if result.is_ok() { "globals_not_clean" } else { "failed_build" };
+            let why = if result.is_ok() {
+                "globals_not_clean"
+            } else {
+                "failed_build"
+            };
             self.vm_reason.set(why);
         }
         self.animations.borrow_mut().finish_build();
@@ -2382,8 +2392,17 @@ return ui.Box{id="root",text=tostring(ui.resolve_for_check(ui.bind("n")))}"#
         };
         frontend.build(&entry, &resolve).unwrap();
         assert!(frontend.vm.borrow().is_some());
-        let reads = frontend.materialized.borrow().as_ref().unwrap().reads.clone();
-        assert!(reads.contains_key("n"), "the build must record its read of n");
+        let reads = frontend
+            .materialized
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .reads
+            .clone();
+        assert!(
+            reads.contains_key("n"),
+            "the build must record its read of n"
+        );
         assert_eq!(first_changed_read(&reads, &resolve), None);
         n.set(2.);
         assert_eq!(first_changed_read(&reads, &resolve), Some("n"));
@@ -2394,7 +2413,10 @@ return ui.Box{id="root",text=tostring(ui.resolve_for_check(ui.bind("n")))}"#
     #[test]
     fn b0561_repeat_prefix_matches_the_per_byte_format() {
         let old = |id: &str, key: &str| {
-            format!("{id}.k{}.", key.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+            format!(
+                "{id}.k{}.",
+                key.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+            )
         };
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         for round in 0..200 {
@@ -2408,7 +2430,10 @@ return ui.Box{id="root",text=tostring(ui.resolve_for_check(ui.bind("n")))}"#
                 .collect();
             assert_eq!(repeat_prefix("bar.list", &key), old("bar.list", &key));
         }
-        assert_eq!(repeat_prefix("a", "k\u{e5}\u{1f600}"), old("a", "k\u{e5}\u{1f600}"));
+        assert_eq!(
+            repeat_prefix("a", "k\u{e5}\u{1f600}"),
+            old("a", "k\u{e5}\u{1f600}")
+        );
     }
 
     #[test]

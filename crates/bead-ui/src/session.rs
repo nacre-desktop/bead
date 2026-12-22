@@ -1136,14 +1136,15 @@ impl Session {
                         continue;
                     };
                     self.keyboard_scroll.retain(|m| m.store != store);
-                    self.keyboard_scroll.push(crate::scroll_feedback::KeyboardMotion {
-                        from: from.clamp(0., node.scroll_limit.unwrap_or(0.)),
-                        target,
-                        started: now,
-                        next: now,
-                        ease: node.motion,
-                        store,
-                    });
+                    self.keyboard_scroll
+                        .push(crate::scroll_feedback::KeyboardMotion {
+                            from: from.clamp(0., node.scroll_limit.unwrap_or(0.)),
+                            target,
+                            started: now,
+                            next: now,
+                            ease: node.motion,
+                            store,
+                        });
                 }
             }
             let instant = !moves.is_empty();
