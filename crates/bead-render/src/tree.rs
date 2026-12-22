@@ -3665,7 +3665,12 @@ fn paint_items(
             }
             clip = overlap;
         }
+        // B0559: a polyline too paints only inside its rect (its points are inset by half its
+        // stroke) and antialiasing, so one off this clip is skipped (the mask is zero there).
         if let Primitive::Arc {
+            rect, stroke_width, ..
+        }
+        | Primitive::Polyline {
             rect, stroke_width, ..
         } = &item.primitive
         {
@@ -13313,6 +13318,57 @@ mod tests {
         assert_eq!(partial, full);
     }
 
+    /// B0559: a damage piece away from a polyline (over an opaque fill) paints only the fill: the
+    /// polyline is not rasterised for it. The two pieces equal one compose of their union.
+    #[test]
+    fn a_damage_piece_away_from_a_polyline_paints_only_its_fill() {
+        let item = |primitive| Item {
+            id: String::new(),
+            primitive,
+            clip: None,
+            raster: None,
+            image: None,
+        };
+        let fill = Primitive::rounded(Rect::new(-8., -8., 112., 72.), 0., [30, 30, 40, 255]);
+        let items = [
+            item(fill),
+            item(Primitive::Polyline {
+                rect: Rect::new(6., 6., 30., 30.),
+                points: vec![[0.05, 0.1], [0.48, 0.9], [0.95, 0.08]],
+                closed: true,
+                stroke_width: 4.,
+                color: [240, 80, 20, 255],
+                round_caps: true,
+                fill: Some([20, 100, 220, 140]),
+            }),
+        ];
+        let (w, h, scale) = (144, 80, 1.5);
+        let paint = |bytes: &mut [u8], region, scratch: &mut RepairScratch| {
+            let target = ShmTarget {
+                bytes,
+                width: w,
+                height: h,
+                scale,
+                format: PixelFormat::Rgba,
+            };
+            paint_items(&items, (0., 0.), target, region, scratch, &[]).unwrap();
+        };
+        let whole = Damage::full(w, 72);
+        let mut one = vec![9u8; (w * h * 4) as usize];
+        let mut two = one.clone();
+        paint(&mut one, whole, &mut RepairScratch::default());
+        let left = Damage { w: 72, ..whole };
+        let mut scratch = RepairScratch::default();
+        paint(&mut two, left, &mut scratch);
+        let drawn = scratch.obtained;
+        paint(&mut two, Damage { x: 72, ..left }, &mut scratch);
+        assert!(one == two, "two pieces differ from one compose");
+        assert!(
+            drawn > 0 && scratch.obtained == drawn,
+            "the polyline's scratch: {drawn} px, then {}",
+            scratch.obtained
+        );
+    }
     #[test]
     fn translated_fractional_scale_polyline_matches_retained_pixels_inside_damage_clip() {
         use crate::{CpuRenderer, PixelFormat, Renderer, ShmTarget};

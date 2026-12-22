@@ -489,6 +489,11 @@ already band-only (`clip_difference`, `grown_band`).
   partial-repair corpus (`partial_repairs_match_full_pixels_with_opaque_background_corners_clip_and_alpha`)
   still equals a full paint. The B0544 test also counts the scratch: the same pieces took over
   twice the pixels with the old guard. Bench: pending (Phase B).
+- B0559: a polyline shares the arc's padded-bounds test in `paint_items` (it paints only inside its
+  rect, its points inset by half its stroke, and its antialiasing), so a damage piece it misses no
+  longer rasterises it into a scratch and draws it through the strip mask; a slide body's
+  growing-edge polylines were painted in every one of a frame's 4-6 pieces. Test:
+  `a_damage_piece_away_from_a_polyline_paints_only_its_fill`. Bench: pending (Phase B).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen
