@@ -333,6 +333,8 @@ B0579: `Session::scroll_step_regions`, which the worker reads for every packet (
 
 B0579: a hover whose target is unchanged borrows the hit node's id and returns before building a change set, so `Session::hover` makes 0 allocations for such a pointer event (2-3 before: the `bead.hovered` key, the map and, over a control, a copy of its id); a changed target, a leave and a canceled press still update the store.
 
+B0579: the focused input is read borrowed, so `Session::surrounding_text` makes 1 allocation (the text it returns; 7 before) and `Session::focused_masked` none (3 before); a worker reads both for every packet while an input has the focus.
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no

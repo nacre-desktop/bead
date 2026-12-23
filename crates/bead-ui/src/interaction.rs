@@ -1135,6 +1135,11 @@ impl Session {
         self.stage_state(stores).map(Some)
     }
     pub(super) fn focused_input(&self) -> Option<(String, String, String)> {
+        let (id, store, text) = self.focused_text()?;
+        Some((id.to_owned(), store.to_owned(), text.to_owned()))
+    }
+    /// The focused input's id, store and text, borrowed (B0579: the worker reads it per packet).
+    fn focused_text(&self) -> Option<(&str, &str, &str)> {
         let Value::Text(focused) = self.stores.get("bead.focused")? else {
             return None;
         };
@@ -1143,7 +1148,7 @@ impl Session {
         let Value::Text(text) = self.stores.get(store)? else {
             return None;
         };
-        Some((focused.clone(), store.clone(), text.clone()))
+        Some((focused.as_str(), store.as_str(), text.as_str()))
     }
     pub fn edit_key(
         &mut self,
@@ -1495,17 +1500,17 @@ impl Session {
     }
     /// The focused input is masked: its value stays out of IME, copy and accessibility.
     pub fn focused_masked(&self) -> bool {
-        self.focused_input()
+        self.focused_text()
             .is_some_and(|(id, ..)| self.current_nodes.iter().any(|n| n.id == id && n.masked))
     }
     pub fn surrounding_text(&self) -> Option<(String, i32, i32)> {
-        let (id, _, text) = self.focused_input()?;
+        let (id, _, text) = self.focused_text()?;
         if self.focused_masked() {
             return Some((String::new(), 0, 0));
         }
-        let editor = self.editors.get(&id);
+        let editor = self.editors.get(id);
         Some((
-            text.clone(),
+            text.to_owned(),
             editor.map_or(text.len(), |e| e.cursor).min(text.len()) as i32,
             editor.map_or(text.len(), |e| e.anchor).min(text.len()) as i32,
         ))

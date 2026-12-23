@@ -2055,6 +2055,29 @@ fn scroll_step_regions_copy_no_id_of_a_node_without_steps() {
     assert_eq!((regions.len(), made), (0, 0));
 }
 
+/// B0579: the worker reads the focused input on every packet (IME context, masking); the read
+/// copies only the text it returns (before: 7 copies, and 3 for the masked check).
+#[test]
+fn reading_the_focused_input_copies_only_its_text() {
+    let f = fixture();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui")
+return ui.Panel{id="panel",width=300,height=200,padding=0,
+ ui.TextInput{id="box",text=ui.bind("query"),width=280,height=40}}"#,
+    )
+    .unwrap();
+    let mut s = session(&f);
+    let scene = s.focus_id("panel.box").unwrap().unwrap();
+    s.commit(scene);
+    let scene = s.key("hello", false).unwrap().unwrap();
+    s.commit(scene);
+    let (masked, made) = crate::tests::allocations(|| s.focused_masked());
+    assert_eq!((masked, made), (false, 0));
+    let (text, made) = crate::tests::allocations(|| s.surrounding_text());
+    assert_eq!((text.map(|t| t.0), made), (Some("hello".into()), 1));
+}
+
 #[test]
 fn release_activated_button_defers_luau_focus_and_host_action_until_exactly_once() {
     let (_f, mut s) = deferred_fixture();
