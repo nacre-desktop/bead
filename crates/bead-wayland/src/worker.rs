@@ -3,6 +3,7 @@
 use crate::{InputRegion, PanelAnchor, SceneSource, UiEvent};
 use bead_render::{Rect, Scene};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     error::Error,
     sync::{Arc, Weak, mpsc},
@@ -361,7 +362,11 @@ impl BusyWindow {
             *self = Self::new(self.seconds, self.min_pct);
             self.start = Some(at);
         }
-        let entry = self.kinds.entry(kind.into()).or_default();
+        // B0586: a kind already counted is found by reference, not copied.
+        let entry = match self.kinds.get_mut(kind) {
+            Some(entry) => entry,
+            None => self.kinds.entry(kind.into()).or_default(),
+        };
         for key in keys {
             *self.keys.entry(key.clone()).or_default() += 1;
         }
@@ -410,11 +415,20 @@ fn model_keys(job: &Job) -> Vec<String> {
         _ => Vec::new(),
     }
 }
-fn job_kind(job: &Job) -> String {
+/// B0586: a job's `WORKER_BUSY` kind, static for the common ones.
+type JobKind = Cow<'static, str>;
+fn job_kind(job: &Job) -> JobKind {
     match job {
-        Job::Stage(event, _) | Job::Repeat(event, _) => format!("Stage/{}", event_kind(event)),
-        Job::Dormant(event, _) => format!("Dormant/{}", event_kind(event)),
-        Job::ContentScroll(event, _) => format!("ContentScroll/{}", event_kind(event)),
+        // B0586: the kinds a pointer motion or a frame stages are static: no copy per job.
+        Job::Stage(UiEvent::Hover { .. }, _) => "Stage/Hover".into(),
+        Job::Stage(UiEvent::Drag { .. }, _) => "Stage/Drag".into(),
+        Job::Stage(UiEvent::LocalDrag { .. }, _) => "Stage/LocalDrag".into(),
+        Job::Stage(UiEvent::Model(_), _) => "Stage/Model".into(),
+        Job::Stage(event, _) | Job::Repeat(event, _) => {
+            format!("Stage/{}", event_kind(event)).into()
+        }
+        Job::Dormant(event, _) => format!("Dormant/{}", event_kind(event)).into(),
+        Job::ContentScroll(event, _) => format!("ContentScroll/{}", event_kind(event)).into(),
         Job::Resume(_) => "Resume".into(),
         Job::PrepareImages(_) => "PrepareImages".into(),
         Job::PrepareCpu(_) => "PrepareCpu".into(),
@@ -1002,7 +1016,7 @@ impl SceneSource for Source {
                 let mut cpu_preps = 0u32;
                 let mut resource_jobs = 0u64;
                 let mut restores = 0u64; // B0547: `Restore`s staged, for the mirror
-                let mut running: Option<(std::time::Instant, u64, String, bool, Vec<String>)> = None;
+                let mut running: Option<(std::time::Instant, u64, JobKind, bool, Vec<String>)> = None;
                 'actor: loop {
                     if let Some((at, cpu, kind, animation, keys)) = running.take() {
                         let cpu = bead_core::profile::thread_cpu_ns().saturating_sub(cpu);
@@ -1012,7 +1026,7 @@ impl SceneSource for Source {
                             window.palettes += absorbed.replaced;
                             window.repeats += absorbed.repeats;
                             window.cpu_preps += cpu_preps;
-                            if let Some(line) = window.record(at, kind.as_str(), cpu, phases, animation, keys.as_slice()) {
+                            if let Some(line) = window.record(at, &kind, cpu, phases, animation, keys.as_slice()) {
                                 bead_core::profile::eline(format_args!("WORKER_BUSY session={label} {line}"));
                             }
                         }
@@ -3030,7 +3044,6 @@ pub(crate) mod tests {
     #[test]
     fn b0586_a_prepare_lookup_borrows_the_mirrored_regions() {
         use crate::protocols::prepare_region_at;
-        use std::borrow::Cow;
         let still = Still::default();
         let parent = still.input_regions().remove(0);
         let mut child = parent.clone();
@@ -3050,6 +3063,29 @@ pub(crate) mod tests {
         assert!(prepare_region_at(&source, (20., 1.)).is_none());
         let owned = prepare_region_at(&still, (5., 5.));
         assert!(matches!(owned, Some(Cow::Owned(r)) if r.id == "button"));
+    }
+    /// B0586: the job kinds a pointer motion or a frame stages are static and spelled as the
+    /// formatted ones; a busy window counts a kind it has seen without copying it.
+    #[test]
+    fn b0586_motion_kinds_are_static_and_a_seen_kind_is_counted_in_place() {
+        let events = [
+            UiEvent::Hover { x: 1., y: 1. },
+            UiEvent::Drag { x: 1., y: 1. },
+            UiEvent::LocalDrag { x: 1., y: 1. },
+            UiEvent::Model(Default::default()),
+        ];
+        for event in events {
+            let formatted = format!("Stage/{}", event_kind(&event));
+            let job = Job::Stage(event, vec![1.]);
+            let (kind, made) = allocations(|| job_kind(&job));
+            assert!(matches!(kind, Cow::Borrowed(_)), "{formatted} is static");
+            assert_eq!((&*kind, made), (formatted.as_str(), 0));
+        }
+        let mut busy = BusyWindow::new(30, 25.);
+        let at = std::time::Instant::now();
+        busy.record(at, "Stage/Hover", 1, [0; 4], false, &[]);
+        let (_, made) = allocations(|| busy.record(at, "Stage/Hover", 1, [0; 4], false, &[]));
+        assert_eq!((made, busy.kinds["Stage/Hover"].0), (0, 2), "in place");
     }
     #[test]
     fn accepted_packets_accept_the_ready_candidate_without_resending_it() {

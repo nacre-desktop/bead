@@ -341,6 +341,8 @@ B0586: a hover that stages nothing, with no other source call since the worker's
 
 B0586: bar pointer motion finds the hovered prepare region in the regions a worker's mirror lends (`SceneSource::input_regions_ref`, a default method that returns `None`, so other sources are read with `input_regions` as before) and copies the hovered target only when it changes: 0 allocations per motion instead of 1 plus 1 to 3 per input region, and 1 more over a region that names a view (the test's lookup over two regions: 0).
 
+B0586: the worker names a hover, drag, local drag or model job with a static `WORKER_BUSY` kind (the same bytes as the formatted `Stage/<event>`) and finds a kind its two busy windows have already counted by reference, so such a job allocates no kind (4 before: the event name, the formatted kind and a key copy per window).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no
