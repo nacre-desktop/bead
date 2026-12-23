@@ -672,8 +672,8 @@ return function(ui, tokens)
         if type(width)~="number" or width<=0 or text=="" then return 1 end
         return ui.text_lines(text,ui.default_font_family,size,width)
     end
-    -- A description's height: one line keeps 16 px, `n` lines are laid `size*1.4` apart as painted (B0591b).
-    local function lines_height(n) return n==1 and 16 or n*tx.caption*4/3*1.4 end
+    -- A description's height: one line keeps 16 px, `n` lines are laid `size*1.4` apart as painted, rounded up so the box is never shorter than its lines (B0591b, B0591f).
+    local function lines_height(n) return n==1 and 16 or math.ceil(n*tx.caption*4/3*1.4) end
     -- Pass the row's pixel `width` for a long text to wrap and the row to grow (B0591); a single line is unchanged.
     function kit.HelpText(p)
         local size=tx.caption*4/3

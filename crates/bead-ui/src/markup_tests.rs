@@ -6598,6 +6598,20 @@ fn wrapped_description_height_follows_the_line_pitch() {
     assert!((help - (2. * pitch + 4.)).abs() < 1., "help {help}");
 }
 
+/// B0591f: two wrapped lines are 37.33 px; layout rounds a box to the nearest pixel (37), so the kit rounds UP itself:
+/// the description box is 38 and the row 56 + 38 - 16.
+#[test]
+fn wrapped_description_height_rounds_up() {
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Long",description=d,ui.Box{id="c",width=60,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20}"#,
+    );
+    let description = rect("mmm");
+    assert!((description.3 - 38.).abs() < 0.01, "box {description:?}");
+    let row = rect("MARK").1;
+    assert!((row - (56. + 38. - 16.)).abs() < 0.01, "row {row}");
+}
+
 /// B0591b G3: ChoiceRow forwards `width`, and its Row of buttons counts as its children's widths plus gaps.
 #[test]
 fn choice_row_forwards_width_and_counts_its_buttons() {
