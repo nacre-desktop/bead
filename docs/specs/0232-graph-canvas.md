@@ -198,8 +198,9 @@ What exists (after the follow-up simplicity pass):
   raster, so the 16 MiB repair-scratch guard that failed phase 1 at 2880×1800 is not involved.
   LOD: edges and nodes outside the clip are skipped; below `lod_zoom` (default 0.8) only every
   fourth unfocused edge is drawn, at `far_edge_alpha`; edges of the hovered or selected node always
-  draw. Hover and selection damage only the old/new focus discs (plus their edges below
-  `lod_zoom`); camera, topology and style changes damage the viewport. The legacy `CpuRenderer`,
+  draw. Hover and selection damage only the old/new focus discs plus the edges whose drawn
+  alpha changes (B0582: the decimated ones below `lod_zoom`, and under a highlight the ones whose
+  dimming lifts, at any zoom); camera, topology and style changes damage the viewport. The legacy `CpuRenderer`,
   native GL and the Vello comparison kind draw nothing for the primitive; the wgpu femtovg
   renderer draws it through `GraphGpu` (phase 2b below).
 - `bead_ui::graph_data`: `ui.graph(nodes, edges)` walks the Luau tables once into one
@@ -260,6 +261,25 @@ one visible node. At zoom 1, incident edge pixels do not change, so only the foc
 is damaged. At zoom 0.4, incident edges become visible and their bounds also need repair.
 These completed CPU draws do not meet 120 Hz for camera movement; GPU work remains phase 2b.
 The painter has not changed since this table except that highlight dimming is gone.
+
+B0582 profile (graph-demo at 2880×1800, scale 1.5, CPU renderer, release with frame pointers,
+`perf record --call-graph fp -e cycles:u` on the app process; taken alongside a GPU training run,
+so shares only): the graph painter took 77–93 % of the app's cycles in hover, select, zoom and pan
+(hairlines 73–91 %, discs under 0.1 %), the damage clear and the canvas fills 4–17 %, Luau, layout
+and tree prepare under 1 % and semantic damage under 0.1 %. About half of the painter's samples sat
+on the blend's load of the destination pixel: a steep hairline enters another row, another page of
+the 20.7 MB target, at every step. The Wu loop now prefetches the pixel 16 steps ahead (clamped
+into the canvas) and floors inline instead of calling `floorf` (x86-64 has no SSE4.1 baseline);
+the blend arithmetic is untouched, so no pixel can change. In the same rig, cycles per frame fell
+49 % on hover, 46 % on select and 39 % on the full repaints of the scale change
+(`the_hairline_floor_is_f32_floor_and_its_hint_stays_in_the_canvas`). A hover repaints most of
+the canvas because the window path unions a frame's damage into one rectangle: the demo's status
+line at the bottom joins the hovered node's disc, and below `lod_zoom` the incident edges' boxes
+span the graph. Edges now count only when their drawn alpha changes
+(`a_far_hover_damages_only_the_edges_it_toggles`; `interaction_damage_matches_full_repaint` now
+also covers a highlight and scale 1.25). Repairing the window's damage as separate rectangles and
+copying the pixels of a pan need bead-wayland and tree.rs and stay designs; the BEFORE/AFTER
+timing on a quiet host is pending.
 
 Memory (phase 2a follow-up). Same method as the checkpoint: five alternating fresh-process
 pairs, an empty-graph control (`ui.graph({}, {})`) against the 2k/10k demo, one release probe
