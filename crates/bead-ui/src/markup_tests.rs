@@ -377,8 +377,8 @@ fn draggable_box_threshold_cancels_click_activation() {
     s.commit(scene);
     assert!(s.transfer_action(x + 4., y, "move").is_some());
     assert!(s.transfer_action(x + 8., y, "drop").is_some());
-    let scene = s.release().unwrap().unwrap();
-    s.commit(scene);
+    // B0583: the canceled release shows nothing new, so it stages no frame.
+    assert!(s.release().unwrap().is_none());
     assert_eq!(
         s.stores.get("count"),
         Some(&Value::Number(0.)),
@@ -394,8 +394,8 @@ fn draggable_button_threshold_cancels_its_deferred_click() {
     s.commit(scene);
     assert!(s.transfer_action(x + 4., y, "move").is_some());
     assert!(s.transfer_action(x + 8., y, "drop").is_some());
-    let scene = s.release().unwrap().unwrap();
-    s.commit(scene);
+    // B0583: the canceled release shows nothing new, so it stages no frame.
+    assert!(s.release().unwrap().is_none());
     assert_eq!(
         s.stores.get("count"),
         Some(&Value::Number(0.)),
@@ -2187,9 +2187,9 @@ fn release_activation_cancels_when_pointer_leaves_or_model_removes_target() {
             "bead.pressed".into(),
             Value::Bool(false),
         )]))
-        .unwrap()
         .unwrap();
-    s.commit(scene);
+    // B0583: the release shows nothing new, so it stages no frame.
+    assert!(scene.is_none());
     assert_eq!(
         s.release_action(),
         None,
@@ -2234,8 +2234,8 @@ end}}
         "changed action arguments cancel the original press"
     );
     let (x, y) = node_center(&s, "tile");
-    let scene = s.click(x, y).unwrap().unwrap();
-    s.commit(scene);
+    // B0583: the hovered tile has no press style and keeps the focus: the press stages no frame.
+    assert!(s.click(x, y).unwrap().is_none());
     let scene = s
         .update_model(BTreeMap::from([(
             "rows".into(),
@@ -4566,8 +4566,10 @@ fn stationary_hover_does_not_reproject_services() {
         count.set(count.get() + 1);
         Ok(BTreeMap::new())
     }));
-    let scene = s.hover(20., 20.).unwrap().unwrap();
-    s.commit(scene);
+    // B0583: hovering an input whose hover changes no colour may stage no frame.
+    if let Some(scene) = s.hover(20., 20.).unwrap() {
+        s.commit(scene);
+    }
     calls.set(0);
     assert!(s.hover(21., 20.).unwrap().is_none());
     assert_eq!(calls.get(), 0);

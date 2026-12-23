@@ -161,6 +161,8 @@ pub(super) struct Cached {
     angles: Vec<Angle>,
     sizes: Vec<Size>,
     hover: Vec<Hover>,
+    /// B0583: a binding of the view reads `bead.hovered` itself.
+    binds_hover: bool,
     scroll: Vec<Scroll>,
     panel_open: Option<String>,
     floating: Vec<Floating>,
@@ -469,6 +471,7 @@ impl Cached {
             angles: vec![],
             sizes: vec![],
             hover: vec![],
+            binds_hover: false,
             scroll: vec![],
             panel_open: None,
             floating: vec![],
@@ -831,8 +834,11 @@ impl Cached {
             .chain(cached.angles.iter().map(|a| a.binding.as_str()))
             .chain(cached.sizes.iter().map(|s| s.binding.as_str()))
             .chain(cached.panel_open.as_deref())
-            .chain(INTERACTION)
         {
+            cached.values.insert(name.to_owned(), resolve(name)?);
+        }
+        cached.binds_hover = cached.values.contains_key("bead.hovered");
+        for name in INTERACTION {
             cached.values.insert(name.to_owned(), resolve(name)?);
         }
         let bytes = layout::raw_bytes(&raw)
@@ -931,6 +937,11 @@ impl Cached {
                 Ok(None)
             }
         }
+    }
+    /// B0583: neither id has a hover style and no binding reads `bead.hovered` itself.
+    pub(super) fn hover_inert(&self, from: &str, to: &str) -> bool {
+        let styled = |id: &str| self.hover.iter().any(|h| h.id == id);
+        !self.binds_hover && !styled(from) && !styled(to)
     }
     pub fn patch(
         &self,
@@ -1836,6 +1847,14 @@ impl Poses {
                 }
             }
         }
+    }
+    /// B0583: no reveal group or pressable view holds `from` or `to`.
+    pub(super) fn inert(&self, from: &str, to: &str) -> bool {
+        self.hooks.iter().all(|hook| match &hook.pose {
+            Pose::Reveal { group, .. } => !within(from, group) && !within(to, group),
+            Pose::Press { .. } => !within(from, &hook.id) && !within(to, &hook.id),
+            Pose::Reflow { .. } => true,
+        })
     }
     /// Whether the last posed frame was mid-motion, so another frame is due.
     pub(super) fn active(&self) -> bool {

@@ -706,6 +706,9 @@ impl Session {
             self.runtime_palette = runtime_palette;
             self.current = scene;
             self.committed_viewport = self.viewport;
+            if let Some(generation) = &self.generation {
+                generation.rebuilt.set(false);
+            }
             if let Some(nodes) = nodes {
                 self.current_nodes = nodes;
             }
@@ -1159,17 +1162,18 @@ impl Session {
                 (scene, nodes) = materialize(&stores)?;
             }
         }
-        // B0578: a press or release that moved only `bead.pressed`, with no node hovered (so no
-        // press pose can start) and no binding reading it, paints what is shown: like an unchanged
-        // hover it takes effect without a frame. Motion, feedback, graphs, an error banner and a
-        // viewport the shown scene was not laid out at still paint.
-        let revision = stores.revision();
-        if revision == self.stores.revision() + 1
-            && stores
-                .values()
-                .keys()
-                .all(|id| (stores.version(id) == Some(revision)) == (id == "bead.pressed"))
-            && stores.get("bead.hovered") == Some(&Value::Text(String::new()))
+        // B0578, B0583: a press, release or hover that moved only `bead.pressed` and
+        // `bead.hovered`, shown by no binding, pose or hover style, paints what is shown: like an
+        // unchanged hover it takes effect without a frame. Motion, feedback, graphs, an error
+        // banner and a viewport the shown scene was not laid out at still paint.
+        let shown = self.stores.revision();
+        if stores.revision() > shown
+            && stores.values().keys().all(|id| {
+                stores.version(id) <= Some(shown) || id == "bead.pressed" || id == "bead.hovered"
+            })
+            && let Some(Value::Text(from)) = self.stores.get("bead.hovered")
+            && let Some(Value::Text(to)) = stores.get("bead.hovered")
+            && generation.hover_inert(from, to)
             && stores.get("bead.preview.key") == Some(&Value::Text(String::new()))
             && !generation.model_affects_view(std::iter::once("bead.pressed"))
             && animation.is_none()
@@ -1688,19 +1692,30 @@ mod press_tests {
     use super::*;
     /// A plain label, a button whose action writes its store's own value and a counting button,
     /// none with a press style (B0578).
-    fn counter(count: u32) -> (crate::tests::Fixture, Session) {
+    const COUNTER: &str = "local ui=require('bead.ui')
+        return ui.Column{id='p',width=200,height=120,ui.Text{text='Plain',height=30},
+         ui.Button{id='same',text='Same',height=30,on_activate=ui.action('same')},
+         ui.Button{id='bump',text=ui.bind('shown'),height=30,on_activate=ui.action('bump')}}";
+    /// B0583: two buttons whose hover changes no colour and one whose hover recolours its box.
+    const HOVER: &str = "local ui=require('bead.ui')
+        return ui.Column{id='p',width=200,height=120,
+         ui.Button{id='a',text='A',height=30,fill='surface',color='onSurface',
+          on_activate=ui.action('same')},
+         ui.Button{id='b',text='B',height=30,fill='surface',color='onSurface',
+          on_activate=ui.action('same')},
+         ui.Button{id='lit',text='Lit',height=30,fill='surface',hover_fill='onSurface',
+          color='onSurface',on_activate=ui.action('same')}}";
+    fn counter(count: u32, main: &str) -> (crate::tests::Fixture, Session) {
         let fixture = crate::tests::Fixture::new();
         fs::create_dir_all(fixture.0.join("ui")).unwrap();
+        let palette = r#"{"formatVersion":1,"colours":{"surface":"101010","onSurface":"f0f0f0"}}"#;
+        fs::write(fixture.0.join("palette.json"), palette).unwrap();
         let behavior = format!(
             "return {{stores={{count={count}}},
              actions={{same=function(s) s.count=s.count end,bump=function(s) s.count+=1 end}},
              computed={{shown=function(s) return 'Count '..s.count end}}}}"
         );
         fs::write(fixture.0.join("ui/behavior.luau"), behavior).unwrap();
-        let main = "local ui=require('bead.ui')
-            return ui.Column{id='p',width=200,height=120,ui.Text{text='Plain',height=30},
-             ui.Button{id='same',text='Same',height=30,on_activate=ui.action('same')},
-             ui.Button{id='bump',text=ui.bind('shown'),height=30,on_activate=ui.action('bump')}}";
         fs::write(fixture.0.join("ui/main.luau"), main).unwrap();
         let mut session = fixture.session();
         session.entry = "ui/main.luau".into();
@@ -1741,7 +1756,7 @@ mod press_tests {
     }
     #[test]
     fn a_press_that_shows_nothing_stages_no_frame() {
-        let (_fixture, mut s) = counter(0);
+        let (_fixture, mut s) = counter(0, COUNTER);
         let (x, y) = plain(&s);
         // The first pointer press turns the keyboard focus style off: that stages a frame.
         let scene = s.click(x, y).unwrap().unwrap();
@@ -1766,7 +1781,7 @@ mod press_tests {
         assert_eq!(s.staged_stores().get("count"), Some(&Value::Number(1.)));
         let pixels = render(&scene);
         s.commit(scene);
-        let (_fresh_fixture, fresh) = counter(1);
+        let (_fresh_fixture, fresh) = counter(1, COUNTER);
         assert!(pixels == render(&fresh.current), "fresh pixels");
         // A viewport the shown scene was not laid out at paints even a release.
         let scene = s.click(x, y).unwrap().unwrap();
@@ -1776,5 +1791,40 @@ mod press_tests {
         s.commit(scene);
         let (x, y) = plain(&s);
         assert!(s.click(x, y).unwrap().is_none());
+    }
+    #[test]
+    fn a_hover_or_press_whose_restyle_shows_nothing_stages_no_frame() {
+        let (_fixture, mut s) = counter(0, HOVER);
+        let before = render(&s.current);
+        let hovered = |s: &Session| s.stores.get("bead.hovered").cloned();
+        // B0583: onto and across views whose hover changes no colour: no frame, the target kept.
+        for id in ["a", "b"] {
+            let (x, y) = center(&s, id);
+            assert!(s.hover(x, y).unwrap().is_none(), "equal hover {id}");
+            assert_eq!(hovered(&s), Some(Value::Text(format!("p.{id}"))));
+        }
+        // A hover that recolours a box still paints, as a fresh view hovered there does.
+        let (x, y) = center(&s, "lit");
+        let scene = s.hover(x, y).unwrap().expect("the hover recolours");
+        let pixels = render(&scene);
+        s.commit(scene);
+        let (_fresh_fixture, mut fresh) = counter(0, HOVER);
+        let lit = BTreeMap::from([("bead.hovered".into(), Value::Text("p.lit".into()))]);
+        fresh.stores.commit(lit).unwrap();
+        let scene = fresh.reload().unwrap();
+        assert!(pixels != before && pixels == render(&scene), "fresh");
+        let scene = s.hover(-5., -5.).unwrap().expect("the leave recolours");
+        assert!(render(&scene) == before, "left pixels");
+        s.commit(scene);
+        // A press on a hovered control with no press style: the first focuses it, later ones and
+        // every release show nothing.
+        let (x, y) = center(&s, "a");
+        assert!(s.hover(x, y).unwrap().is_none());
+        let scene = s.click(x, y).unwrap().expect("the press focuses");
+        s.commit(scene);
+        assert!(s.release().unwrap().is_none(), "release");
+        assert!(s.click(x, y).unwrap().is_none(), "hovered press");
+        assert_eq!(s.stores.get("bead.pressed"), Some(&Value::Bool(true)));
+        assert!(s.release().unwrap().is_none(), "hovered release");
     }
 }

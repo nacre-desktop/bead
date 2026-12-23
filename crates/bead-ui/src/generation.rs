@@ -253,6 +253,9 @@ pub struct Generation {
     themed: std::cell::RefCell<crate::themed::Memo>,
     view_reads: std::cell::RefCell<BTreeSet<String>>,
     view_reads_overflow: std::cell::Cell<bool>,
+    /// B0583: since the last commit a full layout ran or a bound computed value read
+    /// `bead.hovered`, so the cached view may not be the one on screen.
+    pub(super) rebuilt: std::cell::Cell<bool>,
     pub(super) root: PathBuf,
 }
 /// Read-once snapshot of a Luau UI root (spec 0285). Views built from it never touch the
@@ -660,6 +663,7 @@ impl Generation {
             themed: Default::default(),
             view_reads: Default::default(),
             view_reads_overflow: Default::default(),
+            rebuilt: Default::default(),
             root: loader.root.clone(),
         };
         // Validate properties even when a node is currently hidden.
@@ -898,6 +902,7 @@ impl Generation {
             themed: Default::default(),
             view_reads: Default::default(),
             view_reads_overflow: Default::default(),
+            rebuilt: Default::default(),
             root: loader.root,
         };
         if let Origin::Dir(root) = origin {
@@ -911,6 +916,15 @@ impl Generation {
         }
         let reads = self.view_reads.borrow();
         names.any(|name| reads.contains(name))
+    }
+    /// B0583: whether moving `bead.hovered` from `from` to `to` (equal for a press or release)
+    /// paints nothing new: no pose holds either id and, on a move, the screen shows this cache's
+    /// patch, where neither id has a hover style and no binding reads `bead.hovered`.
+    pub(super) fn hover_inert(&self, from: &str, to: &str) -> bool {
+        let cached = self.materialized.borrow();
+        let patched = !self.rebuilt.get() && !self.view_reads_overflow.get();
+        self.poses.borrow().inert(from, to)
+            && (from == to || patched && cached.as_ref().is_some_and(|c| c.hover_inert(from, to)))
     }
     pub fn materialize(
         &self,
@@ -966,6 +980,7 @@ impl Generation {
                         }
                     } else {
                         self.script.store_reads(name, stores, |id| {
+                            self.rebuilt.set(self.rebuilt.get() || id == "bead.hovered");
                             if !reads.contains(id) {
                                 reads.insert(id.to_owned());
                             }
@@ -1004,6 +1019,7 @@ impl Generation {
             {
                 return Ok(result);
             }
+            self.rebuilt.set(true);
             let view_profile = bead_core::profile::Span::new("view_ir");
             let view = layout::ViewSpec::from_raw(&raw, &resolve)?;
             drop(view_profile);
