@@ -51,8 +51,8 @@ pub use overlay::Overlays;
 /// A stepped node: id, clipped bounds and its `scroll_steps` spec.
 pub type StepRegion = (String, Rect, bead_render::ScrollSteps);
 use panel_state::PanelState;
-use runtime::App;
 pub use runtime::run_runtime;
+use runtime::{App, cursor_shape_due};
 pub(crate) use runtime::{output_event_is_current, output_scope_matches};
 pub use window::{WindowFactory, WindowModel, WindowSpec};
 mod warm;

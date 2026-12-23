@@ -982,7 +982,9 @@ impl App {
                 "pointer" => wp_cursor_shape_device_v1::Shape::Pointer,
                 _ => wp_cursor_shape_device_v1::Shape::Default,
             };
-            device.set_shape(o.cursor_serial, shape);
+            if cursor_shape_due(&mut self.cursor_sent, o.cursor_serial, shape) {
+                device.set_shape(o.cursor_serial, shape);
+            }
         }
         let pressed = o.pressed;
         let ev = match event.kind {

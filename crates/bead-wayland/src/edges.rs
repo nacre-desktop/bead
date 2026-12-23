@@ -2535,7 +2535,9 @@ impl App {
             PointerEventKind::Enter { serial } => {
                 self.cursor_enter_serial = serial;
                 if let Some(device) = &self.cursor_device {
-                    device.set_shape(serial, lip_shape(button));
+                    if cursor_shape_due(&mut self.cursor_sent, serial, lip_shape(button)) {
+                        device.set_shape(serial, lip_shape(button));
+                    }
                     self.edge.strip_button = button;
                 }
                 self.lip_approach(&output, &lip, Some(&wl_output));
@@ -2572,7 +2574,10 @@ impl App {
         let on_tab = self.panel.tab.as_ref().is_some_and(|t| t.hovered);
         let button = lip_button(on_tab, self.lip_active(&wl_output, &lip));
         if self.cursor_enter_serial != 0 && button != self.edge.strip_button {
-            device.set_shape(self.cursor_enter_serial, lip_shape(button));
+            let (serial, shape) = (self.cursor_enter_serial, lip_shape(button));
+            if cursor_shape_due(&mut self.cursor_sent, serial, shape) {
+                device.set_shape(serial, shape);
+            }
             self.edge.strip_button = button;
         }
     }

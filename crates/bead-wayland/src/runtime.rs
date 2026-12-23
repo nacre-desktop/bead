@@ -53,6 +53,8 @@ pub(super) struct App {
     pub(super) cursor_manager: Option<WpCursorShapeManagerV1>,
     pub(super) cursor_device: Option<WpCursorShapeDeviceV1>,
     pub(super) cursor_enter_serial: u32,
+    /// The last (serial, shape) sent on `cursor_device` (B0607); cleared on a new device and on Leave.
+    pub(super) cursor_sent: Option<(u32, wp_cursor_shape_device_v1::Shape)>,
     pub(super) pointer_pressed: bool,
     pub(super) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(super) text_input: Option<ZwpTextInputV3>,
@@ -459,6 +461,7 @@ pub fn run_runtime(
         cursor_manager: globals.bind(&qh, 1..=1, ()).ok(),
         cursor_device: None,
         cursor_enter_serial: 0,
+        cursor_sent: None,
         pointer_pressed: false,
         text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
         text_input: None,
@@ -3107,6 +3110,46 @@ pub(super) fn write_bgra(bytes: &mut [u8], rgba: &[u8]) {
     }
 }
 
+/// B0607: true when `(serial, shape)` differs from the last pair sent, and remembers it.
+/// Every `set_shape` on the cursor device goes through this, so a repeat costs no request.
+pub(crate) fn cursor_shape_due(
+    last: &mut Option<(u32, wp_cursor_shape_device_v1::Shape)>,
+    serial: u32,
+    shape: wp_cursor_shape_device_v1::Shape,
+) -> bool {
+    let due = *last != Some((serial, shape));
+    *last = Some((serial, shape));
+    due
+}
+#[cfg(test)]
+mod cursor_shape_tests {
+    use super::{cursor_shape_due, wp_cursor_shape_device_v1::Shape};
+
+    #[test]
+    fn a_repeated_serial_and_shape_is_not_sent_again() {
+        let mut last = None;
+        assert!(cursor_shape_due(&mut last, 7, Shape::Default), "first send");
+        assert!(!cursor_shape_due(&mut last, 7, Shape::Default), "not sent");
+        assert!(cursor_shape_due(&mut last, 7, Shape::Pointer), "new shape");
+        assert!(cursor_shape_due(&mut last, 8, Shape::Pointer), "new serial");
+        last = None; // a leave or a new device
+        assert!(
+            cursor_shape_due(&mut last, 8, Shape::Pointer),
+            "after clear"
+        );
+    }
+
+    #[test]
+    fn a_lip_shape_between_two_defaults_sends_all_three() {
+        let mut last = None;
+        assert!(cursor_shape_due(&mut last, 3, Shape::Default));
+        assert!(cursor_shape_due(&mut last, 3, Shape::Pointer));
+        assert!(
+            cursor_shape_due(&mut last, 3, Shape::Default),
+            "back to default"
+        );
+    }
+}
 #[cfg(test)]
 mod palette_barrier_tests {
     use super::{

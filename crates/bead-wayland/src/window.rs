@@ -946,7 +946,9 @@ impl App {
                 "pointer" => wp_cursor_shape_device_v1::Shape::Pointer,
                 _ => wp_cursor_shape_device_v1::Shape::Default,
             };
-            device.set_shape(win.cursor_serial, shape);
+            if cursor_shape_due(&mut self.cursor_sent, win.cursor_serial, shape) {
+                device.set_shape(win.cursor_serial, shape);
+            }
         }
         if std::env::var_os("BEAD_PRIVATE_WINDOW_TRACE").is_some()
             && matches!(

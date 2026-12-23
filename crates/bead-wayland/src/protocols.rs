@@ -1290,6 +1290,7 @@ impl SeatHandler for App {
                 }
                 if let Some(manager) = &self.cursor_manager {
                     self.cursor_device = Some(manager.get_pointer(&p, qh, ()));
+                    self.cursor_sent = None;
                 }
                 self.pointer = Some(p);
             }
@@ -1315,6 +1316,7 @@ impl SeatHandler for App {
                     relative.destroy();
                 }
                 self.gesture_release();
+                self.cursor_sent = None;
                 if let Some(p) = self.pointer.take() {
                     p.release();
                 }
@@ -1379,6 +1381,9 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<wl_pointer::WlPointer, App> fo
             }
             wl_pointer::Event::Frame => {}
             other => {
+                if matches!(other, wl_pointer::Event::Leave { .. }) {
+                    app.cursor_sent = None;
+                }
                 let mut batch = self.batch.lock().unwrap();
                 batch.blocked = true;
                 match other {
@@ -1708,7 +1713,9 @@ impl App {
                 Some("pointer") => wp_cursor_shape_device_v1::Shape::Pointer,
                 _ => wp_cursor_shape_device_v1::Shape::Default,
             };
-            device.set_shape(self.cursor_enter_serial, shape);
+            if cursor_shape_due(&mut self.cursor_sent, self.cursor_enter_serial, shape) {
+                device.set_shape(self.cursor_enter_serial, shape);
+            }
         }
         match event.kind {
             PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } => {
