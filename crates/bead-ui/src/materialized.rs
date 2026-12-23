@@ -134,6 +134,30 @@ enum Slot {
     Text,
     Border,
 }
+/// B0601: a view's nodes, shared by the patch cache, its patches and the session until a patch
+/// writes a node (`Nodes::make_mut`).
+#[derive(Clone, Default)]
+pub(super) struct Nodes(pub(super) Rc<Vec<Node>>);
+impl Nodes {
+    /// The nodes to write: a copy of them while another holder shares them.
+    pub(super) fn make_mut(&mut self) -> &mut Vec<Node> {
+        Rc::make_mut(&mut self.0)
+    }
+}
+impl std::ops::Deref for Nodes {
+    type Target = Vec<Node>;
+    fn deref(&self) -> &Vec<Node> {
+        &self.0
+    }
+}
+/// `&Nodes` iterates like the `Vec` the session held before (tests zip over it).
+impl<'a> IntoIterator for &'a Nodes {
+    type Item = &'a Node;
+    type IntoIter = std::slice::Iter<'a, Node>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
 /// Reserved interaction stores the patch handles without a rebuild.
 const INTERACTION: [&str; 4] = [
     "bead.hovered",
@@ -151,7 +175,7 @@ pub(super) struct Cached {
     body_layer: Option<usize>,
     raw: Rc<RawNode>,
     scene: Scene,
-    nodes: Vec<Node>,
+    nodes: Nodes,
     viewport: (f32, f32),
     /// Colors are baked into the cached scene, so a palette change must miss.
     palette: Palette,
@@ -445,7 +469,7 @@ impl Cached {
         raw: Rc<RawNode>,
         view: &ViewSpec,
         scene: &Scene,
-        nodes: &[Node],
+        nodes: &Nodes,
         resolve: &Resolve<'_>,
         palette: &Palette,
         viewport: (f32, f32),
@@ -462,7 +486,7 @@ impl Cached {
                 .and_then(|body| scene.layers.iter().position(|l| &l.id == body)),
             raw: raw.clone(),
             scene: scene.clone(),
-            nodes: nodes.to_vec(),
+            nodes: nodes.clone(),
             viewport,
             palette: Palette(palette.0.clone()),
             values: BTreeMap::new(),
@@ -949,7 +973,7 @@ impl Cached {
         resolve: &Resolve<'_>,
         palette: &Palette,
         viewport: (f32, f32),
-    ) -> Result<Option<(Scene, Vec<Node>)>, Diagnostic> {
+    ) -> Result<Option<(Scene, Nodes)>, Diagnostic> {
         if palette.0 != self.palette.0 {
             return Ok(None);
         }
@@ -1103,7 +1127,7 @@ impl Cached {
                     hot.unwrap_or(text.foreground)
                 };
                 if let Some(node) = text.node {
-                    nodes[node].label = paint.clone();
+                    nodes.make_mut()[node].label = paint.clone();
                 }
             }
         }
@@ -1140,7 +1164,7 @@ impl Cached {
                 *to = len;
                 scene.layers[size.layer].bounds = *rect;
                 if let Some(node) = size.node
-                    && let Primitive::Rounded { rect: boxed, .. } = &mut nodes[node].draw
+                    && let Primitive::Rounded { rect: boxed, .. } = &mut nodes.make_mut()[node].draw
                 {
                     *boxed = *rect;
                 }
@@ -1284,7 +1308,7 @@ impl Cached {
             }
         }
         let maps = if own.iter().any(|o| *o != UNMOVED) {
-            self.topology.place(&mut scene, &mut nodes, &own)
+            self.topology.place(&mut scene, nodes.make_mut(), &own)
         } else {
             vec![]
         };
@@ -1417,7 +1441,7 @@ pub(super) fn view_factors(
 pub(super) fn place_static(
     view: &ViewSpec,
     scene: &mut Scene,
-    nodes: &mut [Node],
+    nodes: &mut Nodes,
     focused: Option<&str>,
 ) {
     let scales = view_factors(view, scene, |v| v.scale);
@@ -1433,7 +1457,7 @@ pub(super) fn place_static(
     for (layer, s) in scales {
         own[layer][0] = s;
     }
-    topology.place(scene, nodes, &own);
+    topology.place(scene, nodes.make_mut(), &own);
     let body = view
         .body
         .as_ref()

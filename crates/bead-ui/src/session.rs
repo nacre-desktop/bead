@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Durable stores, editor/focus state and validate-then-commit reload transactions.
 use super::*;
+use crate::materialized::Nodes;
 #[cfg(test)]
 pub(crate) static RECOVERY_SERIALIZE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -29,7 +30,7 @@ pub(super) struct Pending {
     palette_source: PathBuf,
     pub(super) watch_revision: u64,
     /// None: a feedback-only frame keeps the committed nodes.
-    pub(super) nodes: Option<Vec<Node>>,
+    pub(super) nodes: Option<Nodes>,
 }
 pub type Projector = Box<dyn Fn(&Stores) -> Result<BTreeMap<String, Value>, Diagnostic>>;
 /// Scope host-intercepted pointer actions so programmatic focus uses pointer styling.
@@ -85,7 +86,7 @@ pub struct Session {
     pub(super) watch_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     accepted_watch_revision: u64,
     pub(crate) current: Scene,
-    pub(super) current_nodes: Vec<Node>,
+    pub(super) current_nodes: Nodes,
     /// Bumped when the accessibility inputs outside `stores` change (see `state_revision`).
     pub(super) state_epoch: u64,
     pub(super) editors: BTreeMap<String, input::Editor>,
@@ -273,7 +274,7 @@ impl Session {
             watch_revision: Default::default(),
             accepted_watch_revision: 0,
             current: fallback,
-            current_nodes: vec![],
+            current_nodes: Nodes::default(),
             state_epoch: 0,
             viewport: (1200., 800.),
             committed_viewport: (0., 0.),
@@ -597,12 +598,13 @@ impl Session {
                 .commit(projector(&stores)?)
                 .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
         }
-        let (mut scene, mut nodes) = generation.materialize(&stores, &palette, self.viewport)?;
+        let (mut scene, mut nodes) =
+            generation.materialize_shared(&stores, &palette, self.viewport)?;
         if let Some(id) = super::interaction::autofocus(&self.current_nodes, &nodes, &stores) {
             stores
                 .commit(BTreeMap::from([("bead.focused".into(), Value::Text(id))]))
                 .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
-            (scene, nodes) = generation.materialize(&stores, &palette, self.viewport)?;
+            (scene, nodes) = generation.materialize_shared(&stores, &palette, self.viewport)?;
         }
         if let Some(Value::Text(focused)) = stores.get("bead.focused")
             && !focused.is_empty()
@@ -617,7 +619,7 @@ impl Session {
             stores
                 .commit(BTreeMap::from([("bead.focused".into(), Value::Text(next))]))
                 .map_err(|e| Diagnostic::new(&self.entry, 1, 1, e))?;
-            (scene, nodes) = generation.materialize(&stores, &palette, self.viewport)?;
+            (scene, nodes) = generation.materialize_shared(&stores, &palette, self.viewport)?;
         }
 
         self.scrollbar_config = crate::theme::scrollbar_config();
@@ -1037,16 +1039,13 @@ impl Session {
         }
         let materialize = |stores: &Stores| {
             generation
-                .materialize(stores, &self.palette, self.viewport)
+                .materialize_shared(stores, &self.palette, self.viewport)
                 .map(|(scene, nodes)| (scene, std::borrow::Cow::Owned(nodes)))
         };
         let (mut scene, mut nodes) = if stores.revision() == base && !animation_due {
             let mut scene = self.current.clone();
             self.strip_graph_labels(&mut scene);
-            (
-                scene,
-                std::borrow::Cow::Borrowed(self.current_nodes.as_slice()),
-            )
+            (scene, std::borrow::Cow::Borrowed(&self.current_nodes))
         } else {
             materialize(&stores)?
         };
@@ -1350,7 +1349,8 @@ impl Session {
             return Ok(None);
         };
         let checkpoint = self.animation_checkpoint();
-        let materialized = generation.materialize(&self.stores, &self.palette, self.viewport);
+        let materialized =
+            generation.materialize_shared(&self.stores, &self.palette, self.viewport);
         let (mut scene, nodes) = match materialized {
             Ok(result) => result,
             Err(error) => {
@@ -1398,7 +1398,7 @@ impl Session {
             return Ok(None);
         };
         let checkpoint = self.animation_checkpoint();
-        let materialized = generation.materialize(&self.stores, &palette, self.viewport);
+        let materialized = generation.materialize_shared(&self.stores, &palette, self.viewport);
         let (mut scene, nodes) = match materialized {
             Ok(result) => result,
             Err(error) => {

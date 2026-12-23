@@ -1369,7 +1369,7 @@ return ui.Column{id="root",width=400,height=300,
         overlay.id = "overlay".into();
         overlay.graph = None;
         overlay.focusable = true;
-        s.current_nodes.push(overlay);
+        s.current_nodes.make_mut().push(overlay);
         assert_eq!(s.graph_canvas_at(x, y), None);
         assert!(!s.graph_press(x, y));
         assert!(s.graph_scroll(x, y, -120.).unwrap().is_none());

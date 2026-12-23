@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Tracked source loading and format-independent generation materialization.
 use super::*;
+use crate::materialized::Nodes;
 fn check_host_store_types(
     view: &BTreeMap<String, Value>,
     host: &BTreeMap<String, Value>,
@@ -932,6 +933,16 @@ impl Generation {
         palette: &Palette,
         viewport: (f32, f32),
     ) -> Result<(Scene, Vec<Node>), Diagnostic> {
+        let (scene, nodes) = self.materialize_shared(stores, palette, viewport)?;
+        Ok((scene, std::rc::Rc::unwrap_or_clone(nodes.0)))
+    }
+    /// B0601: `materialize`, with the nodes it shares with the patch cache.
+    pub(super) fn materialize_shared(
+        &self,
+        stores: &Stores,
+        palette: &Palette,
+        viewport: (f32, f32),
+    ) -> Result<(Scene, Nodes), Diagnostic> {
         #[cfg(test)]
         MATERIALIZE_CALLS.set(MATERIALIZE_CALLS.get() + 1);
         let (mut scene, nodes) = self.materialize_view(stores, palette, viewport)?;
@@ -957,7 +968,7 @@ impl Generation {
         stores: &Stores,
         palette: &Palette,
         viewport: (f32, f32),
-    ) -> Result<(Scene, Vec<Node>), Diagnostic> {
+    ) -> Result<(Scene, Nodes), Diagnostic> {
         if let Some(entry) = &self.markup_entry {
             self.script.begin();
             let resolve = |name: &str| {
@@ -1084,6 +1095,7 @@ impl Generation {
                 }
             }
             result.scene.asset_data = self.assets.clone();
+            let mut nodes = Nodes(std::rc::Rc::new(std::mem::take(&mut result.nodes)));
             self.poses
                 .borrow_mut()
                 .set_hooks(&view, &result.scene, palette)?;
@@ -1096,7 +1108,7 @@ impl Generation {
                     raw,
                     &view,
                     &result.scene,
-                    &result.nodes,
+                    &nodes,
                     &resolve,
                     palette,
                     viewport,
@@ -1107,13 +1119,14 @@ impl Generation {
                 Some(Value::Text(id)) => Some(id.as_str()),
                 _ => None,
             };
-            let (scene, nodes) = (&mut result.scene, &mut result.nodes);
-            crate::materialized::place_static(&view, scene, nodes, focused);
+            let scene = &mut result.scene;
+            crate::materialized::place_static(&view, scene, &mut nodes, focused);
             let dimmed = crate::materialized::view_factors(&view, scene, |v| v.opacity);
             crate::materialized::apply_opacity(scene, dimmed);
-            return Ok((result.scene, result.nodes));
+            return Ok((result.scene, nodes));
         }
-        Ok((self.scene(stores, palette, true)?, self.nodes.clone()))
+        let nodes = Nodes(std::rc::Rc::new(self.nodes.clone()));
+        Ok((self.scene(stores, palette, true)?, nodes))
     }
     pub fn check_sources(&self, root: &Path) -> Result<(), Diagnostic> {
         for (path, bytes) in &self.sources {

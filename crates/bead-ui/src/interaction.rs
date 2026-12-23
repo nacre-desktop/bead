@@ -322,7 +322,8 @@ impl Session {
             // The view owns argument formatting (including records and strings).
             // Re-evaluate it against this event's preview, never the previous frame.
             let action_arg = if let Some(id) = pointer_id {
-                let (_, nodes) = generation.materialize(&stores, &self.palette, self.viewport)?;
+                let (_, nodes) =
+                    generation.materialize_shared(&stores, &self.palette, self.viewport)?;
                 nodes
                     .iter()
                     .find(|node| node.id == id)

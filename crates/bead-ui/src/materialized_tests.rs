@@ -287,24 +287,32 @@ fn scoped(session: &Session, id: &str) -> Value {
         node(session, id).id.clone()
     })
 }
-/// Primitives, clips and node boxes of a scene as comparable data, without the
-/// scrollbar feedback a staged scroll reveals and a fresh reload does not.
-fn painted(scene: &Scene, nodes: &[Node]) -> (serde_json::Value, Vec<(usize, Rect)>, Vec<Rect>) {
+/// Primitives, clips, every layer and node field a patch can write, as comparable data, without
+/// the scrollbar feedback a staged scroll reveals and a fresh reload does not.
+fn painted(scene: &Scene, nodes: &[Node]) -> serde_json::Value {
     let end = scene
         .layers
         .iter()
         .find(|l| l.id.starts_with("@scrollbar:"))
         .map_or(scene.primitives.len(), |l| l.own.start);
-    (
-        serde_json::to_value(&scene.primitives[..end]).unwrap(),
-        scene
-            .clips
-            .iter()
-            .filter(|(i, _)| **i < end)
-            .map(|(i, r)| (*i, *r))
-            .collect(),
-        nodes.iter().map(|n| rect(&n.draw)).collect(),
-    )
+    let clips: Vec<_> = scene.clips.range(..end).collect();
+    let layers: Vec<_> = scene
+        .layers
+        .iter()
+        .filter(|l| !l.id.starts_with("@scrollbar:"))
+        .map(|l| {
+            let plane = l
+                .scroll
+                .map(|p| (p.offset, p.limit, p.clip, p.interest, p.ready));
+            let own = (l.own.start, l.own.end, l.subtree_end);
+            (&*l.id, l.parent.as_deref(), own, l.bounds, plane)
+        })
+        .collect();
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|n| (&n.id, &n.label, &n.draw, n.clip))
+        .collect();
+    serde_json::to_value((&scene.primitives[..end], clips, layers, nodes)).unwrap()
 }
 /// The same stores laid out from scratch by a new generation.
 fn rebuilt(session: &mut Session, changes: BTreeMap<String, Value>) -> Scene {
@@ -440,6 +448,7 @@ fn hover_patch_recolours_in_place_and_equals_a_full_rebuild() {
         )]))
         .unwrap()
         .unwrap();
+    session.commit(scene.clone());
     let expected = rebuilt(
         &mut reference,
         BTreeMap::from([("label".into(), Value::Text("Last".into()))]),
@@ -447,6 +456,68 @@ fn hover_patch_recolours_in_place_and_equals_a_full_rebuild() {
     assert_eq!(
         painted(&scene, session.view_nodes()),
         painted(&expected, reference.view_nodes())
+    );
+}
+
+/// B0601: a hover recolour, a hover box insert (which renumbers the layers) and a press shown only
+/// by its pose hand on the cached node vec; an input's text patch copies it, leaving the cache.
+#[test]
+fn patches_share_the_cached_nodes_until_one_writes_a_node() {
+    let view = HOVER_VIEW.replace("'onSurfaceVariant',", "'onSurfaceVariant',press_scale=0.9,");
+    let (_fixture, mut session) = interaction_fixture(&view, HOVER_BEHAVIOR);
+    let (_reference_fixture, mut reference) = interaction_fixture(&view, HOVER_BEHAVIOR);
+    let cached = session.view_nodes().as_ptr();
+    let pressed = |on| BTreeMap::from([("bead.pressed".into(), Value::Bool(on))]);
+    for (step, press) in [
+        ("solid", None),
+        ("ghost", None),
+        ("solid", None),
+        ("press", Some(true)),
+    ] {
+        let hits = patch_hits();
+        let scene = match press {
+            None => {
+                let (x, y) = center(&session, step);
+                session.hover(x, y)
+            }
+            Some(on) => session.update(pressed(on)),
+        };
+        session.commit(scene.unwrap().unwrap());
+        assert_eq!(patch_hits(), hits + 1, "{step} patches");
+        assert_eq!(
+            session.view_nodes().as_ptr(),
+            cached,
+            "{step} shares the nodes"
+        );
+    }
+    let released = session.update(pressed(false)).unwrap().unwrap();
+    session.commit(released);
+    settle(&mut session);
+    assert_eq!(
+        session.view_nodes().as_ptr(),
+        cached,
+        "the press frames too"
+    );
+    let hits = patch_hits();
+    let typed = BTreeMap::from([("field".into(), Value::Text("Next".into()))]);
+    let scene = session.update(typed.clone()).unwrap().unwrap();
+    session.commit(scene);
+    assert_eq!(patch_hits(), hits + 1, "the input text patches");
+    assert_ne!(
+        session.view_nodes().as_ptr(),
+        cached,
+        "and copies the nodes"
+    );
+    let (x, y) = center(&session, "bound");
+    let scene = session.hover(x, y).unwrap().unwrap();
+    session.commit(scene.clone());
+    let mut changes = typed;
+    changes.insert("bead.hovered".into(), scoped(&session, "bound"));
+    let expected = rebuilt(&mut reference, changes);
+    assert_eq!(
+        painted(&scene, session.view_nodes()),
+        painted(&expected, reference.view_nodes()),
+        "the text patch wrote no cached node"
     );
 }
 
@@ -1499,17 +1570,16 @@ fn assert_close(a: &serde_json::Value, b: &serde_json::Value, at: &str) {
         _ => assert_eq!(a, b, "{at}"),
     }
 }
-/// What a frame paints and hit-tests: primitives, clips, node boxes and clips, layer bounds.
+/// What a frame paints and hit-tests (`painted`), less each scroll plane's interest and ready
+/// span, which a patch under a scale track keeps in layout px (the shortcut in `Cached::patch`).
 fn frame(session: &Session, scene: &Scene) -> serde_json::Value {
-    let nodes = session.view_nodes();
-    let layers: Vec<_> = scene
-        .layers
-        .iter()
-        .filter(|l| !l.id.starts_with("@scrollbar:"))
-        .map(|l| l.bounds)
-        .collect();
-    let clips: Vec<_> = nodes.iter().map(|n| n.clip).collect();
-    serde_json::to_value((painted(scene, nodes), clips, layers)).unwrap()
+    let mut painted = painted(scene, session.view_nodes());
+    for layer in painted[2].as_array_mut().unwrap() {
+        if let Some(plane) = layer[4].as_array_mut() {
+            plane.truncate(3);
+        }
+    }
+    painted
 }
 fn pin(seconds: f64) {
     crate::layout::PINNED_CLOCK.set(Some((seconds * 1e9) as u64));
