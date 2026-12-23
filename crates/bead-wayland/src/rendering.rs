@@ -4111,7 +4111,7 @@ impl App {
             let current = scene.bounds();
             for b in &mut s.buffers {
                 for region in &regions {
-                    track_repair(&mut b.pending, *region);
+                    track_repair(&mut b.pending, *region, 8);
                 }
             }
             // Animation history needs the fresher-pixel policy. Ordinary surfaces
@@ -4845,18 +4845,21 @@ impl App {
     }
 }
 
-/// Keep a bounded repair history for each compositor-owned SHM buffer.
-fn track_repair(pending: &mut Vec<Damage>, mut region: Damage) {
+/// Keep a bounded repair history of at most `max` rects for each compositor-owned SHM buffer.
+/// B0585: a near rect joins too when their union adds at most 30 % to their pixels.
+pub(super) fn track_repair(pending: &mut Vec<Damage>, mut region: Damage, max: usize) {
     if region.w == 0 || region.h == 0 {
         return;
     }
+    let area = |d: Damage| u64::from(d.w) * u64::from(d.h);
     let mut index = 0;
     while index < pending.len() {
         let old = pending[index];
-        if region.x < old.x + old.w
+        if (region.x < old.x + old.w
             && old.x < region.x + region.w
             && region.y < old.y + old.h
-            && old.y < region.y + region.h
+            && old.y < region.y + region.h)
+            || 10 * area(region.union(old)) <= 13 * (area(region) + area(old))
         {
             region = region.union(pending.swap_remove(index));
             index = 0;
@@ -4864,10 +4867,9 @@ fn track_repair(pending: &mut Vec<Damage>, mut region: Damage) {
             index += 1;
         }
     }
-    if pending.len() < 8 {
+    if pending.len() < max {
         pending.push(region);
     } else {
-        let area = |d: Damage| u64::from(d.w) * u64::from(d.h);
         let index = pending
             .iter()
             .enumerate()
@@ -4964,7 +4966,7 @@ mod repair_tests {
             .collect();
         let mut pending = Vec::new();
         for change in &changes {
-            track_repair(&mut pending, *change);
+            track_repair(&mut pending, *change, 8);
             assert!(pending.len() <= 8);
         }
         for change in changes {
@@ -4973,30 +4975,27 @@ mod repair_tests {
                 && d.x + d.w >= change.x + change.w
                 && d.y + d.h >= change.y + change.h));
         }
+        let d = |x, y, w, h| Damage { x, y, w, h };
         let mut separate = Vec::new();
-        track_repair(
-            &mut separate,
-            Damage {
-                x: 2,
-                y: 2,
-                w: 4,
-                h: 4,
-            },
-        );
-        track_repair(
-            &mut separate,
-            Damage {
-                x: 80,
-                y: 50,
-                w: 4,
-                h: 4,
-            },
-        );
+        track_repair(&mut separate, d(2, 2, 4, 4), 8);
+        track_repair(&mut separate, d(80, 50, 4, 4), 8);
         assert_eq!(
             separate.len(),
             2,
             "distant edits must not repaint their intervening area"
         );
+        // B0585: a window's hover disc and a status line far below stay two rects, a neighbour
+        // whose union adds at most 30 % joins, and a fifth far rect joins the one it grows least.
+        let mut window = Vec::new();
+        track_repair(&mut window, d(1000, 600, 60, 60), 4);
+        track_repair(&mut window, d(0, 1716, 400, 36), 4);
+        track_repair(&mut window, d(1064, 600, 60, 60), 4);
+        assert_eq!(window, vec![d(0, 1716, 400, 36), d(1000, 600, 124, 60)]);
+        for i in 0..3 {
+            track_repair(&mut window, d(2000 + 200 * i, 100, 8, 8), 4);
+        }
+        assert_eq!(window.len(), 4);
+        assert_eq!(window[..2], [d(0, 1716, 400, 36), d(1000, 600, 124, 60)]);
     }
 
     #[test]
@@ -5048,10 +5047,12 @@ mod repair_tests {
                         track_repair(
                             pending,
                             Rect::new(2., 2., 20., 14.).pixels(scale, width, height),
+                            8,
                         );
                         track_repair(
                             pending,
                             Rect::new(72., 52., 20., 14.).pixels(scale, width, height),
+                            8,
                         );
                     }
                     renderer.prepare(&scene, scale).unwrap();

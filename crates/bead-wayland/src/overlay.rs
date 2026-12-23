@@ -833,7 +833,7 @@ impl App {
             h as u32,
         )?;
         let motion_id = scene.motion.as_ref().map(|motion| motion.id.clone());
-        if o.damage.surface.w == 0 || o.damage.surface.h == 0 {
+        if o.damage.surface.is_empty() {
             if let Some(revision) = o.damage.identical_generation(scene.resource_revision) {
                 o.source.presented(revision);
             }
@@ -849,43 +849,40 @@ impl App {
         }
         let pool = o.pool.as_mut().ok_or("overlay pool missing")?;
         let Some(slot) = o.buffers.iter().enumerate().position(|(index, b)| {
-            !b.slot().has_active_buffers()
-                && o.damage.pending[index].w > 0
-                && o.damage.pending[index].h > 0
+            !b.slot().has_active_buffers() && !o.damage.pending[index].is_empty()
         }) else {
             // Every buffer is still held by the compositor: try again shortly.
             return Ok(true);
         };
-        let surface_damage = o.damage.surface;
-        let damage = o
+        let (surface_damage, damage_px) = crate::buffer_damage::bounds(&o.damage.surface);
+        let repairs = o
             .damage
             .repair(pool, &o.buffers, slot, w as u32, h as u32)?;
         let canvas = o.buffers[slot]
             .canvas(pool)
             .ok_or("compositor owns buffer")?;
-        o.renderer.draw(
-            scene,
-            RenderTarget::Shm(ShmTarget {
-                bytes: &mut *canvas,
-                width: w as u32,
-                height: h as u32,
-                scale,
-                format,
-            }),
-            damage,
-        )?;
+        for &damage in repairs {
+            o.renderer.draw(
+                scene,
+                RenderTarget::Shm(ShmTarget {
+                    bytes: &mut *canvas,
+                    width: w as u32,
+                    height: h as u32,
+                    scale,
+                    format,
+                }),
+                damage,
+            )?;
+        }
         let surface = o.layer.wl_surface();
         if o.viewport.is_some() {
             surface.set_buffer_scale(1);
         } else {
             surface.set_buffer_scale((o.scale120 / 120).max(1) as i32);
         }
-        surface.damage_buffer(
-            surface_damage.x as i32,
-            surface_damage.y as i32,
-            surface_damage.w as i32,
-            surface_damage.h as i32,
-        );
+        for d in &o.damage.surface {
+            surface.damage_buffer(d.x as i32, d.y as i32, d.w as i32, d.h as i32);
+        }
         if let Some(presentation) = &self.presentation {
             presentation.feedback(
                 surface,
@@ -925,7 +922,7 @@ impl App {
         }
         if bead_core::profile::frame_trace() {
             println!(
-                "WINDOW_FRAME monotonic_ns={} epoch={} update={} generation={} kind=overlay render_ms={:.3} damage={},{},{},{}",
+                "WINDOW_FRAME monotonic_ns={} epoch={} update={} generation={} kind=overlay render_ms={:.3} damage={},{},{},{} damage_px={damage_px}",
                 super::monotonic_ns(),
                 o.epoch,
                 o.ui_serial,

@@ -786,7 +786,7 @@ impl App {
             w as u32,
             h as u32,
         )?;
-        if win.damage.surface.w == 0 || win.damage.surface.h == 0 {
+        if win.damage.surface.is_empty() {
             if let Some(revision) = win.damage.identical_generation(scene.resource_revision) {
                 win.source.presented(revision);
             }
@@ -797,10 +797,7 @@ impl App {
             .iter()
             .enumerate()
             .find(|(index, b)| {
-                !b.slot().has_active_buffers() && {
-                    let pending = win.damage.pending[*index];
-                    pending.w > 0 && pending.h > 0
-                }
+                !b.slot().has_active_buffers() && !win.damage.pending[*index].is_empty()
             })
             .map(|(index, _)| index)
         else {
@@ -821,37 +818,37 @@ impl App {
             }
             return Ok(());
         };
-        let surface_damage = win.damage.surface;
+        let (surface_damage, damage_px) = crate::buffer_damage::bounds(&win.damage.surface);
         let pool = win.pool.as_mut().ok_or("window pool missing")?;
-        let damage = win
+        let repairs = win
             .damage
             .repair(pool, &win.buffers, slot, w as u32, h as u32)?;
+        let (damage, repair_px) = crate::buffer_damage::bounds(repairs);
         let canvas = win.buffers[slot]
             .canvas(pool)
             .ok_or("compositor owns buffer")?;
-        win.renderer.draw(
-            scene,
-            RenderTarget::Shm(ShmTarget {
-                bytes: &mut *canvas,
-                width: w as u32,
-                height: h as u32,
-                scale,
-                format,
-            }),
-            damage,
-        )?;
+        for &damage in repairs {
+            win.renderer.draw(
+                scene,
+                RenderTarget::Shm(ShmTarget {
+                    bytes: &mut *canvas,
+                    width: w as u32,
+                    height: h as u32,
+                    scale,
+                    format,
+                }),
+                damage,
+            )?;
+        }
         let surface = win.window.wl_surface();
         if win.viewport.is_some() {
             surface.set_buffer_scale(1);
         } else {
             surface.set_buffer_scale((win.scale120 / 120).max(1) as i32);
         }
-        surface.damage_buffer(
-            surface_damage.x as i32,
-            surface_damage.y as i32,
-            surface_damage.w as i32,
-            surface_damage.h as i32,
-        );
+        for d in &win.damage.surface {
+            surface.damage_buffer(d.x as i32, d.y as i32, d.w as i32, d.h as i32);
+        }
         if let Some(presentation) = &self.presentation {
             presentation.feedback(
                 surface,
@@ -889,7 +886,7 @@ impl App {
         win.drawn += 1;
         if bead_core::profile::frame_trace() {
             println!(
-                "WINDOW_FRAME monotonic_ns={} epoch={} update={} generation={} frame={} render_ms={:.3} damage={},{},{},{} slot={slot} repair={},{},{},{}",
+                "WINDOW_FRAME monotonic_ns={} epoch={} update={} generation={} frame={} render_ms={:.3} damage={},{},{},{} slot={slot} repair={},{},{},{} damage_px={damage_px} repair_px={repair_px}",
                 super::monotonic_ns(),
                 win.epoch,
                 win.ui_serial,
