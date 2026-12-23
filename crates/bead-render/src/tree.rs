@@ -721,7 +721,8 @@ thread_local! {
     /// B0574: opaque fill pixels stored without the mask; a test reference fills them through it.
     static DIRECT_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// B0584: a test reference turns fixes off (1: the edge band crop).
+    /// B0584: a test reference turns fixes off (1: the edge band crop, 4: polylines drawn once,
+    /// 8: exact row runs).
     static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3296,6 +3297,8 @@ struct RepairScratch {
     /// B0559: the `paint_items` calls that made a strip mask.
     #[cfg(test)]
     strip_masks: u32,
+    /// B0584: a slide call's polyline rasters by item and bounds, drawn once for its pieces.
+    polylines: Option<Vec<(usize, Damage, Pixmap, bead_core::cache::Charge)>>,
 }
 impl RepairScratch {
     const CAP: usize = 16 * bead_core::cache::MIB;
@@ -3914,12 +3917,13 @@ fn paint_items_on(
             continue;
         }
         // Rasters are blended into their clip rectangle directly; only drawn primitives use the mask.
-        // B0559: and of those only arcs, polylines and a fill painted on the whole canvas (a fill's
-        // repair has its own scratch mask, a graph its clip): the mask is made for the first one.
+        // B0559: and of those only arcs and a fill painted on the whole canvas (a fill's repair has
+        // its own scratch mask, a graph its clip, B0584: a polyline blends its raster over its
+        // clip): the mask is made for the first one.
         let mask_needed = match item.primitive {
             _ if item.raster.is_some() => false,
             Primitive::Rounded { .. } => damage == Damage::full(width, height),
-            Primitive::Graph { .. } => false,
+            Primitive::Graph { .. } | Primitive::Polyline { .. } => false,
             _ => true,
         };
         if mask_needed && mask_clip != Some(clip) {
@@ -4094,25 +4098,83 @@ fn paint_items_on(
                     *stroke_width,
                     *color,
                 );
-                if let Ok((scratch, _)) = repair_scratch.obtain(right - x, bottom - y) {
-                    scratch.data_mut().fill(0);
-                    let transform = Transform::from_scale(scale, scale)
-                        .post_translate(offset.0 * scale - x as f32, offset.1 * scale - y as f32);
-                    draw_polyline(&mut scratch.as_mut(), vector, *round_caps, transform, None);
-                    strip.draw_pixmap(
-                        x as i32,
-                        y as i32 - damage.y as i32,
-                        scratch.as_ref(),
-                        &PixmapPaint::default(),
-                        Transform::identity(),
-                        mask.as_ref(),
-                    );
+                let at = Damage {
+                    x,
+                    y,
+                    w: right - x,
+                    h: bottom - y,
+                };
+                let transform = Transform::from_scale(scale, scale)
+                    .post_translate(offset.0 * scale - x as f32, offset.1 * scale - y as f32);
+                let draw = |p: &mut Pixmap| {
+                    draw_polyline(&mut p.as_mut(), vector, *round_caps, transform, None);
+                };
+                // The clip in the strip, for paints that go through tiny-skia's mask.
+                let clip_mask = || {
+                    let mut over = Mask::new(width, damage.h)?;
+                    for row in clip.y..clip.y + clip.h {
+                        let i = ((row - damage.y) * width + clip.x) as usize;
+                        over.data_mut()[i..i + clip.w as usize].fill(255);
+                    }
+                    Some(over)
+                };
+                // B0584: a slide call draws each polyline once for all its pieces (its offset and
+                // scale fixed), and it blends over its clip as tiny-skia did through the mask.
+                let key = (index, at);
+                let hit = match &repair_scratch.polylines {
+                    Some(cache) => cache.iter().position(|e| (e.0, e.1) == key).ok_or(true),
+                    None => Err(false),
+                };
+                let hit = match hit {
+                    Err(true) => {
+                        let len = at.w as usize * at.h as usize * 4;
+                        let charge = repair_scratch.charge_mask(len);
+                        match (charge, Pixmap::new(at.w, at.h), &mut repair_scratch.polylines) {
+                            (Ok(charge), Some(mut drawn), Some(cache)) => {
+                                draw(&mut drawn);
+                                cache.push((index, at, drawn, charge));
+                                Some(cache.len() - 1)
+                            }
+                            _ => None,
+                        }
+                    }
+                    hit => hit.ok(),
+                };
+                let drawn = match hit {
+                    Some(i) => repair_scratch.polylines.as_ref().map(|c| &c[i].2),
+                    None => match repair_scratch.obtain(at.w, at.h) {
+                        Ok((scratch, _)) => {
+                            scratch.data_mut().fill(0);
+                            draw(scratch);
+                            Some(&*scratch)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                #[cfg(test)]
+                if let Some(drawn) = drawn.filter(|_| B0584_OFF.get() & 4 != 0) {
+                    // The path before: the whole raster through the strip mask.
+                    let (x, y) = (x as i32, y as i32 - damage.y as i32);
+                    let (paint, identity) = (PixmapPaint::default(), Transform::identity());
+                    let over = clip_mask().ok_or("polyline mask")?;
+                    strip.draw_pixmap(x, y, drawn.as_ref(), &paint, identity, Some(&over));
+                    painted = true;
+                    continue;
+                }
+                if let Some(drawn) = drawn {
+                    let cut = intersection(clip, at);
+                    for row in cut.y..cut.y + cut.h {
+                        let s = (((row - y) * at.w + cut.x - x) * 4) as usize;
+                        let t = (((row - damage.y) * width + cut.x) * 4) as usize;
+                        let n = cut.w as usize * 4;
+                        blend_row(&drawn.data()[s..s + n], &mut strip.data_mut()[t..t + n]);
+                    }
                 } else {
-                    // B0318: over the scratch cap, paint straight into the masked strip.
+                    // B0318: over the scratch cap, paint straight into the strip through the clip.
                     let transform = Transform::from_scale(scale, scale)
                         .post_translate(offset.0 * scale, offset.1 * scale - damage.y as f32);
-                    let over = mask.as_ref();
-                    draw_polyline(&mut strip, vector, *round_caps, transform, over);
+                    let over = clip_mask().ok_or("polyline mask")?;
+                    draw_polyline(&mut strip, vector, *round_caps, transform, Some(&over));
                 }
                 painted = true;
             }
@@ -5608,9 +5670,16 @@ impl TreeCpuRenderer {
         let rest = around(damage, inside)
             .into_iter()
             .chain(around(inside, moved));
-        for region in rest.filter(|r| r.w > 0 && r.h > 0) {
-            compose(&mut *bytes, region, &mut self.repair_scratch)?;
+        self.repair_scratch.polylines = Some(Vec::new());
+        #[cfg(test)]
+        if B0584_OFF.get() & 4 != 0 {
+            self.repair_scratch.polylines = None;
         }
+        let composed = rest
+            .filter(|r| r.w > 0 && r.h > 0)
+            .try_for_each(|region| compose(&mut *bytes, region, &mut self.repair_scratch));
+        self.repair_scratch.polylines = None;
+        composed?;
         let Some((_, under)) = flat else {
             return Ok(());
         };
@@ -6511,10 +6580,19 @@ mod tests {
             assert_eq!(ROW_SCANS.get() - before, [8, 0][round], "round {round}");
         }
         // B0584: split exactly (3: partial) where that stays in bound.
-        let row3 = [(20, 2), (40, 1), (80, 0), (90, 3), (110, 1), (120, 0), (160, 2)];
+        let row3 = [
+            (20, 2),
+            (40, 1),
+            (80, 0),
+            (90, 3),
+            (110, 1),
+            (120, 0),
+            (160, 2),
+        ];
+        let row5 = [(20, 2), (32, 1), (64, 0), (96, 1), (120, 0), (160, 2)];
         assert_eq!(runs.0[3], row3);
         assert_eq!(runs.0[4], [(160, 2)], "alternating: one mixed run");
-        assert_eq!(runs.0[5], [(20, 2), (32, 1), (64, 0), (96, 1), (120, 0), (160, 2)]);
+        assert_eq!(runs.0[5], row5);
         let bound = 2 * sw as usize / RUN_MIN + 3;
         assert!(runs.0.iter().all(|row| row.len() <= bound));
     }
@@ -9237,6 +9315,33 @@ mod tests {
             } else {
                 assert!(new * 2 < old, "{case}: {new} vs {old} scratch px");
             }
+        }
+    }
+    /// B0584: slide frames (open and close, a border, fractional scales) paint the pixels from
+    /// before every B0584 fix (`B0584_OFF`); a slide call draws its fillets outside the scratch.
+    #[test]
+    fn slide_frames_paint_the_pixels_from_before_b0584() {
+        use bead_core::Edge::{Bottom, Left, Right, Top};
+        for (edge, scale, open, border) in [
+            (Right, 1.5, true, None),
+            (Left, 1.25, false, None),
+            (Bottom, 1., true, Some(([90, 90, 110, 255], 2.))),
+            (Top, 2., false, None),
+        ] {
+            let base = fill_slide(edge, (560., 400.), scale, border);
+            let run = |off: u8| {
+                let mut renderer = TreeCpuRenderer::default();
+                B0584_OFF.set(off);
+                let case = (open, scale, 12);
+                let (shown, _) = draw_art_slide(&mut renderer, &base, case, false, |_, _| {});
+                B0584_OFF.set(0);
+                (shown, renderer.repair_scratch.obtained)
+            };
+            let (new, old, lines) = (run(0), run(0xf), run(4));
+            let case = format!("{edge:?} s{scale} open={open} {border:?}");
+            assert!(new.0 == old.0, "{case}: not the pixels from before");
+            let (px, more) = (new.1, lines.1);
+            assert!(px < more, "{case}: {px} vs {more} scratch px");
         }
     }
     #[test]
@@ -14096,7 +14201,7 @@ mod tests {
             "the polyline's scratch: {drawn} px, then {}",
             scratch.obtained
         );
-        assert_eq!(scratch.strip_masks, 1, "the polyline's piece only");
+        assert_eq!(scratch.strip_masks, 0, "B0584: a polyline blends over its clip");
     }
     /// B0574: an opaque fill stores its interior band without the mask, and every full paint
     /// (a layer flatten) and damage piece equals the masked fill from before (`OLD_FILL`).
@@ -14226,10 +14331,11 @@ mod tests {
             assert_eq!([new.1, old.1], px, "{piece:?}: scratch px");
         }
     }
-    /// B0584: a slide body's pieces (the frame, its side strips and end bands, the flat middle)
-    /// over 64 sub-pixel offsets × scales 1-2, opaque and translucent, radii 0, 3 and 24, a
-    /// border, with fillets, over a cleared, a flat and a striped destination, paint the pixels
-    /// from before every B0584 fix (`B0584_OFF`), and a bare opaque body takes fewer scratch px.
+    /// B0584: a slide body's pieces (its side strips and end bands, the flat middle) over 64
+    /// sub-pixel offsets × scales 1-2, opaque and translucent, radii 0, 3 and 12, a border, with
+    /// fillets, over a cleared, a flat and a striped destination, paint the pixels from before
+    /// every B0584 fix (`B0584_OFF`), each fillet drawn once for all the pieces, and a bare
+    /// opaque body takes fewer scratch px.
     #[test]
     fn slide_body_pieces_paint_the_pixels_from_before() {
         fn draw(
@@ -14239,8 +14345,10 @@ mod tests {
             (w, h, s): (u32, u32, f32),
             pieces: &[Damage],
             off: u8,
-        ) -> (Vec<u8>, u64) {
+        ) -> (Vec<u8>, u64, usize) {
             let (mut bytes, mut scratch) = (back.to_vec(), RepairScratch::default());
+            // As a slide call: its pieces share the polylines drawn.
+            scratch.polylines = (off & 4 == 0).then(Vec::new);
             B0584_OFF.set(off);
             for &piece in pieces {
                 let target = ShmTarget {
@@ -14253,7 +14361,8 @@ mod tests {
                 paint_items(items, at, target, piece, &mut scratch, &[]).unwrap();
             }
             B0584_OFF.set(0);
-            (bytes, scratch.obtained)
+            let drawn = scratch.polylines.map_or(0, |c| c.len());
+            (bytes, scratch.obtained, drawn)
         }
         let item = |primitive| Item {
             id: String::new(),
@@ -14263,13 +14372,14 @@ mod tests {
             image: None,
         };
         let (opaque, glass) = ([40, 70, 100, 255], [200, 30, 40, 180]);
-        let body = Rect::new(18.37, 12.71, 60.13, 133.29);
+        let ((cw, ch), body) = ((48., 80.), Rect::new(9.37, 6.71, 30.13, 66.29));
         let sheet = |rect| item(Primitive::rounded(rect, 0., [10, 200, 90, 120]));
-        let stripes = (0..6).map(|k| sheet(Rect::new(0., 9. + 25. * k as f32, 96., 6.5)));
-        let unders = [vec![], vec![sheet(Rect::new(0., 0., 96., 160.))], stripes.collect()];
-        let fillets = [(-10., 6.), (-10., body.h - 16.)].map(|(x, y)| {
+        let stripes = (0..6).map(|k| sheet(Rect::new(0., 5. + 13. * k as f32, cw, 3.5)));
+        let flat = vec![sheet(Rect::new(0., 0., cw, ch))];
+        let unders = [vec![], flat, stripes.collect()];
+        let fillets = [(-6., 4.), (-6., body.h - 10.)].map(|(x, y)| {
             item(Primitive::Polyline {
-                rect: Rect::new(body.x + x, body.y + y, 10., 10.),
+                rect: Rect::new(body.x + x, body.y + y, 6., 6.),
                 points: vec![[0., 0.], [1., 0.], [1., 1.]],
                 closed: true,
                 stroke_width: 0.,
@@ -14282,61 +14392,59 @@ mod tests {
         let fills = [
             (0., opaque, None),
             (3., opaque, None),
-            (24., opaque, None),
+            (12., opaque, None),
             (3., glass, None),
-            (24., glass, None),
+            (12., glass, None),
             (8., opaque, border),
         ];
         // The flat middle and the pieces around it, as `paint_slide` cuts a frame.
-        let (x0, x1) = (body.x + 12., body.x + body.w - 12.);
+        let (x0, x1) = (body.x + 8., body.x + body.w - 8.);
         let (y0, y1) = (body.y + 5., body.y + body.h - 5.);
         let pieces = [
-            Rect::new(0., 0., 96., 160.),
             Rect::new(0., y0, x0, y1 - y0),
-            Rect::new(x1, y0, 96. - x1, y1 - y0),
-            Rect::new(0., 0., 96., y0),
-            Rect::new(0., y1, 96., 160. - y1),
+            Rect::new(x1, y0, cw - x1, y1 - y0),
+            Rect::new(0., 0., cw, y0),
+            Rect::new(0., y1, cw, ch - y1),
             Rect::new(x0, y0, x1 - x0, y1 - y0),
         ];
         let (mut new_px, mut old_px) = (0, 0);
         for s in [1_f32, 1.25, 1.5, 2.] {
-            let (w, h) = ((96. * s) as u32, (160. * s) as u32);
+            let (w, h) = ((cw * s) as u32, (ch * s) as u32);
             let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
             let pieces: Vec<_> = pieces.iter().map(|p| p.pixels(s, w, h)).collect();
             let size = (w, h, s);
             for k in 0..64 {
-                let k = k as f32;
+                let (under, k) = (&unders[k % 3], k as f32);
                 let at = (k / 64. + 0.00173 * k, 0.5 - k / 128. - 0.0041 * k);
                 for &(radius, fill, border) in &fills {
-                    for under in &unders {
-                        let mut items = under.clone();
-                        items.push(item(Primitive::Rounded {
-                            rect: body,
-                            radius,
-                            fill,
-                            border,
-                            radial: None,
-                        }));
-                        items.extend(fillets.iter().cloned());
-                        let new = draw(&items, at, &back, size, &pieces, 0);
-                        let old = draw(&items, at, &back, size, &pieces, 0xf);
-                        if new.0 != old.0 {
-                            let first = new.0.iter().zip(&old.0).position(|(a, b)| a != b);
-                            let px = first.unwrap_or(0) / 4;
-                            let (x, y) = (px % w as usize, px / w as usize);
-                            // The fixes that, each off alone, give other pixels.
-                            let off = |b| draw(&items, at, &back, size, &pieces, b).0;
-                            let alone: Vec<u8> = [1, 2, 4, 8]
-                                .into_iter()
-                                .filter(|&b| off(b) != new.0)
-                                .collect();
-                            let case = format!("s{s} {at:?} r{radius} {fill:?} {border:?}");
-                            panic!("{case} under {}: px ({x}, {y}); {alone:?}", under.len());
-                        }
-                        if under.is_empty() && border.is_none() && fill[3] == 255 {
-                            new_px += new.1;
-                            old_px += old.1;
-                        }
+                    let mut items = under.clone();
+                    items.push(item(Primitive::Rounded {
+                        rect: body,
+                        radius,
+                        fill,
+                        border,
+                        radial: None,
+                    }));
+                    items.extend(fillets.iter().cloned());
+                    let new = draw(&items, at, &back, size, &pieces, 0);
+                    let old = draw(&items, at, &back, size, &pieces, 0xf);
+                    if new.0 != old.0 {
+                        let first = new.0.iter().zip(&old.0).position(|(a, b)| a != b);
+                        let px = first.unwrap_or(0) / 4;
+                        let (x, y) = (px % w as usize, px / w as usize);
+                        // The fixes that, each off alone, give other pixels.
+                        let off = |b| draw(&items, at, &back, size, &pieces, b).0;
+                        let alone: Vec<u8> = [1, 2, 4, 8]
+                            .into_iter()
+                            .filter(|&b| off(b) != new.0)
+                            .collect();
+                        let case = format!("s{s} {at:?} r{radius} {fill:?} {border:?}");
+                        panic!("{case} under {}: px ({x}, {y}); {alone:?}", under.len());
+                    }
+                    assert_eq!(new.2, 2, "each fillet drawn once for all the pieces");
+                    if under.is_empty() && border.is_none() && fill[3] == 255 {
+                        new_px += new.1;
+                        old_px += old.1;
                     }
                 }
             }

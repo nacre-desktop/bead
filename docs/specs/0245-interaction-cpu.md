@@ -557,6 +557,13 @@ already band-only (`clip_difference`, `grown_band`).
   blend without `blend_row` rescanning them (~35 % of the 17 % `blend_over` took of a control-centre
   open frame in B0580's profile), with the scan's pixels at any opacity
   (`row_runs_blend_the_same_pixels_as_the_scan`).
+- B0584: a slide call draws each polyline once into its own charged raster for all its pieces, and
+  a polyline blends its raster over its clip with the B0202 integer source-over instead of
+  `draw_pixmap` through the strip mask, which no polyline makes any more, so the fillets' 16 % of a
+  control-centre open frame in B0580's profile (rasterise 8 %, composite 4.4 %, mask 2.6 %) is paid
+  once per call over only their overlap, with the pixels from before
+  (`slide_frames_paint_the_pixels_from_before_b0584`, `slide_body_pieces_paint_the_pixels_from_before`,
+  `a_damage_piece_away_from_a_polyline_paints_only_its_fill`: `strip_masks` 0).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen
