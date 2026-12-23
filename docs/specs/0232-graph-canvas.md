@@ -284,6 +284,15 @@ unchanged (`a_hairline_repaired_in_any_region_matches_the_full_paint`). Repairin
 damage as separate rectangles and copying the pixels of a pan need bead-wayland and tree.rs and
 stay designs; the BEFORE/AFTER timing on a quiet host is pending.
 
+B0595: `blend` runs one SSE2 f32x4 per pixel (x86-64 baseline; the scalar loop stays elsewhere
+and as the reference), with the scalar's rounded f32 steps in its order and cvttps plus saturating
+packs in place of the per-lane clamp and convert, so pixels are byte-identical
+(`the_sse2_blend_matches_the_scalar_blend_byte_for_byte`: every byte in every lane, alphas 0, 1,
+127, 254 and 255, coverages 0 to 2 with the hundredths) and, in the B0582 rig alongside a GPU
+training run (relative only, two interleaved runs a build), hairline cycles per frame fell 34 % on
+hover (16 and 52 % by pair), 25 % on select, 18 % on zoom, 33 % on pan and 17 % on the scale
+change's full repaints.
+
 Memory (phase 2a follow-up). Same method as the checkpoint: five alternating fresh-process
 pairs, an empty-graph control (`ui.graph({}, {})`) against the 2k/10k demo, one release probe
 binary (ignored `.lead/probe.rs`), CPU renderer, 1280×800, same palette, settled layout and first
