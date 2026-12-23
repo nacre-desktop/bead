@@ -493,16 +493,25 @@ already band-only (`clip_difference`, `grown_band`).
   (`partial_repairs_match_full_pixels_with_opaque_background_corners_clip_and_alpha`, scale 1.25,
   offset (0.5, -0.25)), where the old guard's scratch starts at the canvas edge as a full paint
   does. The B0544 test also counts the scratch: the same unbordered pieces took over twice the
-  pixels with the old guard, a bordered one the same. Bench: pending (Phase B).
+  pixels with the old guard, a bordered one the same. Bench (the downstream shell's frame-cost
+  bench, release, against Bead 59918bef and 7584b662, 5 interleaved runs of each on a guarded quiet
+  host; total p50 per frame, the runs' median, 59918bef → 7584b662): dashboard 1.41 → 0.69 ms open
+  (0.49), 0.91 → 0.40 close (0.44); launcher 1.76 → 0.84 open (0.48), 0.94 → 0.39 close (0.42);
+  control 1.68 → 0.95 open (0.57), 1.34 → 0.81 close (0.60); calendar 0.37 → 0.15 open (0.39),
+  0.24 → 0.10 close (0.41); frames × total p50 over the 8 slides 372.5 → 186.1 ms (0.50), each
+  run within 0.6 % of the median. Paint is 94-99 % of a frame and prepare under 0.02 ms in both.
+  7584b662 is the whole batch since the pin (B0548, B0559, B0569, B0574, B0576 and 16 more), not
+  B0548 alone.
 - B0559: a polyline shares the arc's padded-bounds test in `paint_items` (it paints only inside its
   rect, its points inset by half its stroke, and its antialiasing), so a damage piece it misses no
   longer rasterises it into a scratch and draws it through the strip mask; a slide body's
   growing-edge polylines were painted in every one of a frame's 4-6 pieces. Test:
-  `a_damage_piece_away_from_a_polyline_paints_only_its_fill`. Bench: pending (Phase B).
+  `a_damage_piece_away_from_a_polyline_paints_only_its_fill`. Bench: in the B0548 result above.
 - B0559: `paint_items` makes its strip mask (surface width × damage height, zeroed) only for the
   first item that draws through it (an arc, a polyline, a fill painted on the whole canvas), not on
   every call: a direct fill needs none and a fill's repair has its own scratch mask, so a slide's
-  fill-only pieces no longer allocate it. Same test (`strip_masks`). Bench: pending (Phase B).
+  fill-only pieces no longer allocate it. Same test (`strip_masks`). Bench: in the B0548 result
+  above.
 - B0569: the slide copy is kept in layer space (the layer's size, valid inside one rect of layer
   px, since the composite over a flat colour does not depend on the pose), so a call restores what
   the copy holds of its flat region and saves only the pieces it composed, the exposed band,
