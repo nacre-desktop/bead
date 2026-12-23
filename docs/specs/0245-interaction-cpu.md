@@ -544,6 +544,14 @@ already band-only (`clip_difference`, `grown_band`).
   pixels equal to the scan (`row_runs_blend_the_same_pixels_as_the_scan`,
   `a_slide_layer_keeps_its_row_runs_until_its_pixels_change`); worth at most ~3 % of a slide frame,
   bench pending.
+- B0584: a borderless opaque fill's piece clear of its corners (a slide's side strip or end band)
+  stores the 255 band that reaches one of its ends straight into the target and sends tiny-skia
+  only the edge band beside it, in a scratch moved by whole px that is taken only where every path
+  point near it lands there exactly in f32, so tiny-skia no longer runs its masked pipeline over
+  the band (39 % of the body fill, the fill 46 % of a control-centre open frame in B0580's profile)
+  and a 12 × 120 px strip piece rasterises 3 × 120, with the pixels from before
+  (`a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band`,
+  `slide_body_pieces_paint_the_pixels_from_before`: 64 sub-pixel offsets × scales 1-2).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

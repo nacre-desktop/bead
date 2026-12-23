@@ -721,6 +721,8 @@ thread_local! {
     /// B0574: opaque fill pixels stored without the mask; a test reference fills them through it.
     static DIRECT_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// B0584: a test reference turns fixes off (1: the edge band crop).
+    static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -4183,13 +4185,18 @@ fn paint_items_on(
                 } else {
                     [(at, end), (end, end), (end, end)]
                 };
+                // Where a scratch at (x, y) puts the path.
+                let place = |x: u32, y: u32| {
+                    Transform::from_scale(scale, scale)
+                        .post_translate(offset.0 * scale - x as f32, offset.1 * scale - y as f32)
+                };
                 for (from, to) in spans {
-                    let clip = match (tall, from, to - from) {
+                    let mut clip = match (tall, from, to - from) {
                         (_, _, 0) => continue,
                         (true, y, h) => Damage { y, h, ..clip },
                         (false, x, w) => Damage { x, w, ..clip },
                     };
-                    let (x, y, w, h) = if padded {
+                    let (mut x, mut y, mut w, mut h) = if padded {
                         // The guard before B0548: radius × scale, the border, 4 px, every side.
                         let w = border.map_or(0, |(_, w)| (w * scale).ceil() as u32);
                         let p = ((radius * scale).ceil() as u32)
@@ -4202,6 +4209,58 @@ fn paint_items_on(
                     } else {
                         guard(clip)
                     };
+                    // B0584: a borderless opaque piece clear of the corners (only the straight
+                    // sides cross it) stores its 255 band directly where it reaches one end, and
+                    // tiny-skia rasterises only the edge band beside it. That scratch starts whole
+                    // px along, so each path point near it must land there exactly (f32, as
+                    // tiny-skia maps it), else the piece paints whole.
+                    let clear = !padded && lo <= from && to <= hi;
+                    let crop = clear && fill[3] == 255;
+                    #[cfg(test)]
+                    let crop = crop && !OLD_FILL.get() && B0584_OFF.get() & 1 == 0;
+                    if crop {
+                        let i = fill_interior(r, radius, place(x, y), clip, (x, y));
+                        let i = Damage {
+                            x: i.x + x,
+                            y: i.y + y,
+                            ..i
+                        };
+                        let whole = if tall { i.h == clip.h } else { i.w == clip.w };
+                        let (c0, c1, i0, i1) = if tall {
+                            (clip.x, clip.x + clip.w, i.x, i.x + i.w)
+                        } else {
+                            (clip.y, clip.y + clip.h, i.y, i.y + i.h)
+                        };
+                        // The piece from `a` to `b` across.
+                        let part = |a: u32, b: u32| match (tall, a, b - a) {
+                            (true, x, w) => Damage { x, w, ..clip },
+                            (false, y, h) => Damage { y, h, ..clip },
+                        };
+                        let rest = part(c0, i0).union(part(i1, c1));
+                        let (t, u) = (place(x, y), place(rest.x, rest.y));
+                        let lands = |v: f32, (s, a, b): (f32, f32, f32), (d, n): (u32, u32)| {
+                            let moved = v * s + b;
+                            !(-1.0..=n as f32 + 1.0).contains(&moved)
+                                || f64::from(v * s + a) - f64::from(moved) == f64::from(d)
+                        };
+                        let exact = path.points().iter().all(|p| {
+                            lands(p.x, (t.sx, t.tx, u.tx), (rest.x - x, rest.w))
+                                && lands(p.y, (t.sy, t.ty, u.ty), (rest.y - y, rest.h))
+                        });
+                        if whole && rest != clip && exact {
+                            for row in i.y..i.y + i.h {
+                                let s = ((row * width + i.x) * 4) as usize;
+                                let pixels = &mut bytes[s..s + i.w as usize * 4];
+                                pixels.as_chunks_mut::<4>().0.fill(*fill);
+                            }
+                            #[cfg(test)]
+                            DIRECT_FILLS.set(DIRECT_FILLS.get() + (i.w * i.h) as usize);
+                            (clip, x, y, w, h) = (rest, rest.x, rest.y, rest.w, rest.h);
+                            if w == 0 || h == 0 {
+                                continue;
+                            }
+                        }
+                    }
                     let bottom = y + h;
                     match repair_scratch.obtain(w, h) {
                         Ok((scratch, scratch_mask)) => {
@@ -4215,10 +4274,7 @@ fn paint_items_on(
                                 let start = ((row - y) * w + clip.x - x) as usize;
                                 scratch_mask.data_mut()[start..start + clip.w as usize].fill(255);
                             }
-                            let transform = Transform::from_scale(scale, scale).post_translate(
-                                offset.0 * scale - x as f32,
-                                offset.1 * scale - y as f32,
-                            );
+                            let transform = place(x, y);
                             let mut color = Paint::default();
                             color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
                             let inner = fill_interior(r, radius, transform, clip, (x, y));
@@ -14113,6 +14169,165 @@ mod tests {
         let full = Damage::full(80, 64);
         draw(&[item(card, None)], (0., 0.), (80, 64), 1., full);
         assert_eq!(DIRECT_FILLS.get() - before, 43 * 39);
+    }
+    /// B0584: a borderless opaque body's piece clear of its corners (a side strip, an end band)
+    /// stores its 255 band directly and sends tiny-skia only the edge band beside it, at either
+    /// end, with the pixels from before (`B0584_OFF`).
+    #[test]
+    fn a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band() {
+        let body = Primitive::rounded(Rect::new(10.5, 20., 100., 200.), 8., [40, 70, 100, 255]);
+        let items = [Item {
+            id: String::new(),
+            primitive: body,
+            clip: None,
+            raster: None,
+            image: None,
+        }];
+        let (w, h) = (160, 260);
+        let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let draw = |piece, off: u8| {
+            let (mut bytes, mut scratch) = (back.clone(), RepairScratch::default());
+            let target = ShmTarget {
+                bytes: &mut bytes,
+                width: w,
+                height: h,
+                scale: 1.,
+                format: PixelFormat::Rgba,
+            };
+            B0584_OFF.set(off);
+            paint_items(&items, (0., 0.), target, piece, &mut scratch, &[]).unwrap();
+            B0584_OFF.set(0);
+            (bytes, scratch.obtained)
+        };
+        let d = |x, y, w, h| Damage { x, y, w, h };
+        // The left and right side strips, the top and bottom bands: scratch px, then off.
+        for (piece, px) in [
+            (d(0, 60, 20, 120), [360, 1440]),
+            (d(100, 60, 30, 120), [360, 1560]),
+            (d(40, 10, 40, 30), [80, 880]),
+            (d(40, 200, 40, 40), [80, 880]),
+        ] {
+            let (new, old) = (draw(piece, 0), draw(piece, 1));
+            assert!(new.0 == old.0, "{piece:?}: not the pixels from before");
+            assert_eq!([new.1, old.1], px, "{piece:?}: scratch px");
+        }
+    }
+    /// B0584: a slide body's pieces (the frame, its side strips and end bands, the flat middle)
+    /// over 64 sub-pixel offsets × scales 1-2, opaque and translucent, radii 0, 3 and 24, a
+    /// border, with fillets, over a cleared, a flat and a striped destination, paint the pixels
+    /// from before every B0584 fix (`B0584_OFF`), and a bare opaque body takes fewer scratch px.
+    #[test]
+    fn slide_body_pieces_paint_the_pixels_from_before() {
+        fn draw(
+            items: &[Item],
+            at: (f32, f32),
+            back: &[u8],
+            (w, h, s): (u32, u32, f32),
+            pieces: &[Damage],
+            off: u8,
+        ) -> (Vec<u8>, u64) {
+            let (mut bytes, mut scratch) = (back.to_vec(), RepairScratch::default());
+            B0584_OFF.set(off);
+            for &piece in pieces {
+                let target = ShmTarget {
+                    bytes: &mut bytes,
+                    width: w,
+                    height: h,
+                    scale: s,
+                    format: PixelFormat::Rgba,
+                };
+                paint_items(items, at, target, piece, &mut scratch, &[]).unwrap();
+            }
+            B0584_OFF.set(0);
+            (bytes, scratch.obtained)
+        }
+        let item = |primitive| Item {
+            id: String::new(),
+            primitive,
+            clip: None,
+            raster: None,
+            image: None,
+        };
+        let (opaque, glass) = ([40, 70, 100, 255], [200, 30, 40, 180]);
+        let body = Rect::new(18.37, 12.71, 60.13, 133.29);
+        let sheet = |rect| item(Primitive::rounded(rect, 0., [10, 200, 90, 120]));
+        let stripes = (0..6).map(|k| sheet(Rect::new(0., 9. + 25. * k as f32, 96., 6.5)));
+        let unders = [vec![], vec![sheet(Rect::new(0., 0., 96., 160.))], stripes.collect()];
+        let fillets = [(-10., 6.), (-10., body.h - 16.)].map(|(x, y)| {
+            item(Primitive::Polyline {
+                rect: Rect::new(body.x + x, body.y + y, 10., 10.),
+                points: vec![[0., 0.], [1., 0.], [1., 1.]],
+                closed: true,
+                stroke_width: 0.,
+                color: [0; 4],
+                round_caps: false,
+                fill: Some(opaque),
+            })
+        });
+        let border = Some(([90, 90, 110, 255], 1.5));
+        let fills = [
+            (0., opaque, None),
+            (3., opaque, None),
+            (24., opaque, None),
+            (3., glass, None),
+            (24., glass, None),
+            (8., opaque, border),
+        ];
+        // The flat middle and the pieces around it, as `paint_slide` cuts a frame.
+        let (x0, x1) = (body.x + 12., body.x + body.w - 12.);
+        let (y0, y1) = (body.y + 5., body.y + body.h - 5.);
+        let pieces = [
+            Rect::new(0., 0., 96., 160.),
+            Rect::new(0., y0, x0, y1 - y0),
+            Rect::new(x1, y0, 96. - x1, y1 - y0),
+            Rect::new(0., 0., 96., y0),
+            Rect::new(0., y1, 96., 160. - y1),
+            Rect::new(x0, y0, x1 - x0, y1 - y0),
+        ];
+        let (mut new_px, mut old_px) = (0, 0);
+        for s in [1_f32, 1.25, 1.5, 2.] {
+            let (w, h) = ((96. * s) as u32, (160. * s) as u32);
+            let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+            let pieces: Vec<_> = pieces.iter().map(|p| p.pixels(s, w, h)).collect();
+            let size = (w, h, s);
+            for k in 0..64 {
+                let k = k as f32;
+                let at = (k / 64. + 0.00173 * k, 0.5 - k / 128. - 0.0041 * k);
+                for &(radius, fill, border) in &fills {
+                    for under in &unders {
+                        let mut items = under.clone();
+                        items.push(item(Primitive::Rounded {
+                            rect: body,
+                            radius,
+                            fill,
+                            border,
+                            radial: None,
+                        }));
+                        items.extend(fillets.iter().cloned());
+                        let new = draw(&items, at, &back, size, &pieces, 0);
+                        let old = draw(&items, at, &back, size, &pieces, 0xf);
+                        if new.0 != old.0 {
+                            let first = new.0.iter().zip(&old.0).position(|(a, b)| a != b);
+                            let px = first.unwrap_or(0) / 4;
+                            let (x, y) = (px % w as usize, px / w as usize);
+                            // The fixes that, each off alone, give other pixels.
+                            let off = |b| draw(&items, at, &back, size, &pieces, b).0;
+                            let alone: Vec<u8> = [1, 2, 4, 8]
+                                .into_iter()
+                                .filter(|&b| off(b) != new.0)
+                                .collect();
+                            let case = format!("s{s} {at:?} r{radius} {fill:?} {border:?}");
+                            panic!("{case} under {}: px ({x}, {y}); {alone:?}", under.len());
+                        }
+                        if under.is_empty() && border.is_none() && fill[3] == 255 {
+                            new_px += new.1;
+                            old_px += old.1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(new_px < old_px, "{new_px} vs {old_px} scratch px");
     }
     #[test]
     fn translated_fractional_scale_polyline_matches_retained_pixels_inside_damage_clip() {
