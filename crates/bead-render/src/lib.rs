@@ -2657,9 +2657,8 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
     // Bake a small template with enough room for radius + 3 sigma on either side.
     let cut = ((radius + 6. * blur) * scale).ceil() as u32;
     let side = cut * 2 + 2;
-    // Per axis: a span of at least `side` px is corner, straight stretch, corner from the
-    // square template; a shorter span is rendered at its own size (the corners overlap), so a
-    // revealing panel's thin shadow costs one narrow Gaussian instead of a full-width one.
+    // Per axis: a span of at least `side` px is corner, straight stretch, corner from a template
+    // (`shadow_template`); with no axis past `side` the shadow is rendered at its own size.
     let axis = |n: u32| if cut > 0 && n >= side { side } else { n };
     let (tw, th) = (axis(w), axis(h));
     if (tw, th) == (w, h) {
@@ -2670,6 +2669,33 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
         )
         .map(std::sync::Arc::unwrap_or_clone);
     }
+    let template = shadow_template((tw, th), radius, blur, alpha, scale)?;
+    #[cfg(test)]
+    if NINE_DRAWS.get() {
+        return nine_draws(&template, (w, h), cut);
+    }
+    nine_copies(&template, (w, h), cut)
+}
+/// The `tw` x `th` template a shadow with an axis past the side stretches (B0428's CPU shadow
+/// bakes the same one). B0600: a short axis of at least n_min px, where the rect keeps a straight
+/// part, is the square's top corners plus its bottom corners minus its plain middle (the blur is
+/// linear and zero-padded), so a revealing body reuses one Gaussian; a shorter one (the corners
+/// overlap) is rendered at its own size.
+fn shadow_template(
+    (tw, th): (u32, u32),
+    radius: f32,
+    blur: f32,
+    alpha: f32,
+    scale: f32,
+) -> Result<std::sync::Arc<Pixmap>> {
+    let cut = ((radius + 6. * blur) * scale).ceil() as u32;
+    let side = cut * 2 + 2;
+    let n_min = (2. * (3. * blur + radius) * scale).ceil() as u32;
+    let overlap = tw.max(th) == side && (n_min..side).contains(&tw.min(th));
+    #[cfg(test)]
+    let overlap = overlap && !SHORT_OWN_SIZE.get();
+    let short = (tw, th);
+    let (tw, th) = if overlap { (side, side) } else { (tw, th) };
     // The Gaussian template depends on radius, blur, scale and the short axis only. A revealing
     // panel re-shapes its shadow every frame, so rendering it full size each time cost tens of
     // milliseconds.
@@ -2705,11 +2731,44 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
         }
         template
     };
-    #[cfg(test)]
-    if NINE_DRAWS.get() {
-        return nine_draws(&template, (w, h), cut);
+    if overlap {
+        return Ok(std::sync::Arc::new(overlap_add(&template, short, cut)?));
     }
-    nine_copies(&template, (w, h), cut)
+    Ok(template)
+}
+/// B0600: the `w` x `h` template, one axis `side` and the other `n` in [n_min, side), from the
+/// square one: line i is the top part at i plus the bottom part at i + side - n minus the middle,
+/// and a part past its corner reads the middle line it then cancels, so only an overlap adds.
+fn overlap_add(square: &Pixmap, (w, h): (u32, u32), cut: u32) -> Result<Pixmap> {
+    let (side, n, cut) = (square.width() as usize, w.min(h) as usize, cut as usize);
+    let lines: Vec<[usize; 3]> = (0..n)
+        .map(|i| {
+            let (top, bottom) = (i.min(cut), (i + side - n).max(cut + 1));
+            [top, bottom, cut + usize::from(i < cut)]
+        })
+        .collect();
+    let add = |out: &mut [u8], [a, b, m]: [&[u8]; 3]| {
+        for (((out, a), b), m) in out.iter_mut().zip(a).zip(b).zip(m) {
+            *out = (u16::from(*a) + u16::from(*b))
+                .saturating_sub(u16::from(*m))
+                .min(255) as u8;
+        }
+    };
+    let mut result = Pixmap::new(w, h).ok_or("shadow allocation")?;
+    let texels = square.data();
+    let line = |l: usize| &texels[l * side * 4..][..side * 4];
+    let rows = result.data_mut().chunks_exact_mut(w as usize * 4);
+    for (y, row) in rows.enumerate() {
+        if w < h {
+            // A short width: each pixel adds three texels of the same template row.
+            for (out, at) in row.as_chunks_mut::<4>().0.iter_mut().zip(&lines) {
+                add(out, at.map(|l| &line(y)[l * 4..][..4]));
+            }
+        } else {
+            add(row, lines[y].map(line));
+        }
+    }
+    Ok(result)
 }
 /// B0597: the separable nine-patch as texel copies, byte-identical to the nine Nearest
 /// `draw_pixmap`s it replaced: `stretch_index` is their f32 math, and source-over onto the fresh
@@ -2799,6 +2858,8 @@ thread_local! {
     static SHADOW_RASTER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // B0597: `shadow_raster` assembles its nine-patch with the old `draw_pixmap`s (`nine_draws`).
     static NINE_DRAWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // B0600: a short axis is rendered at its own size, as before the overlap-add.
+    static SHORT_OWN_SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<std::sync::Arc<Pixmap>> {
@@ -6115,6 +6176,175 @@ mod tests {
                 .unwrap();
             assert!(max <= 2, "h={h}: shadow channel difference {max}/255");
         }
+    }
+    /// B0600: one short shadow axis overlap-added from the square template against the span
+    /// rendered at its own size, as before (`SHORT_OWN_SIZE`): RGB (black, premultiplied) is equal,
+    /// and under n_min the span is still rendered. `every` takes each n from n_min to side - 1,
+    /// else four. Returns the worst alpha difference and the set's line (where, and the mean).
+    fn short_axis_difference(
+        (scale, blur, radius, alpha): (f32, f32, f32, f32),
+        x_short: bool,
+        every: bool,
+    ) -> (u8, String) {
+        let side = 2 * ((radius + 6. * blur) * scale).ceil() as u32 + 2;
+        let n_min = (2. * (3. * blur + radius) * scale).ceil() as u32;
+        let spans: Vec<u32> = if every {
+            (n_min..side).collect()
+        } else {
+            vec![n_min, n_min + 1, (n_min + side) / 2, side - 1]
+        };
+        let (mut worst, mut at, mut sum, mut count) = (0, 0, 0, 0);
+        for n in [n_min - 2, n_min - 1].into_iter().chain(spans) {
+            // A long axis of exactly side takes the same template (B0428's test).
+            let long = side + 3;
+            let (w, h) = if x_short { (n, long) } else { (long, n) };
+            // (p - 0.5) / scale logical px rasters at p px.
+            let rect = Rect::new(0., 0., (w as f32 - 0.5) / scale, (h as f32 - 0.5) / scale);
+            let raster = |own| {
+                SHORT_OWN_SIZE.set(own);
+                let pixmap = shadow_raster(rect, radius, blur, alpha, scale).unwrap();
+                SHORT_OWN_SIZE.set(false);
+                pixmap
+            };
+            let (old, new) = (raster(true), raster(false));
+            let what = format!("{w}x{h} r{radius} b{blur} a{alpha} {scale}x, n_min {n_min}");
+            if n < n_min {
+                assert!(
+                    old.data() == new.data(),
+                    "{what}: under n_min it is rendered"
+                );
+                continue;
+            }
+            let (old, new) = (old.data().as_chunks::<4>().0, new.data().as_chunks::<4>().0);
+            assert!(
+                old.iter().zip(new).all(|(o, n)| o[..3] == n[..3]),
+                "{what}: RGB"
+            );
+            for (o, p) in old.iter().zip(new) {
+                let d = o[3].abs_diff(p[3]);
+                if d > worst {
+                    (worst, at) = (d, n);
+                }
+                sum += u64::from(d);
+            }
+            count += old.len();
+        }
+        let axis = if x_short { "w" } else { "h" };
+        let mean = sum as f64 / count as f64;
+        let set = format!("{scale}x b{blur} r{radius} a{alpha} {axis} {n_min}..{side}");
+        (worst, format!("{set}: max {worst} at {at}, mean {mean:.4}"))
+    }
+    #[test]
+    fn short_shadow_axes_overlap_add_within_2_of_their_own_size() {
+        for set in [
+            (1., 2., 0., 0.4),
+            (1.25, 4., 5., 1.),
+            (1.5, 10., 16., 1.),
+            (2., 4., 30., 0.4),
+        ] {
+            for x_short in [false, true] {
+                let (worst, line) = short_axis_difference(set, x_short, false);
+                assert!(worst <= 2, "{line}");
+            }
+        }
+    }
+    /// B0600's sweep, every n of every set; `--ignored --nocapture` prints each set's line (the
+    /// checks build resvg and this crate optimised for it).
+    #[test]
+    #[ignore = "about 1.4 G px of Gaussians: the B0600 checks run it optimised"]
+    fn short_shadow_axis_sweep() {
+        let mut over = Vec::new();
+        for scale in [1., 1.25, 1.5, 2.] {
+            for blur in [2., 4., 10., 18.] {
+                for radius in [0., 5., 16., 30.] {
+                    for alpha in [0.4, 1.] {
+                        for x_short in [false, true] {
+                            let set = (scale, blur, radius, alpha);
+                            let (worst, line) = short_axis_difference(set, x_short, true);
+                            println!("B0600 {line}");
+                            if worst > 2 {
+                                over.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(over.is_empty(), "over 2/255: {over:#?}");
+    }
+    /// B0600: a status-like panel (a 300x120 body, radius 16, `shadow = true`) revealing from the
+    /// top at 1.5x renders no Gaussian on a pose whose shadow is at least n_min (138 px) tall.
+    #[test]
+    fn a_short_reveal_shadow_reuses_the_square_template_from_n_min() {
+        let (radius, (margin, blur), scale) = (16., SURFACE_SHADOW, 1.5);
+        let body = Rect::new(0., 0., 300., 120.);
+        let mut scene = font_pool_scene();
+        scene.primitives = vec![
+            Primitive::Shadow {
+                rect: Rect::new(-margin, -margin, body.w + 2. * margin, body.h + 2. * margin),
+                radius,
+                blur,
+                spread: 0.,
+                dy: 0.,
+                alpha: 1.,
+            },
+            Primitive::Rounded {
+                rect: body,
+                radius,
+                fill: [30, 30, 40, 255],
+                border: None,
+                radial: None,
+            },
+        ];
+        (scene.offset, scene.bounds) = ((32., 32.), Rect::new(-32., -32., 364., 184.));
+        scene.motion = Some(Motion {
+            id: "status".into(),
+            open: false,
+            duration: 0.2,
+            return_duration: None,
+            return_curve: None,
+            auto_open: false,
+            spring: false,
+            curve: None,
+            edge: bead_core::Edge::Top,
+            slide_distance: None,
+            scale_from: None,
+            fade: false,
+            reveal: true,
+            progress: 1.,
+            parts: Vec::new(),
+            art: None,
+            body: None,
+            origin: None,
+        });
+        // Production order: the worker prepares the open state before any pose.
+        let mut worker = tree::TreeCache::default();
+        worker.prepare(&scene, scale).unwrap();
+        scene
+            .prepared
+            .insert(scale.to_bits(), worker.frame.clone().unwrap());
+        let mut cache = tree::TreeCache::default();
+        let side = 2 * ((radius + 6. * blur) * scale).ceil() as u32 + 2;
+        let n_min = (2. * (3. * blur + radius) * scale).ceil() as u32;
+        // Other tests churn the shared template caches: keep the square one in the SVG cache.
+        let square = shadow_svg(side as f32 / scale, side as f32 / scale, radius, blur, 1.);
+        let mut short = 0;
+        for progress in (1..20).map(|i| i as f32 / 20.) {
+            scene.panel_offset(progress, true);
+            let Primitive::Shadow { rect, .. } = scene.primitives[0] else {
+                panic!()
+            };
+            let n = dimensions(rect, scale).1;
+            svg_pixmap(square.as_bytes(), side, side).unwrap();
+            let before = SVG_RENDER_COUNT.get();
+            cache.prepare(&scene, scale).unwrap();
+            let renders = SVG_RENDER_COUNT.get() - before;
+            if n >= n_min {
+                assert_eq!(renders, 0, "progress {progress}: {n} px tall");
+                short += usize::from(n < side);
+            }
+        }
+        assert!(short >= 8, "{short} poses from n_min to the square's side");
     }
 
     fn solid_png(color: [u8; 4]) -> Vec<u8> {

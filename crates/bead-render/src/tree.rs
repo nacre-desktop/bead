@@ -2795,10 +2795,11 @@ impl TreeCache {
                         raster
                     } else if let Some(raster) = cached_variant {
                         (raster.pixels.clone(), raster.origin)
-                    } else if let Some(((w, h), _, [radius, blur, alpha])) = template {
-                        let (logical_w, logical_h) = (w as f32 / scale, h as f32 / scale);
-                        let svg = crate::shadow_svg(logical_w, logical_h, radius, blur, alpha);
-                        (crate::svg_pixmap(svg.as_bytes(), w, h)?, (0, 0))
+                    } else if let Some((size, _, [radius, blur, alpha])) = template {
+                        (
+                            crate::shadow_template(size, radius, blur, alpha, scale)?,
+                            (0, 0),
+                        )
                     } else {
                         // A cache miss bakes one primitive, not the rest of its
                         // scene. Reuse its immutable context across missing rasters.
