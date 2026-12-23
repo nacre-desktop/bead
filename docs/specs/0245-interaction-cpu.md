@@ -596,6 +596,14 @@ already band-only (`clip_difference`, `grown_band`).
   (`a_control_slide_side_strip_takes_the_crop_and_the_row_copy` at 732 × 1206 px and 1.5,
   `a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band`,
   `slide_body_pieces_paint_the_pixels_from_before`); bench pending.
+- B0602: an opaque fill's B0574 band is cut out of its path (as tiny-skia maps it) as a reversed
+  contour at whole px, so tiny-skia sends no span across it instead of walking each 16-px chunk of
+  it under the zero mask, which full-damage fills (a rescale, a first paint) paid in full because
+  they never reach B0584's crop and row copy; outside the band each sub-scanline keeps its winding
+  and span ends, so the pixels are those from before
+  (`a_fill_with_its_hole_cut_out_paints_the_pixels_from_before`, up to a 2880 × 1800 body), and
+  in fp profiles beside a training a hello-window rescale frame fell from 50.4 to 26.8 Mcycles
+  (−47 %) and a kit-gallery one from 118.6 to 82.2 (−31 %).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen
