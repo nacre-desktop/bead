@@ -134,6 +134,22 @@ pub(crate) fn hash_graph(
     )
         .hash(hash);
 }
+/// The alpha edge `index` draws with (0: not drawn), given whether an end is focused.
+fn edge_alpha(style: &GraphStyle, far: bool, dimmed: bool, index: usize, focus: bool) -> u8 {
+    if far && !focus && index % 4 != 0 {
+        return 0;
+    }
+    let alpha = if far {
+        style.far_edge_alpha
+    } else {
+        style.edge[3]
+    };
+    if dimmed && !focus {
+        (u16::from(alpha) * u16::from(DIM_ALPHA) / 255) as u8
+    } else {
+        alpha
+    }
+}
 
 /// Local damage for an interaction-only update. Camera/style/geometry changes use
 /// the ordinary viewport damage; only changed focus nodes and affected edges are visited.
@@ -206,27 +222,37 @@ pub(crate) fn interaction_damage(
             radius * 2.,
         ));
     }
-    // Below the LOD zoom a focused node's edges switch between decimated and drawn.
-    if camera.zoom < style.lod_zoom {
-        for [a, b] in geometry.edges.iter() {
-            if !changed.contains(a) && !changed.contains(b) {
-                continue;
-            }
-            let (Some(&a), Some(&b)) = (
-                geometry.positions.get(*a as usize),
-                geometry.positions.get(*b as usize),
-            ) else {
-                continue;
-            };
-            let (a, b) = (camera.to_screen(*rect, a), camera.to_screen(*rect, b));
-            let pad = 2. / scale;
-            regions.push(Rect::new(
-                a[0].min(b[0]) - pad,
-                a[1].min(b[1]) - pad,
-                (a[0] - b[0]).abs() + 2. * pad,
-                (a[1] - b[1]).abs() + 2. * pad,
-            ));
+    // B0582: only edges whose drawn alpha changes: below the LOD zoom a focused end draws a
+    // decimated edge, and under a highlight it lifts the dimming (at any zoom).
+    let (far, dimmed) = (camera.zoom < style.lod_zoom, !geometry.highlight.is_empty());
+    let lit = |i: u32| geometry.highlight.get(i as usize).copied().unwrap_or(false);
+    let focused = |ids: [Option<u32>; 3], i: u32| ids.contains(&Some(i)) || lit(i);
+    let (old_ids, new_ids) = (
+        [*old_hover, *old_selected, *old_focus],
+        [*hover, *selected, *focus],
+    );
+    for (i, [a, b]) in geometry.edges.iter().enumerate() {
+        if !changed.contains(a) && !changed.contains(b) {
+            continue;
         }
+        let alpha = |ids| edge_alpha(style, far, dimmed, i, focused(ids, *a) || focused(ids, *b));
+        if alpha(old_ids) == alpha(new_ids) {
+            continue;
+        }
+        let (Some(&a), Some(&b)) = (
+            geometry.positions.get(*a as usize),
+            geometry.positions.get(*b as usize),
+        ) else {
+            continue;
+        };
+        let (a, b) = (camera.to_screen(*rect, a), camera.to_screen(*rect, b));
+        let pad = 2. / scale;
+        regions.push(Rect::new(
+            a[0].min(b[0]) - pad,
+            a[1].min(b[1]) - pad,
+            (a[0] - b[0]).abs() + 2. * pad,
+            (a[1] - b[1]).abs() + 2. * pad,
+        ));
     }
     Some(regions)
 }
@@ -397,8 +423,8 @@ pub fn paint(
         if s >= n || t >= n {
             continue;
         }
-        let focus = focused(s) || focused(t);
-        if far && !focus && i % 4 != 0 {
+        let alpha = edge_alpha(style, far, dimmed, i, focused(s) || focused(t));
+        if alpha == 0 {
             continue;
         }
         let (p, q) = (device(geometry.positions[s]), device(geometry.positions[t]));
@@ -409,14 +435,8 @@ pub fn paint(
         {
             continue;
         }
-        let mut color = style.edge;
-        if far {
-            color[3] = style.far_edge_alpha;
-        }
-        let color = dim(color, focus);
-        if color[3] > 0 {
-            canvas.line(p, q, color);
-        }
+        let [r, g, b, _] = style.edge;
+        canvas.line(p, q, [r, g, b, alpha]);
     }
     for i in 0..n {
         let p = device(geometry.positions[i]);
@@ -605,15 +625,52 @@ mod tests {
     }
 
     #[test]
-    fn interaction_damage_matches_full_repaint() {
-        use crate::tree::{Frame, Item, paint};
+    fn a_far_hover_damages_only_the_edges_it_toggles() {
+        // Edge 0 (to the far node 1) draws at every zoom, edge 1 (to node 2) only with a
+        // focused end.
         let geometry = Arc::new(GraphGeometry {
-            positions: Arc::from([[-30., -10.], [20., 10.], [50., -20.]]),
+            positions: Arc::from([[0., 0.], [150., 80.], [10., 10.]]),
             radii: Arc::from([3.; 3]),
-            edges: Arc::from([[0, 1], [1, 2]]),
+            edges: Arc::from([[0, 1], [0, 2]]),
             ..Default::default()
         });
-        for scale in [1., 1.5] {
+        let graph = |hover| Primitive::Graph {
+            rect: Rect::new(0., 0., 400., 300.),
+            geometry: geometry.clone(),
+            camera: Camera {
+                center: [0., 0.],
+                zoom: 0.5,
+            },
+            style: GraphStyle::default(),
+            hover,
+            selected: None,
+            focus: None,
+        };
+        let regions = interaction_damage(&graph(None), &graph(Some(0)), 1.).unwrap();
+        // Node 0's ring (radius 4.5 at (200, 150)) and edge 0-2 to (205, 155); not edge 0-1.
+        let area: f32 = regions.iter().map(|r| r.w * r.h).sum();
+        assert!(area < 200., "{regions:?}");
+        assert!(regions.iter().all(|r| r.x + r.w < 220.), "{regions:?}");
+    }
+    #[test]
+    fn interaction_damage_matches_full_repaint() {
+        use crate::tree::{Frame, Item, paint};
+        let plain = GraphGeometry {
+            positions: Arc::from([[-30., -10.], [20., 10.], [50., -20.], [-60., 30.]]),
+            radii: Arc::from([3.; 4]),
+            edges: Arc::from([[0, 1], [1, 2], [3, 0]]),
+            ..Default::default()
+        };
+        // B0582: under a highlight a focused end also lifts its edges' dimming, at any zoom.
+        let lit = GraphGeometry {
+            highlight: Arc::from([false, false, false, true]),
+            ..plain.clone()
+        };
+        for (geometry, scale) in [plain, lit]
+            .map(Arc::new)
+            .into_iter()
+            .flat_map(|g| [1., 1.25, 1.5].map(|s| (g.clone(), s)))
+        {
             for zoom in [0.5, 1.] {
                 let (w, h) = (240, 160);
                 let frame = |hover, selected| Frame {
@@ -672,7 +729,8 @@ mod tests {
                     draw(&new, &mut partial, region);
                 }
                 draw(&new, &mut full, Damage::full(w, h));
-                assert_eq!(partial, full, "scale={scale} zoom={zoom}");
+                let lit = !geometry.highlight.is_empty();
+                assert_eq!(partial, full, "scale={scale} zoom={zoom} lit={lit}");
             }
         }
     }
