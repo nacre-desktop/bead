@@ -723,7 +723,7 @@ thread_local! {
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// B0584: a test reference turns fixes off (1: the edge band crop, 2: a strip's rows copied,
     /// 4: polylines drawn once, 8: exact row runs; B0592 16: a long clip splits only where a
-    /// corner box widens it).
+    /// corner box widens it; B0598 32: a stretched raster's first-paint copy).
     static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3884,34 +3884,49 @@ fn paint_items_on(
             painted = true;
             continue;
         }
-        if !painted
-            && item.primitive.opacity() >= 1.
-            && let Some(raster) = &item.raster
-            && raster.stretch.is_none()
-        {
+        let copy = item
+            .raster
+            .as_ref()
+            .filter(|_| !painted && item.primitive.opacity() >= 1.);
+        #[cfg(test)]
+        let copy = copy.filter(|r| r.stretch.is_none() || B0584_OFF.get() & 32 == 0);
+        if let Some(raster) = copy {
             // Damage was cleared above. Source-over onto zero is an exact copy,
             // including partial alpha; avoid blending a full shadow-sized image.
+            // B0598: a stretched raster copies the texels `blend_over` gathers.
             let mut strip = PixmapMut::from_bytes(&mut bytes[begin..end], width, damage.h)
                 .ok_or("invalid SHM strip")?;
             let r = rect(&item.primitive);
+            let (w, h) = raster.extent(r, scale);
             let dx = ((r.x + offset.0) * scale).round() as i32 + raster.origin.0 as i32;
             let dy = ((r.y + offset.1) * scale).round() as i32 + raster.origin.1 as i32;
             let x = clip.x.max(dx.max(0) as u32);
             let y = clip.y.max(dy.max(0) as u32);
-            let right = (clip.x + clip.w)
-                .min((i64::from(dx) + i64::from(raster.pixels.width())).max(0) as u32);
-            let bottom = (clip.y + clip.h)
-                .min((i64::from(dy) + i64::from(raster.pixels.height())).max(0) as u32);
+            let right = (clip.x + clip.w).min((i64::from(dx) + i64::from(w)).max(0) as u32);
+            let bottom = (clip.y + clip.h).min((i64::from(dy) + i64::from(h)).max(0) as u32);
             if right > x && bottom > y {
+                let (sw, sx) = (raster.pixels.width(), (i64::from(x) - i64::from(dx)) as u32);
+                let texels = raster.pixels.data().as_chunks::<4>().0;
+                let at = |i, n, s, cut| stretch_index(i, n, s, cut) as usize;
+                let columns = raster.stretch.map(|cut| {
+                    let span = sx..sx + right - x;
+                    span.map(|i| at(i, w, sw, cut)).collect::<Vec<_>>()
+                });
                 for row in y..bottom {
-                    let src = (((i64::from(row) - i64::from(dy)) as usize)
-                        * raster.pixels.width() as usize
-                        + (i64::from(x) - i64::from(dx)) as usize)
-                        * 4;
+                    let sy = (i64::from(row) - i64::from(dy)) as u32;
                     let dst = ((row - damage.y) * width + x) as usize * 4;
-                    let len = (right - x) as usize * 4;
-                    strip.data_mut()[dst..dst + len]
-                        .copy_from_slice(&raster.pixels.data()[src..src + len]);
+                    let target = &mut strip.data_mut()[dst..dst + (right - x) as usize * 4];
+                    let target = target.as_chunks_mut::<4>().0;
+                    if let (Some(columns), Some(cut)) = (&columns, raster.stretch) {
+                        let line = &texels[at(sy, h, raster.pixels.height(), cut) * sw as usize..];
+                        target
+                            .iter_mut()
+                            .zip(columns)
+                            .for_each(|(t, &i)| *t = line[i]);
+                    } else {
+                        let src = sy as usize * sw as usize + sx as usize;
+                        target.copy_from_slice(&texels[src..][..target.len()]);
+                    }
                 }
                 painted = true;
             }
@@ -12767,6 +12782,49 @@ mod tests {
             Arc::ptr_eq(gl.frame.as_ref().unwrap(), &own),
             "a per-size frame is adopted"
         );
+    }
+    /// B0598: a stretched raster painted first copies the texels `blend_over` gathered onto the
+    /// cleared damage (`B0584_OFF` 32), byte for byte over sizes, scales and sub-pixel phases.
+    #[test]
+    fn a_stretched_raster_painted_first_copies_what_it_blended() {
+        let cases = [
+            (100., 58., 0.),
+            (170., 100., 0.3),
+            (250., 90., 0.5),
+            (300., 120., 0.77),
+        ];
+        for scale in [1., 1.25, 1.5, 2.] {
+            for (w, h, phase) in cases {
+                let mut shadow = island_shadow(w, h, false);
+                if let Primitive::Shadow { rect, .. } = &mut shadow.primitives[0] {
+                    (rect.x, rect.y) = (rect.x + phase, rect.y + phase / 2.);
+                }
+                for scene in [shadow, bar_scene(w * 0.7, Some((100., 4.)))] {
+                    let mut cache = TreeCache::default();
+                    cache.prepare(&scene, scale).unwrap();
+                    let frame = cache.frame.as_ref().unwrap();
+                    assert!(frame.items[0].raster.as_ref().unwrap().stretch.is_some());
+                    let (x, y) = (scene.bounds.w * scale, scene.bounds.h * scale);
+                    let size = (x.ceil() as u32, y.ceil() as u32);
+                    let band = Damage {
+                        x: size.0 / 5,
+                        y: size.1 / 6,
+                        w: size.0 / 2 + 1,
+                        h: size.1 / 2 + 1,
+                    };
+                    for damage in [Damage::full(size.0, size.1), band] {
+                        let draw = |off| {
+                            B0584_OFF.set(off);
+                            let bytes = paint_damage(frame, scale, size, damage);
+                            B0584_OFF.set(0);
+                            bytes
+                        };
+                        let case = format!("s{scale} {w}x{h}+{phase} {damage:?}");
+                        assert!(draw(0) == draw(32), "{case}: not the blended pixels");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn a_stretched_raster_damages_its_drawn_extent() {
