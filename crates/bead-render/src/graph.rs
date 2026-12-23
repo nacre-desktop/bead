@@ -267,6 +267,18 @@ pub struct Strip<'a> {
     pub scale: f32,
     pub offset: (f32, f32),
 }
+/// Steps a hairline prefetches ahead of the pixel it blends.
+const AHEAD: i32 = 16;
+/// `y.floor()` without the libm call (x86-64 has no SSE4.1 baseline), the same for every
+/// value the hairline uses: only a sign of zero can differ, which blends identically.
+fn floor(y: f32) -> f32 {
+    if y.abs() < 8_388_608. {
+        let t = y as i32 as f32;
+        if t > y { t - 1. } else { t }
+    } else {
+        y.floor()
+    }
+}
 struct Canvas<'a> {
     strip: Strip<'a>,
     // Inclusive pixel bounds.
@@ -285,8 +297,7 @@ impl Canvas<'_> {
         if a <= 0. {
             return;
         }
-        let i =
-            ((y as u32 - self.strip.strip_y) as usize * self.strip.width as usize + x as usize) * 4;
+        let i = self.offset((x, y));
         let px = &mut self.strip.bytes[i..i + 4];
         let inv = 1. - a;
         for c in 0..3 {
@@ -336,19 +347,43 @@ impl Canvas<'_> {
         } else {
             (b[1] - a[1]) / (b[0] - a[0])
         };
-        let mut plot = |x: f32, y: f32, c: f32| {
+        let plot = |canvas: &mut Self, x: f32, y: f32, c: f32| {
             let (px, py) = if steep { (y, x) } else { (x, y) };
-            self.blend(px as i32, py as i32, color, c);
+            canvas.blend(px as i32, py as i32, color, c);
         };
         let mut y = a[1] + gradient * (a[0].round() - a[0]);
         let (x_start, x_end) = (a[0].round() as i32, b[0].round() as i32);
+        let ahead = gradient * AHEAD as f32;
         for x in x_start..=x_end {
-            let fy = y.floor();
+            // B0582: a steep line enters another row (another page) at every step, so the
+            // blend's load of the pixel stalled; ask for the pixel AHEAD steps on early.
+            let (ax, ay) = (x + AHEAD, (y + ahead) as i32);
+            self.prefetch(if steep { (ay, ax) } else { (ax, ay) });
+            let fy = floor(y);
             let frac = y - fy;
-            plot(x as f32, fy, 1. - frac);
-            plot(x as f32, fy + 1., frac);
+            plot(self, x as f32, fy, 1. - frac);
+            plot(self, x as f32, fy + 1., frac);
             y += gradient;
         }
+    }
+    /// The byte offset of pixel (x, y), clamped into the canvas.
+    fn offset(&self, (x, y): (i32, i32)) -> usize {
+        let (x, y) = (x.clamp(self.x0, self.x1), y.clamp(self.y0, self.y1));
+        ((y as u32 - self.strip.strip_y) as usize * self.strip.width as usize + x as usize) * 4
+    }
+    /// A hint only: no architectural effect, so the pixels cannot change.
+    #[inline]
+    #[allow(unused_unsafe)] // The intrinsic is a safe fn on newer toolchains.
+    fn prefetch(&self, pixel: (i32, i32)) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let p = self.strip.bytes[self.offset(pixel)..].as_ptr().cast::<i8>();
+            // SAFETY: a prefetch reads nothing architecturally and never faults.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(p) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = pixel;
     }
     fn disc(&mut self, c: [f32; 2], r: f32, color: [u8; 4]) {
         let x0 = ((c[0] - r - 1.).floor() as i32).max(self.x0);
@@ -624,6 +659,26 @@ mod tests {
         assert!(alpha_sum(&b) < alpha_sum(&a));
     }
 
+    #[test]
+    fn the_hairline_floor_is_f32_floor_and_its_hint_stays_in_the_canvas() {
+        for y in [-2.5, -0.75, -0., 0.25, 7.999, 1e6 + 0.5, 3e9, -3e9] {
+            assert_eq!(floor(y), y.floor(), "{y}");
+        }
+        assert!(floor(f32::NAN).is_nan() && floor(f32::INFINITY) == f32::INFINITY);
+        // A steep edge down to the last row: the hints 16 rows past its end clamp into the strip.
+        let geometry = GraphGeometry {
+            revision: 1,
+            positions: Arc::from([[0., -31.], [1., 31.]]),
+            radii: Arc::from([1.; 2]),
+            edges: Arc::from([[0, 1]]),
+            ..Default::default()
+        };
+        let (w, h) = (32, 64);
+        let mut bytes = strip(w, h);
+        paint_into(&mut bytes, w, h, &geometry, Camera::default(), None);
+        let alpha = |x: u32, y: u32| bytes[((y * w + x) * 4 + 3) as usize];
+        assert!(alpha(16, 20) > 0 && alpha(17, 62) > 0, "the edge is drawn");
+    }
     #[test]
     fn a_far_hover_damages_only_the_edges_it_toggles() {
         // Edge 0 (to the far node 1) draws at every zoom, edge 1 (to node 2) only with a
