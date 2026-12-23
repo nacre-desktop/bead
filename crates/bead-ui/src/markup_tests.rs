@@ -6509,3 +6509,99 @@ return ui.Column{{id="page",width=400,height=400,gap=0,
     );
     assert!(long_row > 56.5, "long row {long_row}");
 }
+
+/// B0591b: lays out `rows` (kit rows and marker Texts) with a calibrated two-word description `d`, each word
+/// 170 px wide at the caption size, 40/3 px (about 345 px with the space; the pitch assumes a 10 px caption token); returns a text's `(x, y, w, h)` by its first letters.
+fn form_rects(rows: &str) -> impl Fn(&str) -> (f32, f32, f32, f32) {
+    let f = fixture();
+    write_palette(&f);
+    fs::write(
+        f.0.join("ui/main.luau"),
+        format!(
+            r#"local ui=require("bead.ui");local kit=require("bead.kit")
+local w="m";while ui.text_width(w,ui.default_font_family,kit.tokens.text.caption*4/3)<170 do w..="m" end
+local d=w.." "..w
+return ui.Column{{id="page",width=400,height=600,gap=0,{rows}}}"#
+        ),
+    )
+    .unwrap();
+    let s = session(&f);
+    move |name: &str| {
+        let _keep = &f;
+        s.current
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Text { text, rect, .. } if text.starts_with(name) => {
+                    Some((rect.x, rect.y, rect.w, rect.h))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} not drawn"))
+    }
+}
+
+/// B0591b G1: the control's width (a node's `props.width`) comes off the room, so the 343 px description wraps
+/// beside a 60 px control in 400 px, and the row grows by the extra line.
+#[test]
+fn form_row_room_subtracts_the_control_width() {
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Long",description=d,ui.Box{id="c",width=60,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20}"#,
+    );
+    let description = rect("mmm");
+    assert!(description.2 <= 400. - 16. - 12. - 60., "{description:?}");
+    assert!(description.3 >= 32., "two lines in {description:?}");
+    assert!(rect("MARK").1 > 56. + 15., "row grew to {}", rect("MARK").1);
+}
+
+/// B0591b G2: a wrapped description is `lines * size * 1.4` tall, as the renderer lays the lines, and the row
+/// and a HelpText grow by it; a one-line description keeps 16 px.
+#[test]
+fn wrapped_description_height_follows_the_line_pitch() {
+    let pitch = 40. / 3. * 1.4;
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Long",description=d,ui.Box{id="c",width=60,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20},
+ kit.HelpText{id="h",width=300,text=d},
+ ui.Text{id="n",text="NEXT",width=40,height=20}"#,
+    );
+    let description = rect("mmm");
+    assert!(2. * pitch <= description.3 + 0.5, "{description:?}");
+    let row = rect("MARK").1;
+    assert!((row - (56. + 2. * pitch - 16.)).abs() < 1., "row {row}");
+    let help = rect("NEXT").1 - row - 20.;
+    assert!((help - (2. * pitch + 4.)).abs() < 1., "help {help}");
+}
+
+/// B0591b G3: ChoiceRow forwards `width`, and its Row of buttons counts as its children's widths plus gaps.
+#[test]
+fn choice_row_forwards_width_and_counts_its_buttons() {
+    let rect = form_rects(
+        r#"kit.ChoiceRow{id="r",width=400,label="Pick",description=d,on_change="x",options={id="a",label="Aaa"},{id="b",label="Bbb"}},
+ ui.Text{id="m",text="MARK",width=40,height=20}"#,
+    );
+    assert!(rect("MARK").1 > 56. + 15., "row {}", rect("MARK").1);
+    assert!(rect("mmm").3 >= 32., "{:?}", rect("mmm"));
+}
+
+/// B0591b G4: under 128 px of room the description goes under the controls at the row's inner width and the
+/// row grows by its lines; without `width` the row stays one line of 56.
+#[test]
+fn form_row_stacks_a_description_when_the_room_is_narrow() {
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Long",description=d,ui.Box{id="c",width=300,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20},
+ kit.FormRow{id="p",label="Plain",description=d,ui.Box{id="c2",width=60,height=24}},
+ ui.Text{id="n",text="NEXT",width=40,height=20}"#,
+    );
+    let description = rect("mmm");
+    assert!(description.1 >= 56., "under the controls: {description:?}");
+    assert!(description.2 >= 340., "at the inner width: {description:?}");
+    let row = rect("MARK").1;
+    assert!((row - 72.).abs() < 0.01, "row {row}");
+    assert!(
+        (rect("NEXT").1 - row - 20. - 56.).abs() < 0.01,
+        "no width stays 56"
+    );
+}

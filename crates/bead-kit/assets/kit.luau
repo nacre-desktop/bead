@@ -677,11 +677,26 @@ return function(ui, tokens)
         end
         return n
     end
+    -- A description's height: one line keeps 16 px, `n` lines are laid `size*1.4` apart as painted (B0591b).
+    local function lines_height(n) return n==1 and 16 or n*tx.caption*4/3*1.4 end
     -- Pass the row's pixel `width` for a long text to wrap and the row to grow (B0591); a single line is unchanged.
     function kit.HelpText(p)
         local size=tx.caption*4/3
         local n=wrapped_lines(p.text or "",size,p.width)
-        return ui.Text{id=p.id,text=p.text,width=p.width or "fill",height=n==1 and 20 or n*16+4,shrink=0,font_size=size,color="onSurfaceVariant"}
+        return ui.Text{id=p.id,text=p.text,width=p.width or "fill",height=lines_height(n)+4,shrink=0,font_size=size,color="onSurfaceVariant"}
+    end
+    -- The width a FormRow control takes: its own number, or a Row's children plus gaps and padding (one level).
+    -- nil when any is not a number (e.g. "fill").
+    local function extent(v)
+        local pr=v.props
+        if type(pr.width)=="number" then return pr.width end
+        if v.kind~="row" then return nil end
+        local total,count=(pr.padding_left or pr.padding or 0)+(pr.padding_right or pr.padding or 0),0
+        for _,c in v.children do
+            if type(c.props.width)~="number" then return nil end
+            total+=c.props.width;count+=1
+        end
+        return total+math.max(count-1,0)*(pr.gap or 0)
     end
     function kit.Swatch(p)
         return ui.Box{id=p.id,width=p.size or 24,height=p.size or 24,radius=tokens.radii.small,fill=p.color,
@@ -692,26 +707,42 @@ return function(ui, tokens)
         local on=p.enabled~=false
         local out=props(p,{width="fill",height=p.height or 56,shrink=0,gap=sp.md,align="center",padding_left=sp.sm,padding_right=sp.sm,
             radius=tokens.radii.small},{label=true,description=true,enabled=true,height=true})
-        -- B0591: with a numeric `width`, a description too long for what the controls leave wraps and the row grows by its extra lines.
-        local n=1
-        if type(p.width)=="number" then
-            local room=p.width-2*sp.sm-sp.md
+        -- B0591: with a numeric `width`, a description too long for what the controls leave wraps and the row grows
+        -- by its extra lines. B0591b: the controls' widths are taken off, and under 128 px the description goes
+        -- under the controls at the row's inner width. An unknown control width keeps one line.
+        local n,under,room=1,false,nil
+        local inner=type(p.width)=="number" and p.width-2*sp.sm
+        if inner then
+            room=inner-sp.md
             for k,v in p do
-                if type(k)=="number" and type(v)=="table" and type(v.width)=="number" then room-=v.width+sp.md end
+                if type(k)=="number" and type(v)=="table" and room then
+                    local w=extent(v)
+                    room=w and room-w-sp.md
+                end
             end
-            n=wrapped_lines(p.description or "",tx.caption*4/3,room)
+            under=room~=nil and room<128
+            n=wrapped_lines(p.description or "",tx.caption*4/3,under and inner or room)
         end
-        out.height=(p.height or 56)+(n-1)*16
+        local height=p.height or 56
+        local desc=ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",font_size=tx.caption*4/3,height=lines_height(n),color="onSurfaceVariant"}
         local labels=ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
             ui.Text{id="label",text=p.label,font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
-            ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",font_size=tx.caption*4/3,height=n*16,color="onSurfaceVariant"}}
-        local row={labels}
+            not under and desc or nil}
+        out.height=height+lines_height(n)-(under and 0 or 16)
+        local row=under and {id="inner",width="fill",height=height,gap=sp.md,align="center"} or {}
+        row[1]=labels
         -- B0541: children keep their slots (a nil one is a hole ui.Row skips), so a nil does not end the copy.
-        for k,v in out do row[type(k)=="number" and k+1 or k]=v end
-        return ui.Row(row)
+        for k,v in out do
+            if type(k)=="number" then row[k+1]=v elseif not under then row[k]=v end
+        end
+        if not under then return ui.Row(row) end
+        local col={gap=0,align="start"}
+        for k,v in out do if type(k)~="number" then col[k]=v end end
+        col[1]=ui.Row(row);col[2]=desc
+        return ui.Column(col)
     end
     function kit.ToggleRow(p)
-        return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=p.enabled,
+        return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=p.enabled,
             kit.Switch{id="switch",checked=p.checked,aria_label=p.label,on_activate=maybe(p.on_activate,p.enabled)}}
     end
     function kit.ChoiceRow(p)
@@ -724,11 +755,11 @@ return function(ui, tokens)
                 aria_label=p.label..": "..o.label,on_activate=maybe(ui.action(p.on_change,o.id),on and o.enabled~=false)}
         end
         buttons.id="options";buttons.gap=sp.xs
-        return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=p.enabled,ui.Row(buttons)}
+        return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=p.enabled,ui.Row(buttons)}
     end
     function kit.NumberRow(p)
         local on=p.enabled~=false
-        return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=p.enabled,
+        return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=p.enabled,
             kit.IconButton{id="decrease",text="remove",aria_label=p.label.." -",on_activate=maybe(p.on_decrease,on and not p.at_min)},
             ui.Text{id="value",text=p.text..(p.unit or ""),width=64,height=24,text_align="center",font_size=tx.body*4/3,color="onSurface"},
             kit.IconButton{id="increase",text="add",aria_label=p.label.." +",on_activate=maybe(p.on_increase,on and not p.at_max)}}
@@ -750,7 +781,7 @@ return function(ui, tokens)
             table.insert(children,kit.Button(props(FIELD,{id="edit",text=p.text,width=240,height=40,padding=sp.sm,press_scale=1,
                 hover_fill=hover_tint("surface"),aria_label=p.label..": "..p.text,on_activate=maybe(p.on_edit,on)})))
         end
-        return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=p.enabled,table.unpack(children)}
+        return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=p.enabled,table.unpack(children)}
     end
     -- N rows of (index, short field, long field), 40 px high (B0490): `rows` is `{index,short,long}`; an empty
     -- cell shows its muted placeholder. A click sends `on_edit` (an action name) the argument "<row>:<column>"
@@ -815,7 +846,7 @@ return function(ui, tokens)
     end
     -- Label and value on one line (a read-only fact, a history entry): `description` goes under the label.
     function kit.InfoRow(p)
-        return kit.FormRow{id=p.id,label=p.label,description=p.description,enabled=true,
+        return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=true,
             ui.Text{id="value",text=p.value or "",visible=(p.value or "")~="",width=math.min(360,8+9*(utf8.len(p.value or "") or 0)),shrink=0,
                 height=24,font_size=tx.body*4/3,text_align="right",color="onSurfaceVariant"}}
     end
@@ -827,9 +858,9 @@ return function(ui, tokens)
         -- A row without label (and description) is just its chips.
         local titled=(p.label or "")~=""
         local n=wrapped_lines(p.description or "",tx.caption*4/3,type(p.width)=="number" and p.width-2*sp.sm or nil)
-        return ui.Column{id=p.id,width=p.width or "fill",shrink=0,gap=sp.xs,padding=sp.sm,height=sp.sm*2+(titled and 36 or 0)+(n-1)*16+lines*38,
+        return ui.Column{id=p.id,width=p.width or "fill",shrink=0,gap=sp.xs,padding=sp.sm,height=sp.sm*2+(titled and 36 or 0)+lines_height(n)-16+lines*38,
             ui.Text{id="label",text=p.label,visible=titled,height=20,font_size=tx.body*4/3,color=p.enabled~=false and "onSurface" or "onSurfaceVariant"},
-            ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",height=n*16,font_size=tx.caption*4/3,color="onSurfaceVariant"},
+            ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",height=lines_height(n),font_size=tx.caption*4/3,color="onSurfaceVariant"},
             kit.ChipRow{id="chips",items=p.items,per_row=per_row,on_change=p.on_change}}
     end
     -- A device or entity line: icon, title and detail on the left, buttons on the right, and an optional
@@ -996,7 +1027,7 @@ return function(ui, tokens)
     -- right-aligned with the field.
     function kit.SelectRow(p)
         local field,popup,pop_w,height=select_parts(p)
-        local row=kit.FormRow{id="row",label=p.label,description=p.description,enabled=p.enabled,field}
+        local row=kit.FormRow{id="row",width=p.width,label=p.label,description=p.description,enabled=p.enabled,field}
         if not popup then return ui.Column{id=p.id,width="fill",shrink=0,row} end
         return ui.Column{id=p.id,width="fill",shrink=0,gap=sp.xs,row,
             ui.Row{id="popup-row",width="fill",height=height,shrink=0,justify="end",padding_right=sp.sm,popup}}
