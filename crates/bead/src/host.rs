@@ -3294,7 +3294,8 @@ mod tests {
         let x = button.x + button.w / 2.;
         let y = button.y + button.h / 2.;
         let clicked = view.check_render(UiEvent::Click { x, y }).unwrap();
-        let _ = view.check_render(UiEvent::Release).unwrap();
+        // B0578: the release shows nothing new, so it stages no frame.
+        assert!(view.stage(UiEvent::Release).unwrap().is_none());
         assert!(clicked.primitives.iter().any(
             |p| matches!(p,crate::render::Primitive::Text{text,..} if text=="Button presses: 1")
         ));

@@ -91,6 +91,8 @@ pub struct Session {
     pub(super) editors: BTreeMap<String, input::Editor>,
     pub(super) committed_editors: BTreeMap<String, input::Editor>,
     pub(super) viewport: (f32, f32),
+    /// The viewport when the shown scene committed (B0578).
+    committed_viewport: (f32, f32),
     pub(super) error: Option<String>,
     /// The last reload failed on the source itself (keeps the notice until a reload succeeds).
     pub(super) source_fault: bool,
@@ -274,6 +276,7 @@ impl Session {
             current_nodes: vec![],
             state_epoch: 0,
             viewport: (1200., 800.),
+            committed_viewport: (0., 0.),
             editors: BTreeMap::new(),
             committed_editors: BTreeMap::new(),
             error: None,
@@ -702,6 +705,7 @@ impl Session {
             self.base_palette = base_palette;
             self.runtime_palette = runtime_palette;
             self.current = scene;
+            self.committed_viewport = self.viewport;
             if let Some(nodes) = nodes {
                 self.current_nodes = nodes;
             }
@@ -1016,9 +1020,8 @@ impl Session {
         }
         // A service notification may carry no local store edits. Consult the
         // external projector before deciding that its wakeup changed nothing.
-        let animation_due = generation
-            .animation_deadline()
-            .is_some_and(|deadline| self.frame_due(deadline, now));
+        let animation = generation.animation_deadline();
+        let animation_due = animation.is_some_and(|deadline| self.frame_due(deadline, now));
         // A callback can arrive just before the nominal deadline. Gating it a
         // second time by a full period would skip alternate display frames.
         let feedback_due = self.scroll_feedback.dirty
@@ -1155,6 +1158,31 @@ impl Session {
             if instant {
                 (scene, nodes) = materialize(&stores)?;
             }
+        }
+        // B0578: a press or release that moved only `bead.pressed`, with no node hovered (so no
+        // press pose can start) and no binding reading it, paints what is shown: like an unchanged
+        // hover it takes effect without a frame. Motion, feedback, graphs, an error banner and a
+        // viewport the shown scene was not laid out at still paint.
+        let revision = stores.revision();
+        if revision == self.stores.revision() + 1
+            && stores
+                .values()
+                .keys()
+                .all(|id| (stores.version(id) == Some(revision)) == (id == "bead.pressed"))
+            && stores.get("bead.hovered") == Some(&Value::Text(String::new()))
+            && stores.get("bead.preview.key") == Some(&Value::Text(String::new()))
+            && !generation.model_affects_view(std::iter::once("bead.pressed"))
+            && animation.is_none()
+            && generation.animation_deadline().is_none()
+            && self.pending.is_none()
+            && self.error.is_none()
+            && self.graphs.is_empty()
+            && self.scroll_feedback.deadline.is_none()
+            && !self.scroll_feedback.dirty
+            && self.committed_viewport == self.viewport
+        {
+            self.stores = stores;
+            return Ok(None);
         }
 
         for node in self.current_nodes.iter().filter(|n| {
@@ -1652,5 +1680,101 @@ mod warm_tests {
             !session.sources_current(),
             "watch-only dependencies also invalidate reuse"
         );
+    }
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+    /// A plain label, a button whose action writes its store's own value and a counting button,
+    /// none with a press style (B0578).
+    fn counter(count: u32) -> (crate::tests::Fixture, Session) {
+        let fixture = crate::tests::Fixture::new();
+        fs::create_dir_all(fixture.0.join("ui")).unwrap();
+        let behavior = format!(
+            "return {{stores={{count={count}}},
+             actions={{same=function(s) s.count=s.count end,bump=function(s) s.count+=1 end}},
+             computed={{shown=function(s) return 'Count '..s.count end}}}}"
+        );
+        fs::write(fixture.0.join("ui/behavior.luau"), behavior).unwrap();
+        let main = "local ui=require('bead.ui')
+            return ui.Column{id='p',width=200,height=120,ui.Text{text='Plain',height=30},
+             ui.Button{id='same',text='Same',height=30,on_activate=ui.action('same')},
+             ui.Button{id='bump',text=ui.bind('shown'),height=30,on_activate=ui.action('bump')}}";
+        fs::write(fixture.0.join("ui/main.luau"), main).unwrap();
+        let mut session = fixture.session();
+        session.entry = "ui/main.luau".into();
+        let scene = session.reload().unwrap();
+        session.check_sources().unwrap();
+        session.commit(scene);
+        (fixture, session)
+    }
+    fn center(session: &Session, id: &str) -> (f32, f32) {
+        let node = session.current_nodes.iter().find(|n| n.id.ends_with(id));
+        let r = rect(&node.unwrap().draw);
+        (r.x + r.w / 2., r.y + r.h / 2.)
+    }
+    fn plain(session: &Session) -> (f32, f32) {
+        let label = session.current.primitives.iter().find_map(|p| match p {
+            Primitive::Text { text, rect, .. } if text == "Plain" => Some(*rect),
+            _ => None,
+        });
+        let r = label.unwrap();
+        (r.x + 2., r.y + 2.)
+    }
+    fn render(scene: &Scene) -> Vec<u8> {
+        use bead_render::Renderer as _;
+        let (width, height) = (scene.bounds.w.ceil() as u32, scene.bounds.h.ceil() as u32);
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        let mut renderer = bead_render::CpuRenderer::default();
+        renderer.prepare(scene, 1.).unwrap();
+        let target = bead_render::ShmTarget {
+            bytes: &mut pixels,
+            width,
+            height,
+            scale: 1.,
+            format: bead_render::PixelFormat::Rgba,
+        };
+        let damage = bead_render::Damage::full(width, height);
+        renderer.render(scene, target, damage).unwrap();
+        pixels
+    }
+    #[test]
+    fn a_press_that_shows_nothing_stages_no_frame() {
+        let (_fixture, mut s) = counter(0);
+        let (x, y) = plain(&s);
+        // The first pointer press turns the keyboard focus style off: that stages a frame.
+        let scene = s.click(x, y).unwrap().unwrap();
+        s.commit(scene);
+        assert!(s.release().unwrap().is_none(), "plain release");
+        assert!(s.click(x, y).unwrap().is_none(), "plain press");
+        assert_eq!(s.stores.get("bead.pressed"), Some(&Value::Bool(true)));
+        assert!(s.release().unwrap().is_none());
+        assert_eq!(s.stores.get("bead.pressed"), Some(&Value::Bool(false)));
+        // The press that focuses the button stages a frame; then its equal write shows nothing.
+        let (same_x, same_y) = center(&s, "same");
+        let scene = s.click(same_x, same_y).unwrap().unwrap();
+        s.commit(scene);
+        assert!(s.release().unwrap().is_none());
+        assert!(s.click(same_x, same_y).unwrap().is_none(), "equal write");
+        assert!(s.release().unwrap().is_none());
+        assert_eq!(s.stores.get("count"), Some(&Value::Number(0.)));
+        // Behaviour reads the kept stores, and a press that changes pixels paints them as a fresh
+        // view at that value does.
+        let (bump_x, bump_y) = center(&s, "bump");
+        let scene = s.click(bump_x, bump_y).unwrap().expect("counting press");
+        assert_eq!(s.staged_stores().get("count"), Some(&Value::Number(1.)));
+        let pixels = render(&scene);
+        s.commit(scene);
+        let (_fresh_fixture, fresh) = counter(1);
+        assert!(pixels == render(&fresh.current), "fresh pixels");
+        // A viewport the shown scene was not laid out at paints even a release.
+        let scene = s.click(x, y).unwrap().unwrap();
+        s.commit(scene);
+        assert!(s.set_viewport(300, 200));
+        let scene = s.release().unwrap().expect("the new viewport paints");
+        s.commit(scene);
+        let (x, y) = plain(&s);
+        assert!(s.click(x, y).unwrap().is_none());
     }
 }
