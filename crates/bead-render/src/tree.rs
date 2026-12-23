@@ -733,6 +733,10 @@ thread_local! {
     /// one through it (`FULL_MASK`).
     static BARE_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FULL_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// B0610: a test reference turns off (1) skipping the clear and first-paint copy under a later
+    /// opaque fill; the px skipped.
+    static B0610_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static DEAD_PX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -3364,6 +3368,51 @@ fn opaque_start(
             })
     })
 }
+/// B0610: the largest rect of `damage` that an opaque fill in `items` (no raster, not culled)
+/// stores whatever lies there: the larger of the two bands `fill_covers` admits (`fill_interior`
+/// of the fill inset as `fill_covers` insets it), cut to that fill's paint clip and kept only if
+/// `fill_covers` holds for it (a guard against f32 error), and that fill's index. Empty if none.
+fn dead_rect(
+    items: &[Item],
+    offset: (f32, f32),
+    scale: f32,
+    damage: Damage,
+    (width, height): (u32, u32),
+    shifts: &[Shift],
+) -> (Damage, usize) {
+    let area = |d: &Damage| u64::from(d.w) * u64::from(d.h);
+    let covered = |(index, item): (usize, &Item)| {
+        let Primitive::Rounded {
+            rect: r,
+            radius,
+            fill,
+            border,
+            ..
+        } = &item.primitive
+        else {
+            return None;
+        };
+        if item.raster.is_some() || fill[3] < 255 {
+            return None;
+        }
+        let (shift, own) = placement(index, item.clip, *r, shifts)?;
+        let moved = (offset.0 + shift.0, offset.1 + shift.1);
+        let clip = own.map_or(damage, |c| {
+            let c = c.translated(offset.0, offset.1);
+            intersection(damage, c.pixels(scale, width, height))
+        });
+        let i = border.as_ref().map_or(0., |(_, w)| *w * 0.5) + 2. / scale;
+        let inner = Rect::new(r.x + i, r.y + i, r.w - 2. * i, r.h - 2. * i);
+        let k = radius.max(0.).min(r.w.min(r.h) * 0.5) - i;
+        let t =
+            Transform::from_scale(scale, scale).post_translate(moved.0 * scale, moved.1 * scale);
+        let d = fill_interior(inner, k, t, clip, (0, 0));
+        (area(&d) > 0 && fill_covers(&item.primitive, moved, scale, d)).then_some((d, index))
+    };
+    let dead = items.iter().enumerate().filter_map(covered);
+    let none = (Damage::full(0, 0), 0);
+    dead.max_by_key(|(d, _)| area(d)).unwrap_or(none)
+}
 /// Paint into a borrowed SHM sub-strip: damage height limits raster traversal too.
 /// Temporary pixels are repair-sized, including the curve guard, never canvas-sized
 /// merely to clip output. The owner releases them after a quiet interval.
@@ -3826,12 +3875,38 @@ fn paint_items_on(
         return Err("repair mask exceeds budget".into());
     }
     let start = opaque_start(items, offset, scale, damage, width, height, shifts);
+    // B0610: an opaque fill later in this call stores `dead` whatever lies there, so it is neither
+    // cleared nor copied into: what paints there first is overwritten (each paint is per px, and
+    // B0584's row copy compares rows beside it), and that fill sets `painted`, so no first-paint
+    // copy follows it.
+    let (dead, dead_fill) = match start {
+        None => dead_rect(items, offset, scale, damage, (width, height), shifts),
+        Some(_) => (Damage::full(0, 0), 0),
+    };
+    #[cfg(test)]
+    let dead = if B0610_OFF.get() & 1 == 0 {
+        dead
+    } else {
+        Damage::full(0, 0)
+    };
+    // The px of a row from `x0` to `x1` inside `dead`, counted from `x0`.
+    let hole = |row: u32, x0: u32, x1: u32| {
+        if !(dead.y..dead.y + dead.h).contains(&row) {
+            return 0..0;
+        }
+        let at = |x: u32| (x.clamp(x0, x1) - x0) as usize;
+        at(dead.x)..at(dead.x + dead.w)
+    };
     if !zeroed && start.is_none() {
         let clear_profile = bead_core::profile::Span::new("paint_clear");
         for y in damage.y..damage.y + damage.h {
             let i = (y * width + damage.x) as usize * 4;
-            bytes[i..i + damage.w as usize * 4].fill(0);
+            let skip = hole(y, damage.x, damage.x + damage.w);
+            bytes[i..i + skip.start * 4].fill(0);
+            bytes[i + skip.end * 4..i + damage.w as usize * 4].fill(0);
         }
+        #[cfg(test)]
+        DEAD_PX.set(DEAD_PX.get() + (dead.w * dead.h) as usize);
         drop(clear_profile);
     }
     let begin = damage.y as usize * width as usize * 4;
@@ -3966,7 +4041,8 @@ fn paint_items_on(
         if let Some(raster) = copy {
             // Damage was cleared above. Source-over onto zero is an exact copy,
             // including partial alpha; avoid blending a full shadow-sized image.
-            // B0598: a stretched raster copies the texels `blend_over` gathers.
+            // B0598: a stretched raster copies the texels `blend_over` gathers. B0610: none
+            // into `dead`, which was not cleared either.
             let mut strip = PixmapMut::from_bytes(&mut bytes[begin..end], width, damage.h)
                 .ok_or("invalid SHM strip")?;
             let r = rect(&item.primitive);
@@ -3990,15 +4066,24 @@ fn paint_items_on(
                     let dst = ((row - damage.y) * width + x) as usize * 4;
                     let target = &mut strip.data_mut()[dst..dst + (right - x) as usize * 4];
                     let target = target.as_chunks_mut::<4>().0;
-                    if let (Some(columns), Some(cut)) = (&columns, raster.stretch) {
-                        let line = &texels[at(sy, h, raster.pixels.height(), cut) * sw as usize..];
-                        target
-                            .iter_mut()
-                            .zip(columns)
-                            .for_each(|(t, &i)| *t = line[i]);
-                    } else {
-                        let src = sy as usize * sw as usize + sx as usize;
-                        target.copy_from_slice(&texels[src..][..target.len()]);
+                    let line = raster
+                        .stretch
+                        .map(|cut| &texels[at(sy, h, raster.pixels.height(), cut) * sw as usize..]);
+                    let skip = hole(row, x, right);
+                    #[cfg(test)]
+                    DEAD_PX.set(DEAD_PX.get() + skip.len());
+                    for span in [0..skip.start, skip.end..target.len()] {
+                        let src = sy as usize * sw as usize + sx as usize + span.start;
+                        let target = &mut target[span.clone()];
+                        if let (Some(columns), Some(line)) = (&columns, line) {
+                            let columns = &columns[span];
+                            target
+                                .iter_mut()
+                                .zip(columns)
+                                .for_each(|(t, &i)| *t = line[i]);
+                        } else {
+                            target.copy_from_slice(&texels[src..][..target.len()]);
+                        }
                     }
                 }
                 painted = true;
@@ -4437,7 +4522,22 @@ fn paint_items_on(
                     // too, its first row paints alone and is copied down.
                     let row_at = |k: u32| ((clip.y + k) * width + clip.x) as usize * 4;
                     let (first, len) = (row_at(0), clip.w as usize * 4);
-                    let same = |k: u32| bytes[row_at(k)..][..len] == bytes[first..first + len];
+                    // B0610: up to the fill that stores `dead` (not cleared), rows crossing the
+                    // same part of it compare beside it, as that fill overwrites it.
+                    let part = |k: u32| match index <= dead_fill {
+                        true => hole(clip.y + k, clip.x, clip.x + clip.w),
+                        false => 0..0,
+                    };
+                    let same = |k: u32| {
+                        let (row, top) = (&bytes[row_at(k)..][..len], &bytes[first..][..len]);
+                        let p = part(0);
+                        let (a, b) = if part(k) == p {
+                            (p.start * 4, p.end * 4)
+                        } else {
+                            (0, 0)
+                        };
+                        row[..a] == top[..a] && row[b..] == top[b..]
+                    };
                     let rows = tall && clear && (y, h) == (clip.y, clip.h) && (1..h).all(same);
                     #[cfg(test)]
                     let rows = rows && B0584_OFF.get() & 2 == 0;
@@ -13170,6 +13270,133 @@ mod tests {
                 }
             }
         }
+    }
+    /// B0610: the clear and the first-paint copy skip the px a later opaque fill stores, with the
+    /// pixels painted without the skip (`B0610_OFF` 1) over garbage, so a missed clear or copy
+    /// shows: a stretched shadow, a translucent fill over it, the opaque body (radii 0 to a pill, a
+    /// 1.5 px border, a clip cutting it), an arc and a translucent veil on top (B0584's row copy
+    /// sees the arc's rows); 4 scales × 4 offsets × full, corner, band, strip, a tall piece across
+    /// the arc and 24 small damages × Rgba and Bgra, a layer flatten, a shifted scroll plane.
+    #[test]
+    fn a_write_under_a_later_opaque_fill_is_skipped_with_the_pixels_from_before() {
+        let item = |primitive, clip| Item {
+            id: String::new(),
+            primitive,
+            clip,
+            raster: None,
+            image: None,
+        };
+        let frame = Some(([90, 90, 110, 255], 1.5));
+        let cut = Some(Rect::new(30.5, 4., 70.2, 70.));
+        // The last: the body and the arc in a shifted scroll plane.
+        let cases = [
+            (0., None, None, false),
+            (4., None, None, false),
+            (12., frame, None, false),
+            (24., None, cut, false),
+            (9999., None, None, false),
+            (12., frame, cut, false),
+            (12., None, None, true),
+        ];
+        let mut pieces = vec![
+            Rect::new(0., 0., 40., 30.),
+            Rect::new(0., 40., 150., 20.),
+            Rect::new(120., 0., 30., 100.),
+            Rect::new(60., 20., 6., 30.),
+        ];
+        pieces.extend((0..24).map(|i| {
+            let (x, y) = (((i * 17 + 3) % 140) as f32, ((i * 11 + 1) % 90) as f32);
+            Rect::new(x, y, 1. + (i % 23) as f32, 1. + (i % 19) as f32)
+        }));
+        let under = Primitive::rounded(Rect::new(1.3, 2.4, 146.1, 95.2), 6., [10, 200, 90, 120]);
+        let arc = Primitive::Arc {
+            rect: Rect::new(40.2, 25.6, 50., 40.),
+            start_angle: 30.,
+            sweep_angle: 270.,
+            stroke_width: 3.,
+            color: [250, 220, 30, 200],
+            round_caps: true,
+        };
+        let veil = Primitive::rounded(Rect::new(20.3, 15.2, 100.5, 70.4), 4., [200, 200, 255, 60]);
+        let (mut skipped, mut flat_skipped) = (0, 0);
+        for scale in [1_f32, 1.25, 1.5, 2.] {
+            let mut cache = TreeCache::default();
+            cache
+                .prepare(&island_shadow(130., 90., false), scale)
+                .unwrap();
+            let shadow = cache.frame.as_ref().unwrap().items[0].clone();
+            assert!(shadow.raster.as_ref().unwrap().stretch.is_some());
+            let (w, h) = ((150. * scale) as u32, (100. * scale) as u32);
+            let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+            let damages: Vec<_> = std::iter::once(Damage::full(w, h))
+                .chain(pieces.iter().map(|p| p.pixels(scale, w, h)))
+                .collect();
+            let draw = |items: &[Item], at, format, shifts: &[Shift], d, off| {
+                let mut bytes = back.clone();
+                let target = ShmTarget {
+                    bytes: &mut bytes,
+                    width: w,
+                    height: h,
+                    scale,
+                    format,
+                };
+                B0610_OFF.set(off);
+                paint_items(items, at, target, d, &mut RepairScratch::default(), shifts).unwrap();
+                B0610_OFF.set(0);
+                bytes
+            };
+            let plane = [(2..4, Rect::new(5., 8., 140., 80.), (0.25, -7.5))];
+            for (radius, border, clip, shifted) in cases {
+                let shifts: &[Shift] = if shifted { &plane } else { &[] };
+                let rect = Rect::new(9.6, 10.3, 120.4, 80.7);
+                let (fill, radial) = ([40, 70, 100, 255], None);
+                let body = Primitive::Rounded {
+                    rect,
+                    radius,
+                    fill,
+                    border,
+                    radial,
+                };
+                let items = [
+                    shadow.clone(),
+                    item(under.clone(), None),
+                    item(body, clip),
+                    item(arc.clone(), None),
+                    item(veil.clone(), None),
+                ];
+                for at in [(0., 0.), (0.5, -0.25), (-2.25, 1.125), (0.3333, -0.6667)] {
+                    for format in [PixelFormat::Rgba, PixelFormat::Bgra] {
+                        let case = format!("s{scale} r{radius} {border:?} {clip:?} {at:?}");
+                        let case = format!("{case} shifted {shifted} {format:?}");
+                        for &d in &damages {
+                            let old = draw(&items, at, format, shifts, d, 1);
+                            let before = DEAD_PX.get();
+                            let new = draw(&items, at, format, shifts, d, 0);
+                            skipped += DEAD_PX.get() - before;
+                            assert!(old == new, "{case} {d:?}: not the pixels from before");
+                        }
+                        let flat = |off| {
+                            let scratch = &mut RepairScratch::default();
+                            B0610_OFF.set(off);
+                            let layer = flatten_layer(&items, at, (w, h), scale, format, scratch);
+                            B0610_OFF.set(0);
+                            layer.unwrap()
+                        };
+                        let (old, before) = (flat(1), DEAD_PX.get());
+                        let new = flat(0);
+                        flat_skipped += DEAD_PX.get() - before;
+                        assert!(
+                            old.data() == new.data(),
+                            "{case}: not the layer from before"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            skipped > 0 && flat_skipped > 0,
+            "skipped {skipped}, in layers {flat_skipped}"
+        );
     }
     #[test]
     fn a_stretched_raster_damages_its_drawn_extent() {
