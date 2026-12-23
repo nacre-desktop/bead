@@ -27,6 +27,7 @@ change (initial commit, dismiss layer, keyboard interactivity): 3 before the fir
    corner/stretch/corner nine-patch or, when shorter than the template, rendered at its own extent,
    from a template cached per (radius, blur, scale, short axis); the filter region is the SVG itself (`filterUnits=userSpaceOnUse`; a bbox-relative 100 % would clip the blur to the rect).
    Thin shadows stay within 2/255 of the exact Gaussian (test `thin_shadows_stretch_the_narrow_...`).
+   B0597: the nine-patch is texel copies (each distinct template row gathered once through B0428's `stretch_index`, repeated rows copied) instead of nine tiny-skia `draw_pixmap`s, byte-identical (test `shadow_nine_patch_copies_are_the_nine_draw_pixmaps`); bar-with-panels at 1.5x, cycles a frame: status-grow 19.8 -> 8.9 M (-55 %), status-shrink -48 %, status-close -37 %, status-open -34 %, side-left-open -13 %.
 2. Pending a desktop gate (branch `claude/b0270-gl-transport`, not landed): the EGL display, context
    and femtovg canvas (compiled shaders) are per panel, so a non-retained panel (every Nacre
    dashboard/popout) pays `eglInitialize` + context + shader compile + re-upload on its second frame
