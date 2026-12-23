@@ -528,7 +528,9 @@ impl Layout {
             }
         }
     }
-    /// Atomic replace in a private directory.
+    /// Atomic replace in a private directory. B0590: the write and rename run here (a few ms);
+    /// the fsync runs after them on a background thread, because a save runs on the main loop and
+    /// an fsync there waited behind disk writeback (90-830 ms).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let parent = path
@@ -554,11 +556,50 @@ impl Layout {
                 .mode(0o600)
                 .open(&temp)?;
             file.write_all(text.as_bytes())?;
-            file.sync_all()?;
         }
         std::fs::rename(&temp, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&temp);
-        })
+        })?;
+        sync_later(path);
+        Ok(())
+    }
+}
+
+/// Paths saved but not yet fsynced, and whether a sync thread is draining them.
+static SYNCS: std::sync::Mutex<(bool, Vec<std::path::PathBuf>)> =
+    std::sync::Mutex::new((false, Vec::new()));
+/// B0590: fsync a renamed store and its directory off the caller's thread. One thread drains
+/// the paths; a path saved again while it syncs is queued again, so its last write is synced.
+fn sync_later(path: &Path) {
+    let lock = || {
+        SYNCS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let mut syncs = lock();
+    if !syncs.1.iter().any(|p| p == path) {
+        syncs.1.push(path.to_owned());
+    }
+    if std::mem::replace(&mut syncs.0, true) {
+        return;
+    }
+    drop(syncs);
+    let drain = move || loop {
+        let path = {
+            let mut syncs = lock();
+            let path = syncs.1.pop();
+            syncs.0 = path.is_some();
+            path
+        };
+        let Some(path) = path else { return };
+        let _ = std::fs::File::open(&path).and_then(|f| f.sync_all());
+        let _ = path
+            .parent()
+            .map(|d| std::fs::File::open(d).and_then(|d| d.sync_all()));
+    };
+    let thread = std::thread::Builder::new().name("bead-store-sync".into());
+    if thread.spawn(drain).is_err() {
+        lock().0 = false;
     }
 }
 
@@ -1067,6 +1108,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// B0590: a save returns before its fsync; the sync thread drains every saved path.
+    #[test]
+    fn saves_are_synced_off_the_caller_and_the_sync_thread_drains() {
+        let dir = temp("sync-later");
+        let (a, b) = (dir.join("a/pearls.json"), dir.join("b/pearls.json"));
+        let mut layout = Layout::default();
+        layout.extra.insert("n".into(), serde_json::json!(1));
+        for path in [&a, &b, &a] {
+            layout.save(path).unwrap();
+        }
+        let idle = || {
+            let syncs = SYNCS.lock().unwrap();
+            !syncs.0 && syncs.1.is_empty()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !idle() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(idle(), "the sync thread stops once every path is synced");
+        assert_eq!(Layout::load(&a), layout);
+        assert_eq!(Layout::load(&b), layout);
     }
 
     #[test]
