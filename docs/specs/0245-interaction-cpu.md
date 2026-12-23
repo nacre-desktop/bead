@@ -337,6 +337,8 @@ B0579: the focused input is read borrowed, so `Session::surrounding_text` makes 
 
 B0579: pointer motion over a bar copies no output data on the main thread: the output's info (up to 5 allocations: make, model, modes, name, description) is read only when the pointer enters a panel-preparing region, and the active input output's name only when the pointer changes output (up to 7 allocations per motion event before).
 
+B0586: a hover that stages nothing, with no other source call since the worker's last mirror read, shares that mirror (an `Arc` clone) while the state revision, the resource and restore counts, the retained bytes and the six flags are unchanged and no deadline, drag visual or resource line is live, because a source with a revision derives its regions, scroll regions and focused text only from committed nodes and stores (which move the revision), editors (which a hover never touches) and fields fixed at construction: 0 allocations per such packet instead of the mirror and a copy of every input region (1 to 3 each), scroll region and focused text (5 for the test's one-region view).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no

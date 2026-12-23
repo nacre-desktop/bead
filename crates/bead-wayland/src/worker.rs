@@ -56,46 +56,72 @@ impl Mirror {
     /// B0562: the summary and the resource line are built only when a diagnostic reads them.
     /// B0571: the tree only while an assistive client is active; the first read after it turns
     /// on builds it although the revision is unchanged.
+    /// B0586: `hover` is a hover that staged nothing, the only source call since `last` was read.
+    /// While the revision, counts and flags hold and no deadline, drag or resource line is live,
+    /// `last` is shared: such a hover moves no region, scroll region or focused text (spec 0245).
     fn read(
         source: &dyn SceneSource,
         cache: &bead_render::tree::TreeCache,
         stack_bytes: usize,
         (resource_jobs, restores): (u64, u64),
         (read_summary, read_resources): (bool, bool),
-        animation_frame: bool,
+        (animation_frame, hover): (bool, bool),
         last: &mut Arc<Self>,
     ) -> Arc<Self> {
         let _profile = bead_core::profile::Span::new("mirror");
         let _phase = bead_core::profile::Phase::new("mirror");
         let wakeup_at = source.wakeup_at();
         let revision = source.state_revision();
+        let active = crate::accessibility::active();
+        let retained_bytes = source.warm_retained_bytes().and_then(|bytes| {
+            bytes
+                .checked_add(stack_bytes)?
+                .checked_add(cache.retained_bytes())?
+                .checked_add(4096)
+        });
+        let drag_visuals = source.drag_visuals();
+        let (dormant_ready, focused_dismiss) = (source.dormant_ready(), source.focused_dismiss());
+        let (focused_cancel, tracks_origin) = (source.focused_cancel(), source.tracks_origin());
+        let (outside_dismiss, sensitive) = (source.outside_dismiss(), source.sensitive_input());
+        if hover
+            && revision.is_some()
+            && revision == last.revision
+            && wakeup_at.is_none()
+            && last.wakeup_at.is_none()
+            && drag_visuals.is_empty()
+            && last.drag_visuals.is_empty()
+            && !read_resources
+            && active == last.tree.is_some()
+            && (resource_jobs, restores) == (last.resource_jobs, last.restores)
+            && retained_bytes == last.retained_bytes
+            && (dormant_ready, focused_dismiss) == (last.dormant_ready, last.focused_dismiss)
+            && (focused_cancel, tracks_origin) == (last.focused_cancel, last.tracks_origin)
+            && (outside_dismiss, sensitive) == (last.outside_dismiss, last.sensitive)
+        {
+            return last.clone();
+        }
         // A kept copy keeps its own revision, so the frame that ends the animation reads anew.
         let same = (revision.is_some() && revision == last.revision)
             || (animation_frame && wakeup_at.is_some());
         let revision = if same { last.revision } else { revision };
         *last = Arc::new(Self {
-            dormant_ready: source.dormant_ready(),
+            dormant_ready,
             resource_jobs,
             restores,
-            retained_bytes: source.warm_retained_bytes().and_then(|bytes| {
-                bytes
-                    .checked_add(stack_bytes)?
-                    .checked_add(cache.retained_bytes())?
-                    .checked_add(4096)
-            }),
+            retained_bytes,
             wakeup_at,
-            drag_visuals: source.drag_visuals(),
-            focused_dismiss: source.focused_dismiss(),
-            focused_cancel: source.focused_cancel(),
-            tracks_origin: source.tracks_origin(),
-            outside_dismiss: source.outside_dismiss(),
+            drag_visuals,
+            focused_dismiss,
+            focused_cancel,
+            tracks_origin,
+            outside_dismiss,
             scroll_regions: source.scroll_regions(),
             scroll_steps: source.scroll_step_regions(),
             viewports: source.scroll_viewports(),
             regions: source.input_regions(),
             surrounding: source.surrounding_text(),
-            sensitive: source.sensitive_input(),
-            tree: if !crate::accessibility::active() {
+            sensitive,
+            tree: if !active {
                 None
             } else if same && last.tree.is_some() {
                 last.tree.clone()
@@ -968,6 +994,8 @@ impl SceneSource for Source {
                 let mut needs_trim = false;
                 let mut accepted_resource_revision = None;
                 let mut mirrored = Arc::new(Mirror::default());
+                // B0586: whether the last source call read `mirrored` (a no-op hover may share it).
+                let mut read_last = false;
                 // Stretches (30 s at 25%) and the steady idle tick (10 min at 1%).
                 let mut busy = [BusyWindow::new(30, 25.), BusyWindow::new(600, 1.)];
                 let mut absorbed = Absorbed::default();
@@ -996,6 +1024,7 @@ impl SceneSource for Source {
                             job => enqueue_pending(&mut queue, job, &pending, &mut absorbed),
                         }
                     }
+                    let mut fresh = std::mem::take(&mut read_last);
                     let job = if let Some(job) = queue.pop_front() {
                         job
                     } else if let Some(wait) = quiet(needs_trim, idle, source.as_ref(), &cache) {
@@ -1016,11 +1045,15 @@ impl SceneSource for Source {
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     } else {
-                        match next_job(&receiver, &cache, &mut || source.images_pending(false)) {
+                        match next_job(&receiver, &cache, &mut || {
+                            fresh = false;
+                            source.images_pending(false)
+                        }) {
                             Ok(job) => job,
                             Err(_) => break,
                         }
                     };
+                    let hover = fresh && matches!(&job, Job::Stage(UiEvent::Hover { .. }, _));
                     running = Some((
                         std::time::Instant::now(),
                         bead_core::profile::thread_cpu_ns(),
@@ -1165,13 +1198,14 @@ impl SceneSource for Source {
                                             stack_bytes,
                                             (resource_jobs, restores),
                                             diagnostics,
-                                            animation_frame,
+                                            (animation_frame, hover),
                                             &mut mirrored,
                                         )),
                                         error: None,
                                         reload,
                                         wallpaper_palette,
                                     })));
+                                    read_last = true;
                                     continue;
                                 }
                                 Err(error) if resume => {
@@ -1225,7 +1259,7 @@ impl SceneSource for Source {
                                         stack_bytes,
                                         (resource_jobs, restores),
                                         diagnostics,
-                                        animation_frame,
+                                        (animation_frame, false),
                                         &mut mirrored,
                                     )),
                                     error: None,
@@ -1397,13 +1431,14 @@ impl SceneSource for Source {
                                                         stack_bytes,
                                                         (resource_jobs, restores),
                                                         diagnostics,
-                                                        animation_frame,
+                                                        (animation_frame, false),
                                                         &mut mirrored,
                                                     )),
                                                     error: fault,
                                                     reload,
                                                     wallpaper_palette: wallpaper_palette.clone(),
                                                 })));
+                                                read_last = true;
                                             }
                                             Err(error) => {
                                                 let mut overlay = source.error_scene(error.clone());
@@ -1420,7 +1455,7 @@ impl SceneSource for Source {
                                                             stack_bytes,
                                                             (resource_jobs, restores),
                                                             diagnostics,
-                                                            animation_frame,
+                                                            (animation_frame, false),
                                                             &mut mirrored,
                                                         )),
                                                         error: Some(error),
@@ -1697,8 +1732,36 @@ impl SceneSource for Source {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    // B0586: this test binary's allocator counts each thread's allocations, as bead-ui's (B0579).
+    use std::alloc::{GlobalAlloc, Layout, System};
+    thread_local! {
+        static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    struct Counting;
+    // SAFETY: every call goes to the system allocator unchanged; this only counts them.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+    /// What `f` returns, and the allocations and reallocations it made on this thread.
+    pub(crate) fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = ALLOCATIONS.get();
+        let value = f();
+        (value, ALLOCATIONS.get() - before)
+    }
     #[test]
     fn busy_window_prints_only_hot_windows_with_top_three_by_cpu() {
         let t0 = std::time::Instant::now();
@@ -2575,7 +2638,7 @@ mod tests {
         let cache = bead_render::tree::TreeCache::default();
         let mut last = Arc::new(Mirror::default());
         let read = |wanted, last: &mut Arc<Mirror>| {
-            Mirror::read(&source, &cache, 0, (0, 0), wanted, false, last)
+            Mirror::read(&source, &cache, 0, (0, 0), wanted, (false, false), last)
         };
         let quiet = read((false, false), &mut last);
         assert_eq!(builds.load(Ordering::SeqCst), 0, "no diagnostic, no build");
@@ -2771,6 +2834,193 @@ mod tests {
             assert!(Arc::ptr_eq(&settled.summary, &after.summary));
             assert_eq!(reads.load(Ordering::SeqCst), 2);
         }
+    }
+    /// B0586: a mirrored view whose state (revision, deadline, drag, a flag) a test sets.
+    #[derive(Default)]
+    struct Still {
+        revision: Arc<std::sync::atomic::AtomicU64>,
+        deadline: std::cell::Cell<bool>,
+        drag: std::cell::Cell<bool>,
+        cancel: std::cell::Cell<bool>,
+    }
+    impl SceneSource for Still {
+        fn watch(
+            &mut self,
+            _: Box<dyn Fn(Result<(), String>) + Send>,
+        ) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn stage(&mut self, _: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
+            Ok(None)
+        }
+        fn validate(&self) -> Result<(), Box<dyn Error>> {
+            Ok(())
+        }
+        fn state_summary(&self) -> String {
+            String::new()
+        }
+        fn state_revision(&self) -> Option<u64> {
+            Some(self.revision.load(Ordering::SeqCst))
+        }
+        fn wakeup_at(&self) -> Option<std::time::Instant> {
+            self.deadline.get().then(std::time::Instant::now)
+        }
+        fn drag_visuals(&self) -> Vec<crate::DragVisual> {
+            if !self.drag.get() {
+                return Vec::new();
+            }
+            vec![crate::DragVisual {
+                id: "thumb".into(),
+                grab: bead_render::Rect::new(0., 0., 4., 4.),
+                travel: (0., 10.),
+                pointer: (0., 4.),
+                fill: None,
+                local_feedback: false,
+                release_serial: 0,
+            }]
+        }
+        fn focused_cancel(&self) -> bool {
+            self.cancel.get()
+        }
+        fn input_regions(&self) -> Vec<InputRegion> {
+            vec![InputRegion {
+                include_in_bounds: true,
+                hit_polygon: None,
+                id: "button".into(),
+                rect: bead_render::Rect::new(0., 0., 16., 16.),
+                clip: None,
+                cursor: "pointer",
+                edge_hover: false,
+                dismiss: false,
+                prepare_panel: true,
+                prepare_view: Some("calendar".into()),
+                prepare_center: None,
+            }]
+        }
+        fn surrounding_text(&self) -> Option<(String, i32, i32)> {
+            Some(("text".into(), 4, 4))
+        }
+        fn commit(&mut self) -> bool {
+            true
+        }
+        fn error_scene(&mut self, _: String) -> Scene {
+            scene()
+        }
+    }
+    /// B0586: a no-op hover's read shares the last mirror and allocates nothing (a fresh read of
+    /// this view allocates its region, id, view and text); a new revision, a live deadline or
+    /// drag, a changed flag or count, a resource line or a read for another job reads anew.
+    #[test]
+    fn b0586_a_no_op_hover_shares_the_last_mirror_while_nothing_it_holds_may_change() {
+        let source = Still::default();
+        let cache = bead_render::tree::TreeCache::default();
+        let mut last = Arc::new(Mirror::default());
+        let mut read = |hover: bool, jobs: (u64, u64), resources: bool| {
+            let wanted = (false, resources);
+            Mirror::read(&source, &cache, 0, jobs, wanted, (false, hover), &mut last)
+        };
+        // Whether a hover's read after `change` shared the read before it, and its allocations.
+        // B0571's test turns accessibility on for a moment, which reads anew: try that pair again.
+        let mut shares = |change: &dyn Fn(bool), counts: (u64, u64), resources: bool| {
+            (0..20)
+                .find_map(|_| {
+                    let quiet = !crate::accessibility::active();
+                    let before = read(false, (0, 0), false);
+                    change(true);
+                    let (after, made) = allocations(|| read(true, counts, resources));
+                    change(false);
+                    let shared = Arc::ptr_eq(&before, &after);
+                    (quiet && !crate::accessibility::active()).then_some((shared, made))
+                })
+                .expect("accessibility turned off again")
+        };
+        let none = |_: bool| {};
+        assert_eq!(
+            shares(&none, (0, 0), false),
+            (true, 0),
+            "shared, without an allocation"
+        );
+        let changes: [&dyn Fn(bool); 4] = [
+            &|on| source.revision.store(u64::from(on), Ordering::SeqCst),
+            &|on| source.deadline.set(on),
+            &|on| source.drag.set(on),
+            &|on| source.cancel.set(on),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            assert!(!shares(change, (0, 0), false).0, "change {n} reads anew");
+        }
+        assert!(!shares(&none, (1, 0), false).0, "a resource job reads anew");
+        assert!(!shares(&none, (0, 1), false).0, "a restore reads anew");
+        assert!(!shares(&none, (0, 0), true).0, "a resource line reads anew");
+        let (plain, made) = allocations(|| read(false, (0, 0), false));
+        assert_eq!(
+            (plain.regions.len(), made),
+            (1, 5),
+            "the mirror, region, id, view and text"
+        );
+        let again = read(false, (0, 0), false);
+        assert!(!Arc::ptr_eq(&plain, &again), "only a hover shares");
+    }
+    /// B0586: only a hover whose stage was the sole source call since the last read shares that
+    /// read; a job in between (a viewport) or a new revision reads anew.
+    #[test]
+    fn b0586_a_hover_shares_a_mirror_only_right_after_its_read() {
+        let revision = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let shared_revision = revision.clone();
+        let mut source = Source::new(
+            Box::new(move || {
+                Ok(Box::new(Still {
+                    revision: shared_revision,
+                    ..Default::default()
+                }))
+            }),
+            scene(),
+        );
+        source.diagnostics = (false, false);
+        let (sender, receiver) = mpsc::channel();
+        source.services(Box::new(move |event| {
+            let _ = sender.send(event);
+        }));
+        let settle = |source: &mut Source, event: UiEvent| {
+            source.stage(event).unwrap();
+            let event = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            let UiEvent::Worker(packet) = &event else {
+                panic!("worker packet expected")
+            };
+            assert!(packet.is_settled());
+            let mirror = packet.mirror.clone().unwrap();
+            assert!(source.stage(event).unwrap().is_none());
+            mirror
+        };
+        let pair = |source: &mut Source, first: UiEvent, between: &dyn Fn(&mut Source)| {
+            let first = settle(source, first);
+            between(source);
+            Arc::ptr_eq(&first, &settle(source, UiEvent::Hover { x: 2., y: 1. }))
+        };
+        let hover = || UiEvent::Hover { x: 1., y: 1. };
+        let quiet = || !crate::accessibility::active();
+        // B0571's test turns accessibility on for a moment, which reads anew: try again.
+        assert!(
+            (0..20).any(|_| quiet() && pair(&mut source, hover(), &|_| {}) && quiet()),
+            "a no-op hover right after a read shares it"
+        );
+        let click = || UiEvent::Click { x: 1., y: 1. };
+        assert!(
+            (0..20).any(|_| quiet() && pair(&mut source, click(), &|_| {}) && quiet()),
+            "a click that staged nothing was read too"
+        );
+        let viewport = |source: &mut Source| assert!(source.viewport(8, 8));
+        assert!(
+            !pair(&mut source, hover(), &viewport),
+            "a job in between reads anew"
+        );
+        let next = |_: &mut Source| {
+            revision.fetch_add(1, Ordering::SeqCst);
+        };
+        assert!(
+            !pair(&mut source, hover(), &next),
+            "a new revision reads anew"
+        );
     }
     #[test]
     fn accepted_packets_accept_the_ready_candidate_without_resending_it() {
