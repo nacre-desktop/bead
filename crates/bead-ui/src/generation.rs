@@ -979,12 +979,15 @@ impl Generation {
                             reads.insert(name.to_owned());
                         }
                     } else {
-                        self.script.store_reads(name, stores, |id| {
+                        let known = self.script.store_reads(name, stores, |id| {
                             self.rebuilt.set(self.rebuilt.get() || id == "bead.hovered");
                             if !reads.contains(id) {
                                 reads.insert(id.to_owned());
                             }
                         });
+                        // B0583: unknown reads may be any store's, the hover and press included.
+                        self.view_reads_overflow
+                            .set(self.view_reads_overflow.get() || !known);
                     }
                     // A host can reconcile its schema during a generation's life.
                     // On overflow use ordinary staging instead of growing this cache.

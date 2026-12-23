@@ -1705,6 +1705,12 @@ mod press_tests {
           on_activate=ui.action('same')},
          ui.Button{id='lit',text='Lit',height=30,fill='surface',hover_fill='onSurface',
           color='onSurface',on_activate=ui.action('same')}}";
+    /// B0583: a label whose computed text reads the hover and the press, by an unstyled button.
+    const WHO: &str = "local ui=require('bead.ui')
+        return ui.Column{id='p',width=200,height=120,ui.Text{text='Plain',height=30},
+         ui.Button{id='a',text='A',height=30,fill='surface',color='onSurface',
+          on_activate=ui.action('same')},
+         ui.Text{id='who',text=ui.bind('who'),width=120,height=30}}";
     fn counter(count: u32, main: &str) -> (crate::tests::Fixture, Session) {
         let fixture = crate::tests::Fixture::new();
         fs::create_dir_all(fixture.0.join("ui")).unwrap();
@@ -1713,7 +1719,9 @@ mod press_tests {
         let behavior = format!(
             "return {{stores={{count={count}}},
              actions={{same=function(s) s.count=s.count end,bump=function(s) s.count+=1 end}},
-             computed={{shown=function(s) return 'Count '..s.count end}}}}"
+             computed={{shown=function(s) return 'Count '..s.count end,
+              who=function(s)
+               return (s['bead.pressed'] and 'down ' or 'up ')..s['bead.hovered'] end}}}}"
         );
         fs::write(fixture.0.join("ui/behavior.luau"), behavior).unwrap();
         fs::write(fixture.0.join("ui/main.luau"), main).unwrap();
@@ -1826,5 +1834,33 @@ mod press_tests {
         assert!(s.click(x, y).unwrap().is_none(), "hovered press");
         assert_eq!(s.stores.get("bead.pressed"), Some(&Value::Bool(true)));
         assert!(s.release().unwrap().is_none(), "hovered release");
+    }
+    #[test]
+    fn a_hover_or_press_read_by_an_untracked_computed_value_still_paints() {
+        // B0583: a computed value too big for its cache keeps no reads. This budget makes every
+        // one that big, so the label's reads of the hover and the press are unknown.
+        crate::script::COMPUTED_BUDGET.set(1);
+        let (_fixture, mut s) = counter(0, WHO);
+        crate::script::COMPUTED_BUDGET.set(8 * bead_core::cache::MIB);
+        let shows = |scene: &Scene, label: &str| {
+            scene
+                .primitives
+                .iter()
+                .any(|p| matches!(p, Primitive::Text { text, .. } if text == label))
+        };
+        let (x, y) = center(&s, "a");
+        let scene = s.hover(x, y).unwrap().expect("the label shows the hover");
+        assert!(shows(&scene, "up p.a"));
+        s.commit(scene);
+        let (x, y) = plain(&s);
+        let scene = s.click(x, y).unwrap().expect("the label shows the press");
+        assert!(shows(&scene, "down p.a"));
+        s.commit(scene);
+        let scene = s.release().unwrap().expect("the label shows the release");
+        assert!(shows(&scene, "up p.a"));
+        s.commit(scene);
+        // A press that moves only `bead.pressed` (B0578) still paints the label.
+        let scene = s.click(x, y).unwrap().expect("the second press");
+        assert!(shows(&scene, "down p.a"));
     }
 }

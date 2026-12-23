@@ -299,6 +299,10 @@ impl Script {
         )
         .map_err(|e| lua_error(path, e))?;
         bead_core::profile::mark("vm_ready");
+        #[cfg(test)]
+        let budget = COMPUTED_BUDGET.get();
+        #[cfg(not(test))]
+        let budget = 8 * bead_core::cache::MIB;
         Ok(Self {
             source: bytes.to_vec(),
             lua,
@@ -313,10 +317,7 @@ impl Script {
             builtin_randomseed,
             action_taint: tainted,
             action_vm: RefCell::new(None),
-            cache: RefCell::new(bead_core::cache::Lru::new(
-                "computed-values",
-                8 * bead_core::cache::MIB,
-            )),
+            cache: RefCell::new(bead_core::cache::Lru::new("computed-values", budget)),
         })
     }
     pub fn begin(&self) {
@@ -596,14 +597,23 @@ impl Script {
         }
         Ok(())
     }
-    /// Visit the stores `name` reads: itself, or the inputs of its cached computed value.
-    pub(super) fn store_reads(&self, name: &str, stores: &Stores, mut read: impl FnMut(&str)) {
+    /// Visit the stores `name` reads: itself, or the inputs of its cached computed value. False
+    /// when they are unknown: a computed value too big for its cache keeps no reads (B0583).
+    pub(super) fn store_reads(
+        &self,
+        name: &str,
+        stores: &Stores,
+        mut read: impl FnMut(&str),
+    ) -> bool {
         if stores.get(name).is_some() {
-            return read(name);
+            read(name);
+            return true;
         }
         if let Some(cached) = self.cache.borrow().get(name) {
             cached.reads.keys().for_each(|id| read(id));
+            return true;
         }
+        false
     }
     pub fn resolve(&self, name: &str, stores: &Stores) -> Result<Value, Diagnostic> {
         if let Some(value) = stores.get(name) {
@@ -734,6 +744,8 @@ fn evaluate(
 thread_local! {
     static COMPUTED_SLOW: Cell<usize> = const { Cell::new(0) };
     static ACTION_DECODES: Cell<usize> = const { Cell::new(0) };
+    /// The computed-value cache budget of scripts this thread loads (B0583).
+    pub(super) static COMPUTED_BUDGET: Cell<usize> = const { Cell::new(8 * bead_core::cache::MIB) };
 }
 fn lua_error(path: &Path, error: mlua::Error) -> Diagnostic {
     let message = error.to_string();
