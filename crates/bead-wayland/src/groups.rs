@@ -392,22 +392,32 @@ pub(crate) fn goes_with_output(panel: &PanelState, on_output: bool) -> bool {
 const LIFT_POLL: Duration = Duration::from_millis(8);
 const LIFT_GIVE_UP: Duration = Duration::from_secs(2);
 /// B0521: when the layer a detach left behind goes: `None` now, else look again after that long.
-/// Slide: once its close motion (`close`) has run. Lift: `settle` after the window's first
-/// presented frame, never before it; at once when the window is gone or never shows.
+/// Slide: once its close motion has unmapped it (`closed`; B0589: its window shows only then),
+/// at the latest after `close`. Lift: `settle` after the window's first presented frame, never
+/// before it; at once when the window is gone or never shows.
 /// `presented`: `None` no window, `Some(None)` not presented yet, else how long ago it first was.
 pub(crate) fn retire_after(
     style: FormStyle,
     close: Duration,
     presented: Option<Option<Duration>>,
+    closed: bool,
     waited: Duration,
 ) -> Option<Duration> {
     let left = |total: Duration, spent: Duration| total.checked_sub(spent).filter(|d| !d.is_zero());
     match (style, presented) {
-        (FormStyle::Slide, _) => left(close, waited),
+        (FormStyle::Slide, _) if closed => None,
+        (FormStyle::Slide, _) => left(close, waited).map(|d| d.min(LIFT_POLL)),
         (FormStyle::Lift { .. }, None) => None,
         (FormStyle::Lift { .. }, Some(None)) => (waited < LIFT_GIVE_UP).then_some(LIFT_POLL),
         (FormStyle::Lift { settle }, Some(Some(ago))) => left(settle, ago),
     }
+}
+/// B0589: a Slide's layer still closing over its app's window (a Lift's pinned layer is open):
+/// the window shows nothing until that layer has gone.
+pub(crate) fn closes_over(layer: &PanelState, app: Option<&str>) -> bool {
+    let retiring = layer.pearl.is_some_and(|info| info.kind == Kind::Retiring);
+    let of = layer.spec.as_ref().and_then(|spec| spec.app.as_deref());
+    retiring && !layer.target && app.is_some() && of == app
 }
 /// B0521: a Super-drag of a docked group ends in its window form when it is released away from
 /// an edge; released at its own edge (or another output's) it docks back.
@@ -998,7 +1008,7 @@ mod tests {
         /// The retire timer: the layer a detach left behind goes when `retire_after` says so.
         fn retire(&mut self, style: FormStyle, presented: Option<Duration>, waited: Duration) {
             let window = self.slots.iter().any(|g| g.panel.windowed());
-            if retire_after(style, CLOSE, window.then_some(presented), waited).is_none() {
+            if retire_after(style, CLOSE, window.then_some(presented), false, waited).is_none() {
                 self.slots.retain(|g| g.panel.grouped());
             }
         }
@@ -2114,7 +2124,7 @@ mod tests {
         assert!(desk.retiring().is_some());
         // Presented: the settle delay counts from that frame.
         assert_eq!(
-            retire_after(LIFT, CLOSE, Some(Some(ms(0))), ms(900)),
+            retire_after(LIFT, CLOSE, Some(Some(ms(0))), false, ms(900)),
             Some(ms(150))
         );
         desk.retire(LIFT, Some(ms(149)), ms(1049));
@@ -2123,8 +2133,8 @@ mod tests {
         assert!(desk.retiring().is_none(), "gone at once");
         assert_eq!(desk.form_of("control"), Some("window"));
         // A window that went away, or never shows, does not keep the layer.
-        assert_eq!(retire_after(LIFT, CLOSE, None, ms(1)), None);
-        assert_eq!(retire_after(LIFT, CLOSE, Some(None), ms(2000)), None);
+        assert_eq!(retire_after(LIFT, CLOSE, None, false, ms(1)), None);
+        assert_eq!(retire_after(LIFT, CLOSE, Some(None), false, ms(2000)), None);
     }
 
     #[test]
@@ -2143,6 +2153,35 @@ mod tests {
         assert!(desk.retiring().is_some(), "until the motion has run");
         desk.retire(FormStyle::Slide, None, CLOSE);
         assert!(desk.retiring().is_none());
+    }
+
+    #[test]
+    fn a_slide_window_shows_only_once_its_closing_layer_has_gone() {
+        let mut desk = Desk::new();
+        desk.open("control");
+        desk.commit("control");
+        desk.form("window", "control", FormStyle::Slide).unwrap();
+        let layer = desk.retiring().expect("the layer closes");
+        assert!(
+            closes_over(layer, Some("control")),
+            "its window waits behind it"
+        );
+        assert!(
+            !closes_over(layer, Some("dashboard")),
+            "another app's does not"
+        );
+        // It goes as soon as its close has unmapped it (looked for every 8 ms), at most at CLOSE.
+        let (slide, ms) = (FormStyle::Slide, Duration::from_millis);
+        assert_eq!(retire_after(slide, CLOSE, None, false, ms(10)), Some(ms(8)));
+        assert_eq!(retire_after(slide, CLOSE, None, true, ms(10)), None);
+        assert_eq!(retire_after(slide, CLOSE, None, false, CLOSE), None);
+        desk.retire(slide, None, CLOSE);
+        assert!(desk.retiring().is_none(), "gone: the window shows");
+        // A Lift's layer stays open and pinned over its window, which shows under it at once.
+        desk.open("dashboard");
+        desk.commit("dashboard");
+        desk.form("window", "dashboard", LIFT).unwrap();
+        assert!(!closes_over(desk.retiring().unwrap(), Some("dashboard")));
     }
 
     #[test]

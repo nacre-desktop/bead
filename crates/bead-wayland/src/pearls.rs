@@ -1301,6 +1301,7 @@ impl App {
             let answered = (self.panel.runtime.as_ref()).and_then(|s| Some(s.transactions()?.0));
             if let (Some(target), Some(answered)) = (self.panel.window_gate, answered)
                 && groups::gate_open(target, answered)
+                && !self.behind_layer()
             {
                 self.panel.window_gate = None;
                 self.panel.cover = None;
@@ -3399,15 +3400,11 @@ impl App {
         self.draw_companions();
         close
     }
-    /// The layer `retiring` goes when `groups::retire_after` says so.
+    /// The layer `retiring` goes when `groups::retire_after` says so; a Slide's window shows then.
     fn arm_retire(&mut self, retiring: u32, window: u32, style: FormStyle, close: Duration) {
         let started = Instant::now();
         let mut first_presented = None;
-        let first = match style {
-            FormStyle::Slide => close,
-            FormStyle::Lift { .. } => Duration::ZERO,
-        };
-        let timer = Timer::from_duration(first);
+        let timer = Timer::from_duration(Duration::ZERO);
         let armed = self.loop_handle.insert_source(timer, move |_, _, app| {
             let toplevel = |g: &&Group| g.id() == Some(window) && g.panel.windowed();
             let feedback = app.presentation.is_some();
@@ -3422,11 +3419,22 @@ impl App {
                 first_presented.get_or_insert_with(Instant::now);
             }
             let presented = presented.map(|_| first_presented.map(|at: Instant| at.elapsed()));
-            match groups::retire_after(style, close, presented, started.elapsed()) {
+            let mapped = |g: &Group| {
+                g.id() == Some(retiring) && g.surfaces.iter().any(|s| !s.panel_unmapped)
+            };
+            let closed = !app.slots.iter().any(mapped);
+            match groups::retire_after(style, close, presented, closed, started.elapsed()) {
                 Some(wait) => TimeoutAction::ToDuration(wait),
                 None => {
                     app.in_slot(retiring, |app| app.release_panel());
                     app.groups_changed();
+                    if style == FormStyle::Slide {
+                        // B0589: the window it held back (`behind_layer`) draws now.
+                        app.in_slot(window, |app| {
+                            app.sync_native_pearl_scene();
+                            app.draw_companions();
+                        });
+                    }
                     TimeoutAction::Drop
                 }
             }
@@ -3501,7 +3509,7 @@ impl App {
     }
     /// The window in place draws nothing until its `gate` opens (`sync_native_pearl_scene`), or,
     /// without one, until its next scene. After `WINDOW_GATE` it draws what it has, unless
-    /// another hold has replaced this one by then.
+    /// another hold has replaced this one by then, or a Slide's layer still closes over it.
     fn hold_window(&mut self, gate: Option<u64>) {
         let serial = match gate {
             Some(_) => u64::MAX,
@@ -3515,7 +3523,7 @@ impl App {
                 let own = |(held, kept): &(u64, Vec<Surface>)| *held == serial && kept.is_empty();
                 let own =
                     app.panel.cover.as_ref().is_some_and(own) && app.panel.window_gate == gate;
-                if app.panel.windowed() && own {
+                if app.panel.windowed() && own && !app.behind_layer() {
                     (app.panel.cover, app.panel.window_gate) = (None, None);
                     app.sync_native_pearl_scene(); // what it has, at the body's origin (B0589)
                     app.draw_companions();
@@ -3526,6 +3534,17 @@ impl App {
         if let Err(error) = armed {
             self.fail(error);
         }
+    }
+    /// B0589: a Slide's window draws nothing while the layer it left closes over it.
+    fn behind_layer(&self) -> bool {
+        let app = self
+            .panel
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.app.as_deref());
+        self.slots
+            .iter()
+            .any(|g| groups::closes_over(&g.panel, app))
     }
     /// A configure of a window form: the view lays out at the configured size, also below the
     /// form's minimum (a hint only), so no buffer is ever larger than a tiled configure.
