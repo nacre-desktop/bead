@@ -703,12 +703,12 @@ return function(ui, tokens)
         local out=props(p,{width="fill",height=p.height or 56,shrink=0,gap=sp.md,align="center",padding_left=sp.sm,padding_right=sp.sm,
             radius=tokens.radii.small},{label=true,description=true,enabled=true,height=true})
         -- B0591: with a numeric `width`, a description too long for what the controls leave wraps and the row grows
-        -- by its extra lines. B0591b: the controls' widths are taken off, and under 128 px the description goes
+        -- by its extra lines. B0591b: the controls' widths are taken off (B0591e: each with its gap, as the labels column is the row minus the controls and one gap per control), and under 128 px the description goes
         -- under the controls at the row's inner width. An unknown control width keeps one line.
         local n,under,room=1,false,nil
         local inner=type(p.width)=="number" and p.width-2*sp.sm
         if inner then
-            room=inner-sp.md
+            room=inner
             for k,v in p do
                 if type(k)=="number" and type(v)=="table" and room then
                     local w=extent(v)

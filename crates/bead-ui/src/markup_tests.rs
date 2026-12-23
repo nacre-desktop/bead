@@ -6555,6 +6555,30 @@ fn form_row_room_subtracts_the_control_width() {
     assert!(rect("MARK").1 > 56. + 15., "row grew to {}", rect("MARK").1);
 }
 
+/// B0591e: the labels column is the row's inner width less each control and its gap (400-16-120-12 = 252), so a
+/// description within 0.98 of that column but over 0.98 of the old, 12 px short room stays one line.
+#[test]
+fn form_row_room_is_the_labels_column() {
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Lbl",description=(function()
+ local fs=kit.tokens.text.caption*4/3;local s=""
+ while ui.text_width(s.."m",ui.default_font_family,fs)<=246 do s..="m" end
+ while ui.text_width(s.."i",ui.default_font_family,fs)<=246 do s..="i" end
+ assert(ui.text_width(s,ui.default_font_family,fs)>0.98*240+0.5,"window")
+ return s end)(),ui.Box{id="c",width=120,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20}"#,
+    );
+    let label = rect("Lbl");
+    assert!((label.2 - 252.).abs() < 0.01, "labels column {label:?}");
+    let description = rect("mmm");
+    assert!(
+        (description.3 - 16.).abs() < 0.01,
+        "one line {description:?}"
+    );
+    let row = rect("MARK").1;
+    assert!((row - 56.).abs() < 0.01, "row {row}");
+}
+
 /// B0591b G2: a wrapped description is `lines * size * 1.4` tall, as the renderer lays the lines, and the row
 /// and a HelpText grow by it; a one-line description keeps 16 px.
 #[test]
