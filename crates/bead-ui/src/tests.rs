@@ -67,6 +67,34 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+// B0579: this test binary's allocator counts each thread's allocations (a test runs on its own).
+use std::alloc::{GlobalAlloc, Layout, System};
+thread_local! {
+    static ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+struct Counting;
+// SAFETY: every call goes to the system allocator unchanged; this only counts them.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+#[global_allocator]
+static COUNTING: Counting = Counting;
+/// What `f` returns, and the allocations and reallocations it made on this thread.
+pub(super) fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = ALLOCATIONS.get();
+    let value = f();
+    (value, ALLOCATIONS.get() - before)
+}
 #[test]
 fn external_projector_refreshes_without_local_edits_and_keeps_atomic_failure() {
     let fixture = Fixture::new();

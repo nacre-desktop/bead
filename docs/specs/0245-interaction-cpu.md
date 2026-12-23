@@ -329,6 +329,8 @@ cache-hit resolves record a read name once instead of allocating per binding.
 
 `Stores::commit` drops unchanged values before validating, so an unchanged list is never serialised, and a list's 1 MiB cap is counted through a stopping sink instead of an allocated buffer (B0560).
 
+B0579: `Session::scroll_step_regions`, which the worker reads for every packet (once per pointer event even when nothing changes), copies only the ids of nodes with `scroll_steps`; it copied and dropped every node's id, one allocation per node per pointer event (the no-change pointer sweeps of the 22 Dec bench allocated 22-81 times per event).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no

@@ -363,16 +363,18 @@ impl Session {
         }
         regions
     }
-    /// Nodes whose scroll action takes whole steps (B0329): id, clipped bounds, spec.
+    /// Nodes whose scroll action takes whole steps (B0329): id, clipped bounds, spec. B0579: read
+    /// on every worker packet, so a node without steps copies no id.
     pub fn scroll_step_regions(
         &self,
     ) -> Vec<(String, bead_render::Rect, bead_render::ScrollSteps)> {
         self.current_nodes
             .iter()
             .filter_map(|node| {
+                let steps = node.scroll_steps?;
                 let bounds = rect(&node.draw);
                 let bounds = node.clip.map_or(bounds, |clip| bounds.intersect(clip));
-                Some((node.id.clone(), bounds, node.scroll_steps?))
+                Some((node.id.clone(), bounds, steps))
             })
             .collect()
     }

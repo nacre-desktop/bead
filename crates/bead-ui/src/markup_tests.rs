@@ -2026,6 +2026,16 @@ fn an_update_in_the_same_event_keeps_the_staged_hover() {
     assert!(s.hover(x, y).unwrap().is_none());
 }
 
+/// B0579: the worker reads the step regions on every packet; nodes without `scroll_steps` copy
+/// no id (before: every node's id, then dropped).
+#[test]
+fn scroll_step_regions_copy_no_id_of_a_node_without_steps() {
+    let (_f, s) = deferred_fixture();
+    assert!(!s.current_nodes.is_empty());
+    let (regions, made) = crate::tests::allocations(|| s.scroll_step_regions());
+    assert_eq!((regions.len(), made), (0, 0));
+}
+
 #[test]
 fn release_activated_button_defers_luau_focus_and_host_action_until_exactly_once() {
     let (_f, mut s) = deferred_fixture();
