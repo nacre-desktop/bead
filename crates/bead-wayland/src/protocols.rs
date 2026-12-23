@@ -544,6 +544,32 @@ fn keep_output_name(active: &mut Option<String>, name: &str) {
         *active = Some(name.to_owned());
     }
 }
+/// B0586: the topmost panel-preparing region at `(x, y)` (a child action wins over its clickable
+/// parent, as in UI hit testing), borrowed when the source lends its regions (a worker's mirror).
+pub(crate) fn prepare_region_at(
+    source: &dyn SceneSource,
+    (x, y): (f64, f64),
+) -> Option<std::borrow::Cow<'_, InputRegion>> {
+    use std::borrow::Cow;
+    let hit = |r: &&InputRegion| {
+        r.prepare_panel
+            && x >= f64::from(r.rect.x)
+            && y >= f64::from(r.rect.y)
+            && x < f64::from(r.rect.x + r.rect.w)
+            && y < f64::from(r.rect.y + r.rect.h)
+            && r.clip.is_none_or(|c| {
+                x >= f64::from(c.x)
+                    && y >= f64::from(c.y)
+                    && x < f64::from(c.x + c.w)
+                    && y < f64::from(c.y + c.h)
+            })
+    };
+    let Some(regions) = source.input_regions_ref() else {
+        let regions = source.input_regions();
+        return regions.into_iter().rev().find(|r| hit(&r)).map(Cow::Owned);
+    };
+    regions.iter().rev().find(hit).map(Cow::Borrowed)
+}
 
 impl App {
     fn record_first_frame(&mut self, surface: &wl_surface::WlSurface, revision: u64, epoch: u64) {
@@ -1592,29 +1618,18 @@ impl App {
             let hovered = if matches!(event.kind, PointerEventKind::Leave { .. }) {
                 None
             } else {
-                source.and_then(|r| {
-                    // Match UI hit testing: a child action wins over its clickable parent.
-                    r.input_regions().into_iter().rev().find(|r| {
-                        r.prepare_panel
-                            && event.position.0 >= f64::from(r.rect.x)
-                            && event.position.1 >= f64::from(r.rect.y)
-                            && event.position.0 < f64::from(r.rect.x + r.rect.w)
-                            && event.position.1 < f64::from(r.rect.y + r.rect.h)
-                            && r.clip.is_none_or(|c| {
-                                event.position.0 >= f64::from(c.x)
-                                    && event.position.1 >= f64::from(c.y)
-                                    && event.position.0 < f64::from(c.x + c.w)
-                                    && event.position.1 < f64::from(c.y + c.h)
-                            })
-                    })
-                })
+                source.and_then(|r| prepare_region_at(&**r, event.position))
             };
+            // B0586: the hovered target is copied only when it changes.
             let target = hovered
                 .as_ref()
-                .map(|r| r.prepare_view.clone().unwrap_or_default());
-            let entered = target.is_some() && target != self.panel_hovered;
-            self.panel_hovered = target;
-            if entered && let Some(region) = hovered {
+                .map(|r| r.prepare_view.as_deref().unwrap_or_default());
+            let changed = target != self.panel_hovered.as_deref();
+            let entered = target.is_some() && changed;
+            if changed {
+                self.panel_hovered = target.map(str::to_owned);
+            }
+            if entered && let Some(region) = hovered.map(std::borrow::Cow::into_owned) {
                 let hovered_output = self.output.info(&wl_output).and_then(|i| i.name);
                 if let Some(name) = region.prepare_view.as_deref() {
                     self.prepare_named_panel(

@@ -1691,6 +1691,9 @@ impl SceneSource for Source {
     fn input_regions(&self) -> Vec<InputRegion> {
         self.mirror.regions.clone()
     }
+    fn input_regions_ref(&self) -> Option<&[InputRegion]> {
+        Some(&self.mirror.regions)
+    }
     fn drag_visuals(&self) -> Vec<crate::DragVisual> {
         self.mirror.drag_visuals.clone()
     }
@@ -3021,6 +3024,32 @@ pub(crate) mod tests {
             !pair(&mut source, hover(), &next),
             "a new revision reads anew"
         );
+    }
+    /// B0586: a bar's prepare lookup borrows a worker's mirrored regions (no copy per motion)
+    /// and finds the topmost hit, as the copied lookup does for a source that lends none.
+    #[test]
+    fn b0586_a_prepare_lookup_borrows_the_mirrored_regions() {
+        use crate::protocols::prepare_region_at;
+        use std::borrow::Cow;
+        let still = Still::default();
+        let parent = still.input_regions().remove(0);
+        let mut child = parent.clone();
+        (child.id, child.rect) = ("child".to_owned(), bead_render::Rect::new(4., 4., 8., 8.));
+        let mut source = Source::new(Box::new(|| Err("unused".into())), scene());
+        source.mirror = Arc::new(Mirror {
+            regions: vec![parent, child],
+            ..Default::default()
+        });
+        let (child, made) = allocations(|| {
+            let hit = prepare_region_at(&source, (5., 5.));
+            matches!(hit, Some(Cow::Borrowed(r)) if r.id == "child")
+        });
+        assert_eq!((child, made), (true, 0), "the child, borrowed");
+        let parent = prepare_region_at(&source, (1., 1.));
+        assert!(matches!(parent, Some(Cow::Borrowed(r)) if r.id == "button"));
+        assert!(prepare_region_at(&source, (20., 1.)).is_none());
+        let owned = prepare_region_at(&still, (5., 5.));
+        assert!(matches!(owned, Some(Cow::Owned(r)) if r.id == "button"));
     }
     #[test]
     fn accepted_packets_accept_the_ready_candidate_without_resending_it() {

@@ -780,6 +780,11 @@ pub trait SceneSource {
     fn input_regions(&self) -> Vec<InputRegion> {
         Vec::new()
     }
+    /// B0586: the input regions borrowed, from a source that holds them (a worker's mirror);
+    /// `None` reads them with `input_regions`.
+    fn input_regions_ref(&self) -> Option<&[InputRegion]> {
+        None
+    }
 
     fn services(&mut self, _wakeup: Box<dyn Fn(UiEvent) + Send + Sync>) {}
     fn accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {

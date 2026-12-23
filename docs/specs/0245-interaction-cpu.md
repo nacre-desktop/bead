@@ -339,6 +339,8 @@ B0579: pointer motion over a bar copies no output data on the main thread: the o
 
 B0586: a hover that stages nothing, with no other source call since the worker's last mirror read, shares that mirror (an `Arc` clone) while the state revision, the resource and restore counts, the retained bytes and the six flags are unchanged and no deadline, drag visual or resource line is live, because a source with a revision derives its regions, scroll regions and focused text only from committed nodes and stores (which move the revision), editors (which a hover never touches) and fields fixed at construction: 0 allocations per such packet instead of the mirror and a copy of every input region (1 to 3 each), scroll region and focused text (5 for the test's one-region view).
 
+B0586: bar pointer motion finds the hovered prepare region in the regions a worker's mirror lends (`SceneSource::input_regions_ref`, a default method that returns `None`, so other sources are read with `input_regions` as before) and copies the hovered target only when it changes: 0 allocations per motion instead of 1 plus 1 to 3 per input region, and 1 more over a region that names a view (the test's lookup over two regions: 0).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no
