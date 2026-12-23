@@ -2660,15 +2660,8 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
     // Per axis: a span of at least `side` px is corner, straight stretch, corner from the
     // square template; a shorter span is rendered at its own size (the corners overlap), so a
     // revealing panel's thin shadow costs one narrow Gaussian instead of a full-width one.
-    let axis = |n: u32| -> ([u32; 4], [u32; 4], u32) {
-        if cut > 0 && n >= side {
-            ([0, cut, side - cut, side], [0, cut, n - cut, n], side)
-        } else {
-            ([0, n, n, n], [0, n, n, n], n)
-        }
-    };
-    let (sx, xs, tw) = axis(w);
-    let (sy, ys, th) = axis(h);
+    let axis = |n: u32| if cut > 0 && n >= side { side } else { n };
+    let (tw, th) = (axis(w), axis(h));
     if (tw, th) == (w, h) {
         return svg_pixmap(
             shadow_svg(rect.w, rect.h, radius, blur, alpha).as_bytes(),
@@ -2712,6 +2705,64 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
         }
         template
     };
+    #[cfg(test)]
+    if NINE_DRAWS.get() {
+        return nine_draws(&template, (w, h), cut);
+    }
+    nine_copies(&template, (w, h), cut)
+}
+/// B0597: the separable nine-patch as texel copies, byte-identical to the nine Nearest
+/// `draw_pixmap`s it replaced: `stretch_index` is their f32 math, and source-over onto the fresh
+/// (zero) pixmap is a copy. Each distinct template row is gathered once; repeats are row copies.
+fn nine_copies(template: &Pixmap, (w, h): (u32, u32), cut: u32) -> Result<Pixmap> {
+    let (tw, th) = (template.width(), template.height());
+    let mut result = Pixmap::new(w, h).ok_or("shadow allocation")?;
+    let columns: Vec<_> = (0..w)
+        .map(|x| stretch_index(x, w, tw, cut) as usize)
+        .collect();
+    let (texels, out, n) = (template.pixels(), result.pixels_mut(), w as usize);
+    let mut last = None;
+    for y in 0..h {
+        let (from, at) = (stretch_index(y, h, th, cut) as usize, y as usize * n);
+        match last {
+            Some((row, start)) if row == from => out.copy_within(start..start + n, at),
+            _ => {
+                let line = &texels[from * tw as usize..][..tw as usize];
+                for (texel, &x) in out[at..at + n].iter_mut().zip(&columns) {
+                    *texel = line[x];
+                }
+                last = Some((from, at));
+            }
+        }
+    }
+    Ok(result)
+}
+/// B0428's `tree::stretch_index` (private there): the texel drawn at `i` of `n` from `s`, `cut` at
+/// each end 1:1, the rest nearest in the f32 math of tiny-skia's Pad/Nearest `draw_pixmap`.
+fn stretch_index(i: u32, n: u32, s: u32, cut: u32) -> u32 {
+    if n == s || i < cut {
+        return i;
+    }
+    if i >= n.saturating_sub(cut) {
+        return s - (n - i);
+    }
+    let span = (s - 2 * cut) as f32;
+    let inverse = 1. / ((n - 2 * cut) as f32 / span);
+    let at = (i as f32 + 0.5) * inverse + -(cut as f32) * inverse;
+    cut + at.clamp(0., f32::from_bits(span.to_bits() - 1)) as u32
+}
+/// B0597's reference: `shadow_raster`'s nine-patch as the nine `draw_pixmap`s it was.
+#[cfg(test)]
+fn nine_draws(template: &Pixmap, (w, h): (u32, u32), cut: u32) -> Result<Pixmap> {
+    let side = cut * 2 + 2;
+    let axis = |n: u32| -> ([u32; 4], [u32; 4]) {
+        if cut > 0 && n >= side {
+            ([0, cut, side - cut, side], [0, cut, n - cut, n])
+        } else {
+            ([0, n, n, n], [0, n, n, n])
+        }
+    };
+    let ((sx, xs), (sy, ys)) = (axis(w), axis(h));
     let mut result = Pixmap::new(w, h).ok_or("shadow allocation")?;
     for row in 0..3 {
         for col in 0..3 {
@@ -2746,6 +2797,8 @@ thread_local! {
     static SVG_RENDER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // B0458: shadow rasters built on this thread (the reveal path must not build one per frame).
     static SHADOW_RASTER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // B0597: `shadow_raster` assembles its nine-patch with the old `draw_pixmap`s (`nine_draws`).
+    static NINE_DRAWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<std::sync::Arc<Pixmap>> {
@@ -5970,6 +6023,76 @@ mod tests {
             .max()
             .unwrap();
         assert!(max <= 2, "shadow channel difference {max}/255");
+    }
+    /// B0597: the nine-patch's texel copies are the nine `draw_pixmap`s' bytes. Real templates
+    /// sweep radius, blur, alpha and scale over tiny (under twice the corner), odd, fractional and
+    /// large sizes (the raster ignores the origin, so sub-pixel origins are cycled); noise
+    /// templates, whose neighbouring texels differ, catch a wrong index the Gaussian's flat middle
+    /// would hide.
+    #[test]
+    fn shadow_nine_patch_copies_are_the_nine_draw_pixmaps() {
+        let origins = [(0., 0.), (0.37, 0.5), (0.5, 0.81)];
+        let mut case = 0;
+        for scale in [1., 1.25, 1.5, 2.] {
+            for (radius, blur, alpha) in [
+                (0., 0.5, 1.),
+                (6., 4., 0.45),
+                (12., 10., 1.),
+                (20., 2.5, 0.7),
+            ] {
+                let cut = f32::ceil((radius + 6. * blur) * scale) as u32;
+                let side = 2 * cut + 2;
+                let big = [side, side + 1, side + 2, 2 * side + 3, 3 * side + 8];
+                let mut sizes: Vec<_> = big.into_iter().zip(big.into_iter().rev()).collect();
+                for tiny in [1, 2 * cut - 1, side - 1] {
+                    sizes.extend(big.map(|n| (n, tiny)));
+                    sizes.extend(big.map(|n| (tiny, n)));
+                }
+                for (w, h) in sizes {
+                    let (x, y) = origins[case % 3];
+                    case += 1;
+                    // (p - 0.5) / scale logical px rasters at p px: fractional sizes.
+                    let rect = Rect::new(x, y, (w as f32 - 0.5) / scale, (h as f32 - 0.5) / scale);
+                    assert_eq!(dimensions(rect, scale), (w, h));
+                    let raster = |old| {
+                        NINE_DRAWS.set(old);
+                        let pixmap = shadow_raster(rect, radius, blur, alpha, scale).unwrap();
+                        NINE_DRAWS.set(false);
+                        pixmap
+                    };
+                    let what = format!("{w}x{h} r{radius} b{blur} a{alpha} {scale}x");
+                    assert!(raster(true).data() == raster(false).data(), "{what}");
+                }
+            }
+        }
+        let mut seed = 0x2545_f491_u32;
+        let mut noise = |w, h| {
+            let mut template = Pixmap::new(w, h).unwrap();
+            for texel in template.data_mut().as_chunks_mut::<4>().0 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let [r, g, b, a] = seed.to_le_bytes();
+                *texel = [r.min(a), g.min(a), b.min(a), a];
+            }
+            template
+        };
+        for cut in [1, 2, 3, 7, 16] {
+            let side = 2 * cut + 2;
+            let axis = |n| if n >= side { side } else { n };
+            let small = [1, cut, 2 * cut - 1, side - 1, side, side + 1];
+            let large = [side + 2, side + 3, 2 * side + 1, 3 * side + 4, 5 * side + 7];
+            let spans: Vec<u32> = small.into_iter().chain(large).collect();
+            for (&w, &h) in spans.iter().flat_map(|w| spans.iter().map(move |h| (w, h))) {
+                if (axis(w), axis(h)) == (w, h) {
+                    continue; // rastered whole, no nine-patch
+                }
+                let template = noise(axis(w), axis(h));
+                let old = nine_draws(&template, (w, h), cut).unwrap();
+                let new = nine_copies(&template, (w, h), cut).unwrap();
+                assert!(old.data() == new.data(), "noise {w}x{h}, cut {cut}");
+            }
+        }
     }
 
     #[test]
