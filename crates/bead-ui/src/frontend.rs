@@ -206,10 +206,11 @@ return function(name)
 end
 "#;
 /// Host callbacks that read the current build (stores, measurements, fragments).
-const BRIDGED: [&str; 11] = [
+const BRIDGED: [&str; 12] = [
     "__track",
     "pick",
     "text_width",
+    "text_lines",
     "text_line_height",
     "preview_value",
     "resolve_for_check",
@@ -853,14 +854,8 @@ impl LuauFrontEnd {
             plugins: plugins.map(|(root, mount)| (root, mount.grants)),
         })
     }
-    fn measured_width(
-        &self,
-        text: &str,
-        family: &str,
-        size: f32,
-        weight: u16,
-        features: &[([u8; 4], u16)],
-    ) -> f32 {
+    /// The per-family text meter (created on first use; at most 8 families are kept).
+    fn meter(&self, family: &str) -> std::cell::RefMut<'_, crate::transcript::Meter> {
         let mut meters = self.text_meters.borrow_mut();
         if meters.len() >= 8 && !meters.contains_key(family) {
             meters.clear();
@@ -874,11 +869,21 @@ impl LuauFrontEnd {
                 ),
             );
         }
+        std::cell::RefMut::map(meters, |meters| {
+            meters.get_mut(family).expect("inserted meter")
+        })
+    }
+    fn measured_width(
+        &self,
+        text: &str,
+        family: &str,
+        size: f32,
+        weight: u16,
+        features: &[([u8; 4], u16)],
+    ) -> f32 {
         // Whole pixels: layout rounds boxes to the pixel grid, and a fractional box at a
         // fractional x can round narrower than the text, wrapping its last glyph.
-        meters
-            .get_mut(family)
-            .expect("inserted meter")
+        self.meter(family)
             .width(text, family, size, weight, features)
             .ceil()
     }
@@ -1427,6 +1432,29 @@ impl LuauFrontEnd {
                         Err(message) => (mlua::Value::Nil, message).into_lua_multi(lua),
                     }
                 })?,
+            )?;
+            host.set(
+                "text_lines",
+                scope.create_function(
+                    |_, (text, family, size, width): (String, String, f32, f32)| {
+                        vm.bump();
+                        if family.len() > 128
+                            || !(1. ..=256.).contains(&size)
+                            || text.len() > 16 * 1024
+                            || !width.is_finite()
+                            || width <= 0.
+                        {
+                            return Err(mlua::Error::runtime("invalid text measurement"));
+                        }
+                        let started = bead_core::profile::thread_cpu_ns();
+                        let lines = self.meter(&family).lines(&text, &family, size, width);
+                        vm.native_time.set(
+                            vm.native_time.get()
+                                + bead_core::profile::thread_cpu_ns().saturating_sub(started),
+                        );
+                        Ok(lines as f64)
+                    },
+                )?,
             )?;
             host.set(
                 "text_line_height",

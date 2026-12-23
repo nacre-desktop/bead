@@ -666,16 +666,11 @@ return function(ui, tokens)
     -- ready-made actions, so no product or setting id lives here. Sizes and colours are tokens.
     local sp,tx=tokens.spacing,tokens.text
     local function maybe(action,enabled) if enabled then return action end return nil end
-    -- Lines `text` takes at `size` in `width` px, greedy by word, measured as painted (B0591). Without a
-    -- numeric width the row's width is unknown to Luau and the text stays one line.
+    -- Lines `text` takes at `size` in `width` px, counted by the renderer's own wrap (B0591d): a word wider than the
+    -- room spreads over lines. Without a numeric width the row's width is unknown to Luau and the text stays one line.
     local function wrapped_lines(text,size,width)
-        if type(width)~="number" or text=="" then return 1 end
-        local family,n,line=ui.default_font_family,1,""
-        for word in string.gmatch(text,"%S+") do
-            local joined=line=="" and word or line.." "..word
-            if line~="" and ui.text_width(joined,family,size)>width then n+=1;line=word else line=joined end
-        end
-        return n
+        if type(width)~="number" or width<=0 or text=="" then return 1 end
+        return ui.text_lines(text,ui.default_font_family,size,width)
     end
     -- A description's height: one line keeps 16 px, `n` lines are laid `size*1.4` apart as painted (B0591b).
     local function lines_height(n) return n==1 and 16 or n*tx.caption*4/3*1.4 end

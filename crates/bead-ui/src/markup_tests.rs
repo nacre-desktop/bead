@@ -6667,3 +6667,38 @@ fn stacked_form_row_keeps_its_controls_row_56_tall() {
         rect("Long")
     );
 }
+
+/// B0591d T1: a single word wider than the room is one line to a greedy count but spreads over lines as
+/// painted; the description's height follows the painter's count and the row grows to hold it.
+#[test]
+fn form_row_counts_an_overlong_word_as_painted() {
+    let pitch = 40. / 3. * 1.4;
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Long",description=w..w..w,ui.Box{id="c",width=60,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20}"#,
+    );
+    let description = rect("mmm");
+    // The word is about 510 px in a room of at most 312: one greedy line (16 px high) but two as painted.
+    assert!(description.2 <= 312., "room {description:?}");
+    assert!(description.3 >= 2. * pitch - 0.5, "height {description:?}");
+    let row = rect("MARK").1;
+    assert!(row >= 56. + 2. * pitch - 16. - 0.5, "row {row}");
+}
+
+/// B0591d T2: `ui.text_lines` counts one line for short text in a wide room and rejects a bad size; a FormRow of width 10 still builds.
+#[test]
+fn text_lines_counts_lines_and_validates() {
+    let f = fixture();
+    write_palette(&f);
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui");local kit=require("bead.kit")
+local n=ui.text_lines("Hi",ui.default_font_family,16,400)
+assert(n==1,n)
+local ok,e=pcall(ui.text_lines,"Hi",ui.default_font_family,0,400)
+assert(not ok and string.find(tostring(e),"invalid text measurement"),tostring(e))
+return ui.Column{id="root",width=40,height=100,kit.FormRow{id="tiny",width=10,label="L",description="Some words",ui.Box{id="c",width=60,height=24}}}"#,
+    )
+    .unwrap();
+    session(&f);
+}
