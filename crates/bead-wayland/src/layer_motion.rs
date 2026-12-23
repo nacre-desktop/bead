@@ -417,6 +417,14 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     Rect::new(x as f32, y as f32, w as f32, h as f32)
 }
 
+/// B0581: a finished motion drops its controller at once, except a panel close: its null attach
+/// now waits for a sync (`unmap_closed_panel`), and a destroyed controller shows the surface's
+/// buffer unposed at once, so the open atlas could flash meanwhile. The closed pose stays instead;
+/// the controller goes with the surface, which a reopen recreates.
+fn motion_end_drops_controller(closing: bool) -> bool {
+    !closing
+}
+
 impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
     fn event(
         state: &mut Self,
@@ -558,21 +566,21 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
             #[cfg(feature = "native-gl")]
             state.prime_after_slide();
             let surface = state.surfaces[index].layer.wl_surface().clone();
+            let closing = state.surfaces[index].companion && !state.panel.target;
             if let Some(motion) = state.surfaces[index].layer_motion.as_mut() {
                 motion.take_events();
+                motion.retire_completed(serial);
             }
-            drop(state.surfaces[index].layer_motion.take());
+            if motion_end_drops_controller(closing) {
+                drop(state.surfaces[index].layer_motion.take());
+            }
             state.surfaces[index].layer_motion_plan = None;
             state.surfaces[index].layer_motion_resting_offset = None;
             state.panel.frame_until = None;
-            if state.surfaces[index].companion && !state.panel.target {
-                // Same order as the client close: the tab goes before its parent unmaps (a tab panel
-                // stays on the client path, so this is a no-op guard).
-                state.lip_tab_detach();
-                state.surfaces[index].layer.unmap();
-                state.surfaces[index].panel_unmapped = true;
+            if closing {
+                // The client close's path (B0581): the tab goes, then the null attach on its sync.
                 state.surfaces[index].layer_motion_open = None;
-                state.panel_close_settled();
+                state.unmap_closed_panel(index);
             } else {
                 state.surfaces[index].layer_motion = state
                     .layer_motion_manager
@@ -600,6 +608,17 @@ impl Dispatch<BeadLayerMotionV1, Arc<DispatchData>> for App {
 
 #[cfg(test)]
 mod tests {
+
+    /// B0581: a motion close keeps its controller until the sync-barriered null attach; any other
+    /// finished motion replaces it at once.
+    #[test]
+    fn a_motion_close_keeps_its_controller_until_the_null_attach() {
+        assert!(
+            !super::motion_end_drops_controller(true),
+            "the closed pose stays"
+        );
+        assert!(super::motion_end_drops_controller(false));
+    }
 
     #[test]
     fn protocol_curves_follow_the_bound_version() {
