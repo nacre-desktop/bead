@@ -331,6 +331,8 @@ cache-hit resolves record a read name once instead of allocating per binding.
 
 B0579: `Session::scroll_step_regions`, which the worker reads for every packet (once per pointer event even when nothing changes), copies only the ids of nodes with `scroll_steps`; it copied and dropped every node's id, one allocation per node per pointer event (the no-change pointer sweeps of the 22 Dec bench allocated 22-81 times per event).
 
+B0579: a hover whose target is unchanged borrows the hit node's id and returns before building a change set, so `Session::hover` makes 0 allocations for such a pointer event (2-3 before: the `bead.hovered` key, the map and, over a control, a copy of its id); a changed target, a leave and a canceled press still update the store.
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no

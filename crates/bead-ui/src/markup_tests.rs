@@ -2026,6 +2026,25 @@ fn an_update_in_the_same_event_keeps_the_staged_hover() {
     assert!(s.hover(x, y).unwrap().is_none());
 }
 
+/// B0579: pointer motion that changes no hover target allocates nothing (before: the target id,
+/// the store key and a change map, per event). Entering a button still restyles; a leave clears.
+#[test]
+fn an_unchanged_hover_target_allocates_nothing() {
+    let (_f, mut s) = deferred_fixture();
+    let (x, y) = node_center(&s, "deferred");
+    let scene = s.hover(x, y).unwrap().expect("entering restyles");
+    s.commit(scene);
+    let hovered = |s: &Session| s.stores.get("bead.hovered").cloned();
+    assert_eq!(hovered(&s), Some(Value::Text("panel.deferred".into())));
+    let (scene, made) = crate::tests::allocations(|| s.hover(x + 1., y).unwrap());
+    assert_eq!((scene.is_none(), made), (true, 0), "inside the button");
+    let scene = s.hover(-1., -1.).unwrap().expect("leaving clears it");
+    s.commit(scene);
+    assert_eq!(hovered(&s), Some(Value::Text(String::new())));
+    let (scene, made) = crate::tests::allocations(|| s.hover(-1., -1.).unwrap());
+    assert_eq!((scene.is_none(), made), (true, 0), "over nothing");
+}
+
 /// B0579: the worker reads the step regions on every packet; nodes without `scroll_steps` copy
 /// no id (before: every node's id, then dropped).
 #[test]

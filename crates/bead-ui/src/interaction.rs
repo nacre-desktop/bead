@@ -96,13 +96,14 @@ impl Session {
     }
     /// What the pointer hovers: the topmost focusable node, else the deepest `visible_on_hover`
     /// group (spec 0280), so a group's hover-only children show over its plain background.
-    fn hover_target(&self, x: f32, y: f32) -> String {
+    fn hover_target(&self, x: f32, y: f32) -> std::borrow::Cow<'_, str> {
         self.hit(x, y, false)
-            .map(|node| node.id.clone())
+            .map(|node| std::borrow::Cow::Borrowed(node.id.as_str()))
             .or_else(|| {
-                self.generation
-                    .as_ref()?
+                let generation = self.generation.as_ref()?;
+                generation
                     .hover_group_at(&self.current, x, y)
+                    .map(std::borrow::Cow::Owned)
             })
             .unwrap_or_default()
     }
@@ -525,7 +526,7 @@ impl Session {
         let deferred_gesture = self.deferred_gesture;
         let canceled = self.track_deferred_pointer(x, y);
         if deferred_gesture {
-            let hovered = self.hover_target(x, y);
+            let hovered = self.hover_target(x, y).into_owned();
             let mut changes = BTreeMap::from([("bead.hovered".into(), Value::Text(hovered))]);
             if canceled && self.stores.get("bead.pressed") == Some(&Value::Bool(true)) {
                 changes.insert("bead.pressed".into(), Value::Bool(false));
@@ -627,19 +628,17 @@ impl Session {
                 Ok(None)
             };
         }
+        // B0579: per pointer event; an unchanged target is borrowed and builds no change set.
         let id = self.hover_target(x, y);
-        let mut changes: BTreeMap<String, Value> =
-            BTreeMap::from([("bead.hovered".into(), Value::Text(id))]);
-        if canceled {
-            changes.insert("bead.pressed".into(), Value::Bool(false));
-        }
         if !canceled
             && !self.scroll_feedback.dirty
-            && changes
-                .iter()
-                .all(|(id, value)| self.stores.get(id) == Some(value))
+            && matches!(self.stores.get("bead.hovered"), Some(Value::Text(old)) if *old == id)
         {
             return Ok(None);
+        }
+        let mut changes = BTreeMap::from([("bead.hovered".into(), Value::Text(id.into_owned()))]);
+        if canceled {
+            changes.insert("bead.pressed".into(), Value::Bool(false));
         }
         self.update(changes)
     }
