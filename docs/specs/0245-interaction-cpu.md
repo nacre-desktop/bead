@@ -343,6 +343,12 @@ B0586: bar pointer motion finds the hovered prepare region in the regions a work
 
 B0586: the worker names a hover, drag, local drag or model job with a static `WORKER_BUSY` kind (the same bytes as the formatted `Stage/<event>`) and finds a kind its two busy windows have already counted by reference, so such a job allocates no kind (4 before: the event name, the formatted kind and a key copy per window).
 
+B0586: the worker moves a staged job's own scales into `SceneSource::scales` and keeps its bake copy in place, so a stage copies no scales on the worker (1 allocation per staged job before; the host's copy into the job remains).
+
+B0586: the main thread's `ui:` busy label is static for output, panel, window, hover, drag, worker and model events, with the bytes of the formatted label, so a pointer motion and its packets build no label (2 allocations per `ui()` level before: the variant name and the label).
+
+B0586: a bar whose edge hosts no lip returns from its lip pointer check before copying its output's name and info (6 allocations per pointer event on bar-with-panels before, per B0579's sweep).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no

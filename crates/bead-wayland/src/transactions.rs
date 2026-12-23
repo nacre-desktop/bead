@@ -70,6 +70,20 @@ fn layer_motion_gl_surface_can_be_deferred(
         && !effects_blocked
 }
 
+/// B0586: the `ui:` busy label, static for the events a pointer motion and its packets bring.
+pub(crate) fn ui_label(event: &UiEvent) -> std::borrow::Cow<'static, str> {
+    match event {
+        UiEvent::Output(..) => "ui:Output".into(),
+        UiEvent::Panel(..) => "ui:Panel".into(),
+        UiEvent::Window(..) => "ui:Window".into(),
+        UiEvent::Hover { .. } => "ui:Hover".into(),
+        UiEvent::Drag { .. } => "ui:Drag".into(),
+        UiEvent::Worker(_) => "ui:Worker".into(),
+        UiEvent::Model(_) => "ui:Model".into(),
+        _ => format!("ui:{}", bead_core::profile::variant_name(event)).into(),
+    }
+}
+
 impl App {
     pub(super) fn ui(&mut self, event: UiEvent) {
         self.source_transaction(event, Self::process_ui);
@@ -83,9 +97,7 @@ impl App {
         }
     }
     fn process_ui(&mut self, event: UiEvent) {
-        let _busy = bead_core::profile::Busy::named(|| {
-            format!("ui:{}", bead_core::profile::variant_name(&event)).into()
-        });
+        let _busy = bead_core::profile::Busy::named(|| ui_label(&event));
         // B0571: an assistive client turned on. Each bar, the panel and the window get a host
         // wakeup, whose mirror read builds their tree; the first one read reaches the bridge.
         if crate::accessibility::refresh_request(&event) {

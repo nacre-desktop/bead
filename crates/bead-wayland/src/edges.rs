@@ -2604,7 +2604,10 @@ impl App {
     /// Pointer events on the bar surface: a bar-hosted lip counts only where the bar has
     /// no control of its own under the pointer.
     pub(super) fn edge_bar_pointer(&mut self, bar: usize, event: &PointerEvent) {
-        if self.edge.chrome.lips.is_empty() || self.options.control.is_none() {
+        // B0586: a bar that hosts no lip returns before it copies its output's name and info.
+        if !self.edge.chrome.lips.iter().any(|l| self.bar_hosts(l))
+            || self.options.control.is_none()
+        {
             return;
         }
         if !self.edge.chrome.maps_lip_surfaces()

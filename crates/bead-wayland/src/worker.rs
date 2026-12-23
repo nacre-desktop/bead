@@ -1016,6 +1016,7 @@ impl SceneSource for Source {
                 let mut cpu_preps = 0u32;
                 let mut resource_jobs = 0u64;
                 let mut restores = 0u64; // B0547: `Restore`s staged, for the mirror
+                let mut scales = Vec::new(); // B0586: the bakes' copy of the stage's scales
                 let mut running: Option<(std::time::Instant, u64, JobKind, bool, Vec<String>)> = None;
                 'actor: loop {
                     if let Some((at, cpu, kind, animation, keys)) = running.take() {
@@ -1139,8 +1140,10 @@ impl SceneSource for Source {
                             }
                         }
                         Job::Ack(_, _) => {}
-                        Job::Stage(event, scales) | Job::ContentScroll(event, scales) => {
-                            source.scales(scales.clone());
+                        Job::Stage(event, job_scales) | Job::ContentScroll(event, job_scales) => {
+                            // B0586: the job's own scales move to the source, not a copy.
+                            scales.clone_from(&job_scales);
+                            source.scales(job_scales);
                             match &event {
                                 UiEvent::Hover { x, y } => {
                                     bead_core::profile::position("worker_hover", *x, *y)
@@ -2852,15 +2855,21 @@ pub(crate) mod tests {
             assert_eq!(reads.load(Ordering::SeqCst), 2);
         }
     }
-    /// B0586: a mirrored view whose state (revision, deadline, drag, a flag) a test sets.
+    /// B0586: a mirrored view whose state (revision, deadline, drag, a flag) a test sets; it
+    /// keeps the address of the last scales it was given.
     #[derive(Default)]
     struct Still {
         revision: Arc<std::sync::atomic::AtomicU64>,
         deadline: std::cell::Cell<bool>,
         drag: std::cell::Cell<bool>,
         cancel: std::cell::Cell<bool>,
+        scales: Arc<AtomicUsize>,
     }
     impl SceneSource for Still {
+        fn scales(&mut self, scales: Vec<f32>) {
+            self.scales
+                .store(scales.as_ptr() as usize, Ordering::SeqCst);
+        }
         fn watch(
             &mut self,
             _: Box<dyn Fn(Result<(), String>) + Send>,
@@ -3086,6 +3095,63 @@ pub(crate) mod tests {
         busy.record(at, "Stage/Hover", 1, [0; 4], false, &[]);
         let (_, made) = allocations(|| busy.record(at, "Stage/Hover", 1, [0; 4], false, &[]));
         assert_eq!((made, busy.kinds["Stage/Hover"].0), (0, 2), "in place");
+    }
+    /// B0586: a stage hands the source its job's own scales (no copy per job).
+    #[test]
+    fn b0586_a_stage_moves_its_scales_into_the_source() {
+        let given = Arc::new(AtomicUsize::new(0));
+        let source_given = given.clone();
+        let mut source = Source::new(
+            Box::new(move || {
+                Ok(Box::new(Still {
+                    scales: source_given,
+                    ..Default::default()
+                }))
+            }),
+            scene(),
+        );
+        let (sender, receiver) = mpsc::channel();
+        source.services(Box::new(move |event| {
+            let _ = sender.send(event);
+        }));
+        let scales = vec![1.5];
+        let sent = scales.as_ptr() as usize;
+        let hover = UiEvent::Hover { x: 1., y: 1. };
+        source.send_counted(Job::Stage(hover, scales)).unwrap();
+        let packet = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(packet, UiEvent::Worker(_)));
+        assert_eq!(given.load(Ordering::SeqCst), sent, "the job's own vector");
+    }
+    /// B0586: the `ui:` busy labels of a pointer motion's events and packets are static, with the
+    /// bytes of the formatted labels.
+    #[test]
+    fn b0586_motion_busy_labels_are_static() {
+        let hover = || Box::new(UiEvent::Hover { x: 1., y: 1. });
+        let packet = Packet {
+            resume: false,
+            animation_frame: false,
+            phase: Phase::Settled,
+            token: 1,
+            scene: None,
+            mirror: None,
+            error: None,
+            reload: false,
+            wallpaper_palette: None,
+        };
+        for event in [
+            UiEvent::Output(1, "DP-1".into(), hover()),
+            UiEvent::Panel(1, hover()),
+            UiEvent::Window(1, hover()),
+            *hover(),
+            UiEvent::Drag { x: 1., y: 1. },
+            UiEvent::Worker(Arc::new(packet)),
+            UiEvent::Model(Default::default()),
+        ] {
+            let formatted = format!("ui:{}", bead_core::profile::variant_name(&event));
+            let (label, made) = allocations(|| crate::transactions::ui_label(&event));
+            assert!(matches!(label, Cow::Borrowed(_)), "{formatted} is static");
+            assert_eq!((&*label, made), (formatted.as_str(), 0));
+        }
     }
     #[test]
     fn accepted_packets_accept_the_ready_candidate_without_resending_it() {
