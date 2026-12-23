@@ -552,6 +552,11 @@ already band-only (`clip_difference`, `grown_band`).
   and a 12 × 120 px strip piece rasterises 3 × 120, with the pixels from before
   (`a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band`,
   `slide_body_pieces_paint_the_pixels_from_before`: 64 sub-pixel offsets × scales 1-2).
+- B0584: a slide layer row is first split exactly, into opaque, clear and partial runs of any
+  length, and keeps the B0576 split only where that breaks the run bound, so its partial runs
+  blend without `blend_row` rescanning them (~35 % of the 17 % `blend_over` took of a control-centre
+  open frame in B0580's profile), with the scan's pixels at any opacity
+  (`row_runs_blend_the_same_pixels_as_the_scan`).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

@@ -3481,6 +3481,7 @@ fn sliced_art(
 /// 2 mixed (`blend_row` scans it), so a raster blended unchanged frame after frame (the slide
 /// layer) scans a row once, across the columns its first blend names (mixed outside them). A run
 /// under `RUN_MIN` px is mixed: at most `2 * width / RUN_MIN + 3` runs (1/8 of the row's bytes).
+/// B0584: a row is split exactly first (3: partial, blended without a scan) if that stays in bound.
 #[derive(Default)]
 struct RowRuns(Vec<Vec<(u32, u8)>>);
 const RUN_MIN: usize = 32;
@@ -3492,23 +3493,33 @@ impl RowRuns {
         if runs.is_empty() {
             #[cfg(test)]
             ROW_SCANS.set(ROW_SCANS.get() + 1);
-            let mut push = |end: usize, kind: u8| match runs.last_mut() {
-                Some((last, 2)) if kind == 2 => *last = end as u32,
-                _ => runs.push((end as u32, kind)),
-            };
-            let mut i = lo;
-            push(i, 2);
-            while i < hi {
-                let run = |alpha| alpha_run(&line[i..hi], alpha);
-                let (n, kind) = match (run(255), run(0)) {
-                    (n, _) if n >= RUN_MIN => (n, 1),
-                    (_, n) if n >= RUN_MIN => (n, 0),
-                    (opaque, clear) => (opaque.max(clear).max(1), 2),
+            for min in [1, RUN_MIN] {
+                #[cfg(test)]
+                let min = min.max(RUN_MIN * usize::from(B0584_OFF.get() & 8 != 0));
+                runs.clear();
+                let mut push = |end: usize, kind: u8| match runs.last_mut() {
+                    Some((last, k)) if *k == kind && kind >= 2 => *last = end as u32,
+                    _ => runs.push((end as u32, kind)),
                 };
-                i += n;
-                push(i, kind);
+                let mut i = lo;
+                push(i, 2);
+                while i < hi {
+                    let run = |alpha| alpha_run(&line[i..hi], alpha);
+                    let (n, kind) = match (run(255), run(0)) {
+                        (n, _) if n >= min => (n, 1),
+                        (_, n) if n >= min => (n, 0),
+                        (0, 0) if min == 1 => (1, 3),
+                        (opaque, clear) => (opaque.max(clear).max(1), 2),
+                    };
+                    i += n;
+                    push(i, kind);
+                }
+                push(line.len(), 2);
+                if runs.len() <= 2 * line.len() / RUN_MIN + 3 {
+                    break;
+                }
             }
-            push(line.len(), 2);
+            runs.shrink_to_fit();
         }
         runs
     }
@@ -3569,6 +3580,7 @@ fn blend_over(
             match (kind, alpha) {
                 (0, _) => {}
                 (1, 255) => t.copy_from_slice(s),
+                (3, 255) => blend_px(s.as_chunks::<4>().0, t.as_chunks_mut::<4>().0),
                 (_, 255) => blend_row(s, t),
                 _ => {
                     scaled.clear();
@@ -3627,19 +3639,19 @@ fn blend_row(source: &[u8], target: &mut [u8]) {
             .iter()
             .take_while(|p| p[3] != 0 && p[3] != 255)
             .count();
-        // tiny-skia's float `s + d * (1 - a/255)` rounded: d * (255 - a) / 255 is never exactly
-        // k + 1/2, so the rounded rational below matches the float result bit for bit.
-        for (s, d) in source[i..i + partial]
-            .iter()
-            .zip(&mut target[i..i + partial])
-        {
-            let inverse = 255 - u32::from(s[3]);
-            for c in 0..4 {
-                let blended = u32::from(s[c]) + (2 * u32::from(d[c]) * inverse + 255) / 510;
-                d[c] = blended.min(255) as u8;
-            }
-        }
+        blend_px(&source[i..i + partial], &mut target[i..i + partial]);
         i += partial;
+    }
+}
+/// tiny-skia's float `s + d * (1 - a/255)` rounded: d * (255 - a) / 255 is never exactly k + 1/2,
+/// so the rounded rational below matches the float result bit for bit.
+fn blend_px(source: &[[u8; 4]], target: &mut [[u8; 4]]) {
+    for (s, d) in source.iter().zip(target) {
+        let inverse = 255 - u32::from(s[3]);
+        for c in 0..4 {
+            let blended = u32::from(s[c]) + (2 * u32::from(d[c]) * inverse + 255) / 510;
+            d[c] = blended.min(255) as u8;
+        }
     }
 }
 pub fn paint(
@@ -6430,7 +6442,7 @@ mod tests {
     fn row_runs_blend_the_same_pixels_as_the_scan() {
         // B0576: row runs (built across columns 20-120, mixed outside them) blend the scan's
         // pixels at any opacity as clips grow past them and the raster moves; a second pass over
-        // the unchanged raster scans no row.
+        // the unchanged raster scans no row. B0584: their partial runs need no scan to blend.
         let (sw, sh) = (160u32, 8u32);
         let mut source = Pixmap::new(sw, sh).unwrap();
         for (i, px) in source
@@ -6498,9 +6510,11 @@ mod tests {
             }
             assert_eq!(ROW_SCANS.get() - before, [8, 0][round], "round {round}");
         }
-        assert_eq!(runs.0[3], [(40, 2), (80, 0), (160, 2)]);
+        // B0584: split exactly (3: partial) where that stays in bound.
+        let row3 = [(20, 2), (40, 1), (80, 0), (90, 3), (110, 1), (120, 0), (160, 2)];
+        assert_eq!(runs.0[3], row3);
         assert_eq!(runs.0[4], [(160, 2)], "alternating: one mixed run");
-        assert_eq!(runs.0[5], [(32, 2), (64, 0), (96, 1), (160, 2)]);
+        assert_eq!(runs.0[5], [(20, 2), (32, 1), (64, 0), (96, 1), (120, 0), (160, 2)]);
         let bound = 2 * sw as usize / RUN_MIN + 3;
         assert!(runs.0.iter().all(|row| row.len() <= bound));
     }
