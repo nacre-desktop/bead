@@ -6474,3 +6474,38 @@ fn a_host_focus_with_a_page_switch_shows_the_input_of_the_new_page() {
     ease_for(&mut s, 1.);
     assert_eq!(s.stores.get("scroll"), Some(&Value::Number(150.)));
 }
+
+/// B0591: with a numeric `width`, `kit.FormRow` wraps a long description at what its control leaves and
+/// grows by the extra lines; a short one keeps the 56 px row.
+#[test]
+fn form_row_wraps_a_long_description_and_grows() {
+    let f = fixture();
+    write_palette(&f);
+    let long =
+        "A long help text that needs several lines to be read in full by whoever opens this page.";
+    fs::write(f.0.join("ui/main.luau"), format!(r#"local ui=require("bead.ui");local kit=require("bead.kit")
+return ui.Column{{id="page",width=400,height=400,gap=0,
+ kit.FormRow{{id="short",width=400,label="Short",description="Brief",ui.Box{{id="c1",width=60,height=24}}}},
+ ui.Text{{id="s",text="S",width=40,height=20}},
+ kit.FormRow{{id="long",width=400,label="Long",description="{long}",ui.Box{{id="c2",width=60,height=24}}}},
+ ui.Text{{id="l",text="L",width=40,height=20}}}}"#)).unwrap();
+    let s = session(&f);
+    let rect = |name: &str| {
+        s.current
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Text { text, rect, .. } if text == name => Some(*rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} not drawn"))
+    };
+    let (short, long_description) = (rect("S").y, rect(long));
+    let long_row = rect("L").y - short - 20.;
+    assert!((short - 56.).abs() < 0.01, "short row {short}");
+    assert!(
+        long_description.h >= 32.,
+        "description {long_description:?}"
+    );
+    assert!(long_row > 56.5, "long row {long_row}");
+}
