@@ -723,8 +723,11 @@ thread_local! {
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// B0584: a test reference turns fixes off (1: the edge band crop, 2: a strip's rows copied,
     /// 4: polylines drawn once, 8: exact row runs; B0592 16: a long clip splits only where a
-    /// corner box widens it; B0598 32: a stretched raster's first-paint copy).
+    /// corner box widens it; B0598 32: a stretched raster's first-paint copy; B0602 64: a fill's
+    /// hole cut out of its path).
     static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// B0602: the fills painted with their hole cut out of the path.
+    static HOLED_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -3106,8 +3109,12 @@ fn fill_interior(r: Rect, k: f32, t: Transform, clip: Damage, o: (u32, u32)) -> 
 /// B0574: a fill through `mask` (255 over its clip) that stores an opaque colour's `inner`
 /// directly. Under a mask tiny-skia drops its memset, so each pixel there ran mask_u8, load_dst,
 /// source_over and store for the same bytes (lowp, coverage and mask 255: div255(s * 255) = s,
-/// then s + div255(d * 0) = s). The mask is 0 there for the paint (a zero lane stores d, an
-/// all-zero chunk returns early), then 255 again.
+/// then s + div255(d * 0) = s). B0602: tiny-skia still walked every 16-px chunk of it under a
+/// zero mask, so the path, mapped as tiny-skia maps it, gets `inner` as a reversed contour at
+/// whole px: no span crosses it, and outside it each sub-scanline keeps its winding and its span
+/// ends (cut at whole px), so each pixel its coverage. Should a span reach in, the store below
+/// overwrites it. Else (and for the test reference) the mask is 0 there for the paint (a zero
+/// lane stores d, an all-zero chunk returns early), then 255 again.
 fn fill_holed(
     target: &mut PixmapMut<'_>,
     mask: &mut Mask,
@@ -3122,14 +3129,42 @@ fn fill_holed(
     let h = if OLD_FILL.get() { 0 } else { h };
     let (w, len) = (target.width() as usize, inner.w as usize);
     let rows = inner.y as usize..(inner.y + h) as usize;
-    for y in rows.clone() {
+    let cut = h > 0 && len > 0;
+    #[cfg(test)]
+    let cut = cut && B0584_OFF.get() & 64 == 0;
+    let holed = cut.then(|| {
+        let (x0, y0) = (inner.x as f32, inner.y as f32);
+        let (x1, y1) = ((inner.x + inner.w) as f32, (inner.y + h) as f32);
+        let mut b = PathBuilder::new();
+        b.push_path(&path.clone().transform(transform)?);
+        b.move_to(x0, y0);
+        b.line_to(x0, y1);
+        b.line_to(x1, y1);
+        b.line_to(x1, y0);
+        b.close();
+        b.finish()
+    });
+    let holed = holed.flatten();
+    let masked = if holed.is_some() { 0..0 } else { rows.clone() };
+    for y in masked.clone() {
         let s = y * w + inner.x as usize;
         mask.data_mut()[s..s + len].fill(0);
     }
-    target.fill_path(path, paint, FillRule::Winding, transform, Some(&*mask));
-    for y in rows {
+    match &holed {
+        Some(holed) => {
+            let identity = Transform::identity();
+            target.fill_path(holed, paint, FillRule::Winding, identity, Some(&*mask));
+            #[cfg(test)]
+            HOLED_FILLS.set(HOLED_FILLS.get() + 1);
+        }
+        None => target.fill_path(path, paint, FillRule::Winding, transform, Some(&*mask)),
+    }
+    for y in masked {
         let s = y * w + inner.x as usize;
         mask.data_mut()[s..s + len].fill(255);
+    }
+    for y in rows {
+        let s = y * w + inner.x as usize;
         let pixels = &mut target.data_mut()[s * 4..(s + len) * 4];
         pixels.as_chunks_mut::<4>().0.fill(fill);
         #[cfg(test)]
@@ -14389,6 +14424,127 @@ mod tests {
         let full = Damage::full(80, 64);
         draw(&[item(card, None)], (0., 0.), (80, 64), 1., full);
         assert_eq!(DIRECT_FILLS.get() - before, 43 * 39);
+    }
+    /// B0602: an opaque fill paints with its hole cut out of its path (tiny-skia walks no span
+    /// across it), with the pixels from before (`B0584_OFF` 64): cards, bordered frames and
+    /// clipped cards over a translucent fill, radii 0, 4, 12 and 24, scales 1-2, sub-pixel
+    /// origins, canvases from 40 × 30 px to a 2880 × 1800 window body, full damage and pieces.
+    #[test]
+    fn a_fill_with_its_hole_cut_out_paints_the_pixels_from_before() {
+        fn pair(
+            items: &[Item],
+            at: (f32, f32),
+            (w, h, s): (u32, u32, f32),
+            back: &[u8],
+            d: Damage,
+        ) -> (bool, usize) {
+            let draw = |off: u8| {
+                let mut bytes = back.to_vec();
+                let target = ShmTarget {
+                    bytes: &mut bytes,
+                    width: w,
+                    height: h,
+                    scale: s,
+                    format: PixelFormat::Rgba,
+                };
+                B0584_OFF.set(off);
+                paint_items(items, at, target, d, &mut RepairScratch::default(), &[]).unwrap();
+                B0584_OFF.set(0);
+                bytes
+            };
+            let before = HOLED_FILLS.get();
+            let old = draw(64);
+            assert_eq!(HOLED_FILLS.get(), before, "the reference cuts no hole");
+            let new = draw(0);
+            (old == new, HOLED_FILLS.get() - before)
+        }
+        let item = |primitive, clip| Item {
+            id: String::new(),
+            primitive,
+            clip,
+            raster: None,
+            image: None,
+        };
+        let opaque = [40, 70, 100, 255];
+        let frame = Some(([200, 30, 40, 180], 1.5));
+        let under = |w, h| Primitive::rounded(Rect::new(0., 0., w, h), 0., [10, 200, 90, 120]);
+        let mut cut = 0;
+        for scale in [1_f32, 1.25, 1.5, 2.] {
+            for (size, rect) in [
+                ((40., 30.), Rect::new(2.3, 1.6, 35.4, 26.7)),
+                ((160., 100.), Rect::new(10.4, 8.7, 140.3, 84.6)),
+            ] {
+                let (w, h) = ((size.0 * scale) as u32, (size.1 * scale) as u32);
+                let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+                let clip = Rect::new(
+                    rect.x + rect.w * 0.3,
+                    rect.y - 3.,
+                    rect.w * 0.5,
+                    rect.h * 0.8,
+                );
+                // A corner, a band across and a side strip.
+                let pieces = [
+                    Rect::new(0., 0., size.0 * 0.4, size.1 * 0.3),
+                    Rect::new(0., size.1 * 0.4, size.0, size.1 * 0.2),
+                    Rect::new(size.0 * 0.8, 0., size.0 * 0.2, size.1),
+                ]
+                .map(|p| p.pixels(scale, w, h));
+                for radius in [0., 4., 12., 24.] {
+                    for (border, clip) in [(None, None), (frame, None), (None, Some(clip))] {
+                        let fill = Primitive::Rounded {
+                            rect,
+                            radius,
+                            fill: opaque,
+                            border,
+                            radial: None,
+                        };
+                        let items = [item(under(size.0, size.1), None), item(fill, clip)];
+                        for at in [(0., 0.), (0.5, -0.25), (-2.25, 1.125), (0.3333, -0.6667)] {
+                            for d in std::iter::once(Damage::full(w, h)).chain(pieces) {
+                                let (same, n) = pair(&items, at, (w, h, scale), &back, d);
+                                let case = format!("s{scale} r{radius} {border:?} {clip:?} {at:?}");
+                                assert!(same, "{case} {d:?}: not the pixels from before");
+                                cut += n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cut > 0);
+        // The window body of a 2880 × 1800 output (borderless, and framed), full damage (a
+        // rescale, a first paint) cutting its hole, and a corner piece.
+        let (w, h) = (2880, 1800);
+        let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        for (scale, at, radius, border) in [
+            (1_f32, (0., 0.), 12., None),
+            (1.25, (0.3333, -0.6667), 24., frame),
+            (1.5, (0., 0.), 12., None),
+            (2., (0.5, -0.25), 4., None),
+        ] {
+            let (lw, lh) = (w as f32 / scale, h as f32 / scale);
+            let fill = Primitive::Rounded {
+                rect: Rect::new(12.5, 9.25, lw - 25.3, lh - 20.1),
+                radius,
+                fill: opaque,
+                border,
+                radial: None,
+            };
+            let items = [item(under(lw, lh), None), item(fill, None)];
+            let corner = Rect::new(0., 0., 300., 200.).pixels(scale, w, h);
+            for d in [Damage::full(w, h), corner] {
+                let (same, n) = pair(&items, at, (w, h, scale), &back, d);
+                assert!(
+                    same,
+                    "body s{scale} r{radius} {d:?}: not the pixels from before"
+                );
+                let full = d == Damage::full(w, h);
+                assert!(
+                    n >= 1 && (n == 1 || !full),
+                    "body s{scale} r{radius} {d:?}: {n} cut"
+                );
+            }
+        }
     }
     /// B0584: a borderless opaque body's piece clear of its corners (a side strip, an end band)
     /// stores its 255 band directly and sends tiny-skia only the edge band beside it, at either
