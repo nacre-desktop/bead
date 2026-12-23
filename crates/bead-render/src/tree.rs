@@ -729,6 +729,10 @@ thread_local! {
     static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// B0602: the fills painted with their hole cut out of the path.
     static HOLED_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// B0608: the over-budget fills painted without the full mask; a test reference paints every
+    /// one through it (`FULL_MASK`).
+    static BARE_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -4488,15 +4492,53 @@ fn paint_items_on(
                             // curve while writes remain restricted to this clip.
                             mask = None;
                             repair_scratch.release();
-                            let full_mask_bytes = (width as usize)
-                                .checked_mul(height as usize)
-                                .ok_or("repair mask overflow")?;
-                            let mask_charge = repair_scratch.charge_mask(full_mask_bytes)?;
-                            let mut full_mask =
-                                Mask::new(width, height).ok_or("full repair mask")?;
-                            for row in clip.y..clip.y + clip.h {
-                                let start = (row * width + clip.x) as usize;
-                                full_mask.data_mut()[start..start + clip.w as usize].fill(255);
+                            // B0608: tiny-skia blends a translucent paint (only an opaque one
+                            // becomes a Source fill) unmasked as through a 255 mask. So where
+                            // few px of its padded bounds `b` lie past this clip, it paints
+                            // without the mask and those px are put back.
+                            let reach = b.pixels(scale, width, height).union(clip);
+                            let area = |d: Damage| d.w as usize * d.h as usize;
+                            let past = area(reach) - area(clip);
+                            let bare = fill[3] < 255
+                                && border.is_none_or(|(c, _)| c[3] < 255)
+                                && past * 8 <= area(clip);
+                            #[cfg(test)]
+                            let bare = bare && !FULL_MASK.get();
+                            #[cfg(test)]
+                            BARE_FILLS.set(BARE_FILLS.get() + usize::from(bare));
+                            // A row of `reach`: its spans beside the clip, or all of it.
+                            let beside = |row: u32| {
+                                let at = |x: u32| (row * width + x) as usize * 4;
+                                let (l, r) = if (clip.y..clip.y + clip.h).contains(&row) {
+                                    (clip.x, clip.x + clip.w)
+                                } else {
+                                    (reach.x + reach.w, reach.x + reach.w)
+                                };
+                                [at(reach.x)..at(l), at(r)..at(reach.x + reach.w)]
+                            };
+                            let held = if bare {
+                                past * 4
+                            } else {
+                                (width as usize)
+                                    .checked_mul(height as usize)
+                                    .ok_or("repair mask overflow")?
+                            };
+                            let mask_charge = repair_scratch.charge_mask(held)?;
+                            let mut kept = Vec::with_capacity(if bare { held } else { 0 });
+                            let mut full_mask = None;
+                            if bare {
+                                for row in reach.y..reach.y + reach.h {
+                                    for s in beside(row) {
+                                        kept.extend_from_slice(&bytes[s]);
+                                    }
+                                }
+                            } else {
+                                let m = full_mask
+                                    .insert(Mask::new(width, height).ok_or("full repair mask")?);
+                                for row in clip.y..clip.y + clip.h {
+                                    let start = (row * width + clip.x) as usize;
+                                    m.data_mut()[start..start + clip.w as usize].fill(255);
+                                }
                             }
                             {
                                 let mut full = PixmapMut::from_bytes(bytes, width, height)
@@ -4510,7 +4552,7 @@ fn paint_items_on(
                                     &color,
                                     FillRule::Winding,
                                     transform,
-                                    Some(&full_mask),
+                                    full_mask.as_ref(),
                                 );
                                 if let Some((rgba, line)) = border {
                                     color.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
@@ -4522,8 +4564,16 @@ fn paint_items_on(
                                             ..Stroke::default()
                                         },
                                         transform,
-                                        Some(&full_mask),
+                                        full_mask.as_ref(),
                                     );
+                                }
+                            }
+                            let mut kept = kept.as_slice();
+                            for row in (reach.y..reach.y + reach.h).filter(|_| bare) {
+                                for s in beside(row) {
+                                    let (head, rest) = kept.split_at(s.len());
+                                    bytes[s].copy_from_slice(head);
+                                    kept = rest;
                                 }
                             }
                             drop(full_mask);
@@ -14822,6 +14872,112 @@ mod tests {
                 );
             }
         }
+    }
+    /// B0608: an over-budget piece of a translucent fill paints without the full mask, the px of
+    /// its padded bounds past the clip put back, with the pixels from before (`FULL_MASK`) over
+    /// random pixels: radii 0 and 12, scales 1, 1.25 and 1.5, sub-pixel origins, alphas 0.04, 0.5
+    /// and 0.99, borders of 1.5 and 0.5 px (a hairline), damage around the fill or cutting 1 or
+    /// 3 px off its edges. An opaque fill or border, or a clip small beside its fill, keeps the
+    /// mask. graph-demo's canvas card at 2880 × 1800, whose middle piece is over the cap, does not.
+    #[test]
+    fn an_over_budget_translucent_fill_paints_the_pixels_from_before() {
+        fn pair(
+            items: &[Item],
+            at: (f32, f32),
+            (w, h, s): (u32, u32, f32),
+            back: &[u8],
+            (d, limit): (Damage, usize),
+        ) -> (bool, usize) {
+            let draw = |full: bool| {
+                let mut bytes = back.to_vec();
+                let target = ShmTarget {
+                    bytes: &mut bytes,
+                    width: w,
+                    height: h,
+                    scale: s,
+                    format: PixelFormat::Rgba,
+                };
+                let mut scratch = RepairScratch {
+                    limit,
+                    ..RepairScratch::default()
+                };
+                FULL_MASK.set(full);
+                paint_items_on(items, at, target, d, &mut scratch, &[], true).unwrap();
+                FULL_MASK.set(false);
+                bytes
+            };
+            let before = BARE_FILLS.get();
+            let old = draw(true);
+            assert_eq!(BARE_FILLS.get(), before, "the reference masks every fill");
+            let new = draw(false);
+            (old == new, BARE_FILLS.get() - before)
+        }
+        let item = |rect, radius, fill, border| Item {
+            id: String::new(),
+            primitive: Primitive::Rounded {
+                rect,
+                radius,
+                fill,
+                border,
+                radial: None,
+            },
+            clip: None,
+            raster: None,
+            image: None,
+        };
+        let rect = Rect::new(10.4, 8.7, 600.3, 380.6);
+        let tint = |a| [40, 70, 100, a];
+        let mut paints = Vec::new();
+        for a in [255, 10, 128, 252] {
+            for border in [None, Some((tint(180), 1.5)), Some((tint(90), 0.5))] {
+                paints.push((tint(a), border));
+            }
+        }
+        paints.push((tint(128), Some((tint(255), 1.5))));
+        let span = |x: u32, y: u32, right: u32, bottom: u32| Damage {
+            x,
+            y,
+            w: right - x,
+            h: bottom - y,
+        };
+        let mut bare = 0;
+        for scale in [1_f32, 1.25, 1.5] {
+            let (w, h) = ((640. * scale) as u32, (400. * scale) as u32);
+            let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+            for at in [(0., 0.), (0.3333, -0.6667)] {
+                let px = rect.translated(at.0, at.1).pixels(scale, w, h);
+                let (x, y, right, bottom) = (px.x, px.y, px.x + px.w, px.y + px.h);
+                // Around the fill, 1 px off its right and bottom, 3 px off its left and top (all
+                // wide), and a small piece inside it.
+                let damage = [
+                    (span(x - 4, y - 4, right + 4, bottom + 4), true),
+                    (span(x - 4, y - 4, right - 1, bottom - 1), true),
+                    (span(x + 3, y + 3, right + 4, bottom + 4), true),
+                    (span(x + 40, y + 30, x + 60, y + 42), false),
+                ];
+                for radius in [0., 12.] {
+                    for &(fill, border) in &paints {
+                        let items = [item(rect, radius, fill, border)];
+                        let translucent = fill[3] < 255 && border.is_none_or(|(c, _)| c[3] < 255);
+                        for (d, wide) in damage {
+                            let (same, n) = pair(&items, at, (w, h, scale), &back, (d, 1));
+                            let case =
+                                format!("s{scale} r{radius} {fill:?} {border:?} {at:?} {d:?}");
+                            assert!(same, "{case}: not the pixels from before");
+                            assert_eq!(n > 0, translucent && wide, "{case}: {n} unmasked");
+                            bare += n;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bare > 0);
+        // graph-demo's card: its corners take the scratch, its middle piece paints unmasked.
+        let (w, h) = (2880, 1800);
+        let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let card = [item(Rect::new(12., 12., 1892., 1112.), 8., tint(10), None)];
+        let d = (span(18, 18, 2856, 1686), 0);
+        assert_eq!(pair(&card, (0., 0.), (w, h, 1.5), &back, d), (true, 1));
     }
     /// B0584: a borderless opaque body's piece clear of its corners (a side strip, an end band)
     /// stores its 255 band directly and sends tiny-skia only the edge band beside it, at either
