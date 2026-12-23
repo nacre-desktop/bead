@@ -2,7 +2,7 @@
 //! Retained subtree ownership and immutable local rasters, independent of pose/clip.
 use crate::{
     CpuRenderer, Damage, PixelFormat, Primitive, Rect, Renderer, Result, Scene, ShmTarget,
-    damage::KEYS,
+    damage::KEYS, stretch_index,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -3598,20 +3598,6 @@ fn blend_over(
             }
         }
     }
-}
-/// B0428: the texel drawn at `i` of `n` from `s`: `cut` at each end 1:1, the rest nearest in the
-/// f32 math of tiny-skia's Pad/Nearest `draw_pixmap`, so a shadow is `crate::shadow_raster`'s.
-fn stretch_index(i: u32, n: u32, s: u32, cut: u32) -> u32 {
-    if n == s || i < cut {
-        return i;
-    }
-    if i >= n.saturating_sub(cut) {
-        return s - (n - i);
-    }
-    let span = (s - 2 * cut) as f32;
-    let inverse = 1. / ((n - 2 * cut) as f32 / span);
-    let at = (i as f32 + 0.5) * inverse + -(cut as f32) * inverse;
-    cut + at.clamp(0., f32::from_bits(span.to_bits() - 1)) as u32
 }
 /// Length of the leading run of pixels whose alpha is `alpha`, checked eight pixels at a time.
 fn alpha_run(pixels: &[[u8; 4]], alpha: u8) -> usize {

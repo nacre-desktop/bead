@@ -2737,9 +2737,9 @@ fn nine_copies(template: &Pixmap, (w, h): (u32, u32), cut: u32) -> Result<Pixmap
     }
     Ok(result)
 }
-/// B0428's `tree::stretch_index` (private there): the texel drawn at `i` of `n` from `s`, `cut` at
-/// each end 1:1, the rest nearest in the f32 math of tiny-skia's Pad/Nearest `draw_pixmap`.
-fn stretch_index(i: u32, n: u32, s: u32, cut: u32) -> u32 {
+/// B0428: the texel drawn at `i` of `n` from `s`, `cut` at each end 1:1, the rest nearest in the
+/// f32 math of tiny-skia's Pad/Nearest `draw_pixmap` (also the stretched raster copy in `tree`).
+pub(crate) fn stretch_index(i: u32, n: u32, s: u32, cut: u32) -> u32 {
     if n == s || i < cut {
         return i;
     }
