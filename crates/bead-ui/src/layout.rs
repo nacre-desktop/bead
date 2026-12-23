@@ -2106,8 +2106,8 @@ pub fn layout(
         let layer_index = out.scene.layers.len();
         let own_start = out.scene.primitives.len();
         out.scene.layers.push(bead_render::SceneLayer {
-            id: view.id.clone(),
-            parent: parent_layer.map(str::to_owned),
+            id: view.id.as_str().into(),
+            parent: parent_layer.map(Into::into),
             own: own_start..own_start,
             subtree_end: own_start,
             bounds: r,

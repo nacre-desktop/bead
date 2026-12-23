@@ -1448,13 +1448,13 @@ impl Planes {
             let p = l.scroll.filter(|p| inside(p.clip))?;
             let live = self
                 .0
-                .get(&(target.clone(), l.id.clone()))
+                .get(&(target.clone(), l.id.to_string()))
                 .map_or(p.offset, |e| e.live);
             ((live + delta as f32).min(p.limit).max(0.) != live).then_some((l, p, live))
         })?;
         let e = self
             .0
-            .entry((target.clone(), layer.id.clone()))
+            .entry((target.clone(), layer.id.to_string()))
             .or_insert(Live {
                 live,
                 baked: p.offset,
@@ -1475,10 +1475,10 @@ impl Planes {
             let margin = (p.interest.h - p.clip.h) / 4.;
             e.due = e.sent.is_empty()
                 && ((lo > 0. && next - lo < margin) || (hi < p.limit && hi - next < margin));
-            return Some((layer.id.clone(), None, false));
+            return Some((layer.id.to_string(), None, false));
         }
         e.live = next;
-        Some((layer.id.clone(), Some(e.send(delta, now)), moving))
+        Some((layer.id.to_string(), Some(e.send(delta, now)), moving))
     }
     /// An offset other than baked + a prefix of the syncs in flight is a worker write (keys,
     /// Luau, clamp, reload): `live` takes it. True when that stopped a plane main was moving.
@@ -1560,7 +1560,7 @@ impl Planes {
         let (mut shifts, mut clips) = (Vec::new(), Vec::new());
         for l in layers {
             let Some(p) = l.scroll else { continue };
-            let Some(e) = self.0.get_mut(&(target.clone(), l.id.clone())) else {
+            let Some(e) = self.0.get_mut(&(target.clone(), l.id.to_string())) else {
                 continue;
             };
             let (lo, hi) = span(l, &p);

@@ -2178,7 +2178,7 @@ impl TreeCache {
         let mut owned = vec![false; start];
         for (layer, pose) in scene.layers[..first].iter().zip(&previous.layers) {
             if pose.layer.id != layer.id
-                || pose.layer.parent != layer.parent
+                || pose.layer.parent.as_deref() != layer.parent.as_deref()
                 || pose.bounds != layer.bounds
                 || pose.layer.own.len() != layer.own.len()
                 || layer.own.end > start
@@ -2319,8 +2319,8 @@ impl TreeCache {
             let own: Vec<String> = layer.own.clone().map(|i| items[i].id.clone()).collect();
             let child_ids: Vec<String> = child_ids.into_iter().map(str::to_owned).collect();
             let bytes = 192
-                + 2 * layer.id.capacity()
-                + layer.parent.as_ref().map_or(0, String::capacity)
+                + 2 * layer.id.len()
+                + layer.parent.as_deref().map_or(0, str::len)
                 + (own.capacity() + child_ids.capacity()) * std::mem::size_of::<String>()
                 + own
                     .iter()
@@ -2353,8 +2353,8 @@ impl TreeCache {
                 (
                     Arc::new(RetainedLayer {
                         _charge: charge,
-                        id: layer.id.clone(),
-                        parent: layer.parent.clone(),
+                        id: layer.id.to_string(),
+                        parent: layer.parent.as_deref().map(str::to_owned),
                         own,
                         children: child_ids,
                         key,
@@ -10563,7 +10563,7 @@ mod tests {
             .collect();
         replacement.layers = (0..1025)
             .map(|index| crate::SceneLayer {
-                id: format!("row-{index}"),
+                id: format!("row-{index}").into(),
                 parent: None,
                 own: index..index + 1,
                 subtree_end: index + 1,
@@ -11874,7 +11874,7 @@ mod tests {
         assert_eq!(cache.node_updates, updates + 1);
 
         // Empty layer IDs historically share the unowned-primitive fallback.
-        after.layers[0].id.clear();
+        after.layers[0].id = "".into();
         cache.prepare(&after, 1.).unwrap();
         assert_eq!(
             cache.frame.as_ref().unwrap().items[1].id,
@@ -11899,8 +11899,8 @@ mod tests {
         };
         scene.primitives = vec![shadow, fill.clone()];
         let layer = |id: String, parent: Option<&str>, at: usize, end: usize| crate::SceneLayer {
-            id,
-            parent: parent.map(str::to_owned),
+            id: id.into(),
+            parent: parent.map(Into::into),
             own: at..at + 2,
             subtree_end: end,
             bounds: Rect::new(2., 2., 20., 16.),
@@ -12683,7 +12683,7 @@ mod tests {
             });
             scene.clips.insert(index, Rect::new(0., 0., 32., 24.));
             scene.layers.push(crate::SceneLayer {
-                id: format!("wallpaper-{row}"),
+                id: format!("wallpaper-{row}").into(),
                 parent: None,
                 own: index..index + 1,
                 subtree_end: index + 1,
@@ -13229,7 +13229,10 @@ mod tests {
                     assert_eq!(cache.nodes.len(), scene.layers.len());
                     assert!(cache.entries.keys().all(|(id, bits)| {
                         *bits == scale.to_bits()
-                            && scene.layers.iter().any(|layer| id.starts_with(&layer.id))
+                            && scene
+                                .layers
+                                .iter()
+                                .any(|layer| id.starts_with(layer.id.as_str()))
                     }));
                     if let Some(previous) = previous {
                         let current_frame_charge = frame._accounting.as_ref().unwrap().bytes();

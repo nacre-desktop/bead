@@ -604,13 +604,73 @@ impl Motion {
 /// Retained logical ownership; own primitives precede the ordered child layers.
 #[derive(Clone, Debug)]
 pub struct SceneLayer {
-    pub id: String,
-    pub parent: Option<String>,
+    pub id: LayerId,
+    pub parent: Option<LayerId>,
     pub own: std::ops::Range<usize>,
     pub subtree_end: usize,
     pub bounds: Rect,
     /// A `ui.Scroll`'s plane (B0419); its content is `own.end..subtree_end`.
     pub scroll: Option<ScrollPlane>,
+}
+/// B0601: a layer's id. Every copy of a scene shares one string, so a patch or a staged copy
+/// copies no id. It compares, hashes, orders and prints (`Debug` too) as the `String` it was.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerId(Arc<str>);
+impl LayerId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::ops::Deref for LayerId {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for LayerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+impl std::fmt::Display for LayerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl From<&str> for LayerId {
+    fn from(id: &str) -> Self {
+        Self(id.into())
+    }
+}
+impl From<String> for LayerId {
+    fn from(id: String) -> Self {
+        Self(id.into())
+    }
+}
+macro_rules! layer_id_eq {
+    ($($other:ty),*) => {$(
+        impl PartialEq<$other> for LayerId {
+            fn eq(&self, other: &$other) -> bool {
+                *self.0 == **other
+            }
+        }
+        impl PartialEq<LayerId> for $other {
+            fn eq(&self, other: &LayerId) -> bool {
+                **self == *other.0
+            }
+        }
+    )*};
+}
+layer_id_eq!(&str, String);
+impl PartialEq<str> for LayerId {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+impl PartialEq<LayerId> for str {
+    fn eq(&self, other: &LayerId) -> bool {
+        *self == *other.0
+    }
 }
 /// A scroll viewport whose content moves as one (B0419, spec 0286). Rects are in scene px;
 /// `ready` is in content px, where 0 is the content's top (`bounds.y - offset` in the scene).
@@ -3838,6 +3898,18 @@ fn boundary_x(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_layer_id_debugs_compares_and_hashes_as_its_string() {
+        use super::LayerId;
+        use std::hash::BuildHasher;
+        let (id, owned) = (LayerId::from("a\"b"), String::from("a\"b"));
+        assert_eq!(format!("{id:?}"), format!("{owned:?}"));
+        assert_eq!(format!("{id}"), owned);
+        assert!(id == "a\"b" && id == owned && *"a\"b" == id && owned == id);
+        assert_eq!(id, LayerId::from(owned.clone()));
+        let hasher = std::hash::RandomState::new();
+        assert_eq!(hasher.hash_one(&id), hasher.hash_one(&owned));
+    }
     #[test]
     fn a_renderer_without_an_override_takes_the_worker_path() {
         use super::{CpuRenderer, Rect, Renderer};

@@ -459,14 +459,36 @@ fn hover_patch_recolours_in_place_and_equals_a_full_rebuild() {
     );
 }
 
+/// Each layer's id and parent address, by id.
+fn id_addresses(scene: &Scene) -> BTreeMap<String, (usize, Option<usize>)> {
+    let address = |id: &str| id.as_ptr() as usize;
+    let layers = scene
+        .layers
+        .iter()
+        .filter(|l| !l.id.starts_with("@scrollbar:"));
+    layers
+        .map(|l| {
+            (
+                l.id.to_string(),
+                (address(&l.id), l.parent.as_deref().map(address)),
+            )
+        })
+        .collect()
+}
 /// B0601: a hover recolour, a hover box insert (which renumbers the layers) and a press shown only
-/// by its pose hand on the cached node vec; an input's text patch copies it, leaving the cache.
+/// by its pose hand on the cached node vec and layer id strings; an input's text patch copies the
+/// nodes, leaving the cache.
 #[test]
 fn patches_share_the_cached_nodes_until_one_writes_a_node() {
     let view = HOVER_VIEW.replace("'onSurfaceVariant',", "'onSurfaceVariant',press_scale=0.9,");
     let (_fixture, mut session) = interaction_fixture(&view, HOVER_BEHAVIOR);
     let (_reference_fixture, mut reference) = interaction_fixture(&view, HOVER_BEHAVIOR);
     let cached = session.view_nodes().as_ptr();
+    let ids = id_addresses(&session.current);
+    let shared = |session: &Session| {
+        let now = id_addresses(&session.current);
+        ids.iter().all(|(id, at)| now.get(id) == Some(at))
+    };
     let pressed = |on| BTreeMap::from([("bead.pressed".into(), Value::Bool(on))]);
     for (step, press) in [
         ("solid", None),
@@ -489,6 +511,7 @@ fn patches_share_the_cached_nodes_until_one_writes_a_node() {
             cached,
             "{step} shares the nodes"
         );
+        assert!(shared(&session), "{step} shares the layer ids");
     }
     let released = session.update(pressed(false)).unwrap().unwrap();
     session.commit(released);
@@ -498,6 +521,7 @@ fn patches_share_the_cached_nodes_until_one_writes_a_node() {
         cached,
         "the press frames too"
     );
+    assert!(shared(&session), "the press frames share the layer ids");
     let hits = patch_hits();
     let typed = BTreeMap::from([("field".into(), Value::Text("Next".into()))]);
     let scene = session.update(typed.clone()).unwrap().unwrap();
@@ -2251,7 +2275,7 @@ const PLANE_BEHAVIOR: &str = "return {stores={scroll=100},actions={},computed={}
 fn plane_of(scene: &Scene) -> (String, bead_render::ScrollPlane) {
     let layer = scene.layers.iter().find(|l| l.scroll.is_some());
     let layer = layer.expect("a scroll plane");
-    (layer.id.clone(), layer.scroll.unwrap())
+    (layer.id.to_string(), layer.scroll.unwrap())
 }
 fn scrolling(id: &str) -> BTreeMap<String, Value> {
     BTreeMap::from([("bead.scrolling".into(), Value::Text(id.into()))])

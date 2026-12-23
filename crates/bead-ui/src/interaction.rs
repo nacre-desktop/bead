@@ -479,7 +479,7 @@ impl Session {
                     .layers
                     .iter()
                     .find(|layer| layer.id == id)
-                    .and_then(|layer| layer.parent.clone());
+                    .and_then(|layer| layer.parent.as_deref().map(str::to_owned));
             }
             target
         } else {

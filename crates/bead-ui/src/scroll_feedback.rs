@@ -175,7 +175,7 @@ impl Feedback {
                 .clips
                 .insert(index, node.clip.map_or(viewport, |c| c.intersect(viewport)));
             scene.layers.push(SceneLayer {
-                id: format!("@scrollbar:{}", node.id),
+                id: format!("@scrollbar:{}", node.id).into(),
                 parent: None,
                 own: index..index + 1,
                 subtree_end: index + 1,
