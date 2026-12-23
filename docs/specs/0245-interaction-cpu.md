@@ -604,6 +604,19 @@ already band-only (`clip_difference`, `grown_band`).
   (`a_fill_with_its_hole_cut_out_paints_the_pixels_from_before`, up to a 2880 × 1800 body), and
   in fp profiles beside a training a hello-window rescale frame fell from 50.4 to 26.8 Mcycles
   (−47 %) and a kit-gallery one from 118.6 to 82.2 (−31 %).
+- B0605: a CPU panel whose named body resizes at rest (a status peek growing or shrinking) no
+  longer builds an edge template per bake, since no frame posed at rest draws an edge band: the
+  worker hands off none for a bake at rest (its open slide finished, no visibility change since)
+  whose body moved while a newer bake is armed, the presenter adopts a frame's templates as one
+  set and builds nothing on adopt (a reveal pose of a frame without them builds its own once, in
+  its first pose: about 1 Mcycle on the UI thread for a close that starts mid-resize), and
+  `ensure_edge` skips a body shorter than 2 × `EDGE_MIN_REVEALED`, which no reveal pose reads.
+  Adopting used to append each new key and never evict, so a presenter held one template per
+  resize bake (6 after 6 bakes in the test, now at most 2). The pixels are those from before
+  (`a_body_resizing_at_rest_builds_no_edge_per_bake_and_paints_the_same`), and in fp profiles
+  beside a training the worker's `ensure_edge` fell from 1.30 to 0.05 Mcycles a frame in a
+  bar-with-panels status grow (−16 % of the phase) and from 0.85 to 0 in a shrink (−14 %), with
+  none moved to the UI thread.
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

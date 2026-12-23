@@ -798,9 +798,10 @@ fn bake(
     cache: &mut bead_render::tree::TreeCache,
     scene: &mut Scene,
     scales: &[f32],
+    hand_off: bool,
 ) -> Result<(), String> {
     scene.prepared.clear();
-    cache.hand_off_edges = true;
+    cache.hand_off_edges = hand_off;
     cache.retain_scales(scales);
     for &scale in scales {
         cache.prepare(scene, scale).map_err(|e| e.to_string())?;
@@ -847,8 +848,15 @@ pub(crate) fn bake_fallback(
     policy: bead_render::tree::ImagePolicy,
 ) -> Result<std::collections::BTreeMap<u32, Arc<bead_render::tree::Frame>>, String> {
     let mut cache = bead_render::tree::TreeCache::default().with_image_policy(policy);
-    bake(&mut cache, &mut scene, scales)?;
+    bake(&mut cache, &mut scene, scales, true)?;
     Ok(scene.prepared)
+}
+/// B0605: whether a bake hands its edge templates to the presenter. A body that moved at rest
+/// (the open slide finished, no visibility change since) while a newer bake is armed hands off
+/// none: that frame is posed at rest, and a reveal pose of it builds its own (the same pixels).
+fn hands_off(at_rest: bool, armed: bool, body: Option<Rect>, last: &mut Option<Rect>) -> bool {
+    let moved = std::mem::replace(last, body) != body;
+    !(at_rest && armed && moved)
 }
 /// B0545: an image a budget refused; the draw that meets it asks again, so it is no failure.
 pub(crate) fn budget_refusal(error: &str) -> bool {
@@ -1112,6 +1120,9 @@ impl SceneSource for Source {
                 // B0363: once an open scene was staged, a close must reach the host before stages settle.
                 let mut opened = false;
                 let mut needs_trim = false;
+                // B0605: whether the open slide finished (no visibility change since), and the
+                // body of the last bake (`hands_off`).
+                let (mut at_rest, mut last_body) = (false, None);
                 let mut accepted_resource_revision = None;
                 let mut mirrored = Arc::new(Mirror::default());
                 // B0586: whether the last source call read `mirrored` (a no-op hover may share it).
@@ -1242,7 +1253,10 @@ impl SceneSource for Source {
                             }
                         }
                         Job::FrameInterval(interval) => source.frame_interval(interval),
-                        Job::SlideFinished(open) => source.slide_finished(open),
+                        Job::SlideFinished(open) => {
+                            at_rest = open;
+                            source.slide_finished(open)
+                        }
                         Job::Viewport(w, h) => {
                             source.viewport(w, h);
                         }
@@ -1284,6 +1298,7 @@ impl SceneSource for Source {
                             // Detaching or docking gives the panel another look: once it
                             // is accepted, the rasters only the old look used can go.
                             let look_change = matches!(event, UiEvent::PanelDetached(_));
+                            at_rest &= !matches!(event, UiEvent::PanelVisibility(_));
                             let baked_after = cache.serial();
                             let wallpaper_palette =
                                 if let UiEvent::WallpaperPalette(values) = &event
@@ -1401,7 +1416,13 @@ impl SceneSource for Source {
                             let bake_profile = bead_core::profile::Span::new("bake");
                             let (bake_cpu, bake_builds) =
                                 (bead_core::profile::thread_cpu_ns(), cache.builds);
-                            let mut baked = bake(&mut cache, &mut scene, &scales);
+                            let hand_off = hands_off(
+                                at_rest,
+                                source.wakeup_at().is_some(),
+                                scene.motion.as_ref().and_then(|motion| motion.body),
+                                &mut last_body,
+                            );
+                            let mut baked = bake(&mut cache, &mut scene, &scales, hand_off);
                             if baked
                                 .as_ref()
                                 .err()
@@ -1436,8 +1457,8 @@ impl SceneSource for Source {
                                         }
                                     }
                                 };
-                                baked =
-                                    release.and_then(|()| bake(&mut cache, &mut scene, &scales));
+                                baked = release
+                                    .and_then(|()| bake(&mut cache, &mut scene, &scales, hand_off));
                             }
                             if let Err(error) = baked {
                                 wakeup(UiEvent::Worker(Arc::new(Packet {
@@ -1571,7 +1592,7 @@ impl SceneSource for Source {
                                             }
                                             Err(error) => {
                                                 let mut overlay = source.error_scene(error.clone());
-                                                if bake(&mut cache, &mut overlay, &scales).is_ok() {
+                                                if bake(&mut cache, &mut overlay, &scales, true).is_ok() {
                                                     wakeup(UiEvent::Worker(Arc::new(Packet {
                                                         resume,
                                                         animation_frame,
@@ -2054,7 +2075,7 @@ pub(crate) mod tests {
             });
             let mut cache = bead_render::tree::TreeCache::default()
                 .with_image_policy(bead_render::tree::ImagePolicy::UploadOnly);
-            bake(&mut cache, &mut fixture, &[1.]).unwrap();
+            bake(&mut cache, &mut fixture, &[1.], true).unwrap();
             let source_frame = fixture.prepared[&1_f32.to_bits()].clone();
             assert!(source_frame.items[0].image.is_some());
             let mut renderer = bead_render::tree::TreeCpuRenderer::default();
@@ -2180,7 +2201,7 @@ pub(crate) mod tests {
         let policy = bead_render::tree::ImagePolicy::UploadOnly;
         let mut cache = bead_render::tree::TreeCache::default().with_image_policy(policy);
         let mut first = sized(8.);
-        bake(&mut cache, &mut first, &[1.]).unwrap();
+        bake(&mut cache, &mut first, &[1.], true).unwrap();
         let error = bead_render::tree::TreeCpuRenderer::default()
             .prepare_on_ui(&first, 1.)
             .unwrap_err();
@@ -2241,7 +2262,7 @@ pub(crate) mod tests {
         let policy = bead_render::tree::ImagePolicy::UploadOnly;
         let mut cache = bead_render::tree::TreeCache::default().with_image_policy(policy);
         let mut first = image(8.);
-        bake(&mut cache, &mut first, &[1.]).unwrap();
+        bake(&mut cache, &mut first, &[1.], true).unwrap();
         let mut presenter = bead_render::tree::TreeCpuRenderer::default();
         let request = presenter
             .prepare_on_ui(&first, 1.)
@@ -2256,7 +2277,7 @@ pub(crate) mod tests {
         ));
         // The next scene's bake is paintable as is: no second PrepareCpu.
         let mut next = image(12.);
-        bake(&mut cache, &mut next, &[1.]).unwrap();
+        bake(&mut cache, &mut next, &[1.], true).unwrap();
         let item = &next.prepared[&1_f32.to_bits()].items[0];
         assert!(
             item.raster.is_some() && item.image.is_none(),
@@ -2334,7 +2355,7 @@ pub(crate) mod tests {
         });
         let policy = ImagePolicy::Dense;
         let mut cache = bead_render::tree::TreeCache::default().with_image_policy(policy);
-        bake(&mut cache, &mut view, &[1.]).unwrap();
+        bake(&mut cache, &mut view, &[1.], true).unwrap();
         let edit = |text: &str| {
             let mut edited = view.clone();
             if let Primitive::Text { text: row, .. } = &mut edited.primitives[1] {
@@ -2361,7 +2382,7 @@ pub(crate) mod tests {
         assert!(presenter.cache.frame.is_none(), "a frozen snapshot");
 
         let mut first = edit("first edit");
-        bake(&mut cache, &mut first, &[1.]).unwrap();
+        bake(&mut cache, &mut first, &[1.], true).unwrap();
         let resumed = presenter.prepare_on_ui(&first, 1.);
         let error = resumed.as_ref().err();
         if let Some(pending) = error.and_then(|e| e.downcast_ref::<CpuResourcesPending>()) {
@@ -2375,7 +2396,7 @@ pub(crate) mod tests {
         }
         let builds = cache.builds;
         let mut second = edit("second edit");
-        bake(&mut cache, &mut second, &[1.]).unwrap();
+        bake(&mut cache, &mut second, &[1.], true).unwrap();
         assert_eq!(cache.builds, builds + 1, "only the edited text rebuilds");
         assert!(
             resumed.is_ok(),
@@ -2492,6 +2513,33 @@ pub(crate) mod tests {
         source.slide_finished(false);
         assert!(matches!(receiver.try_recv(), Ok(Job::SlideFinished(true))));
         assert!(matches!(receiver.try_recv(), Ok(Job::SlideFinished(false))));
+    }
+
+    /// B0605: a bake hands off no edge template only at rest, armed, with its body moved.
+    #[test]
+    fn a_body_moving_at_rest_while_armed_hands_off_no_edge_template() {
+        let tall = |h: f32| Some(Rect::new(0., 0., 320., h));
+        // (case, at rest, armed, body, hands off), in production order.
+        let rows = [
+            ("open", false, true, tall(120.), true),
+            ("open slide frame", false, true, tall(120.), true),
+            ("grow tick", true, true, tall(140.), false),
+            ("grow tick", true, true, tall(160.), false),
+            ("final tick", true, false, tall(180.), true),
+            ("colour-only tick", true, true, tall(180.), true),
+            ("shrink tick", true, true, tall(170.), false),
+            ("mid-shrink close", false, true, tall(160.), true),
+            ("close tick", false, true, tall(150.), true),
+            ("reopen, settled", true, true, tall(150.), true),
+        ];
+        let mut last = None;
+        for (case, at_rest, armed, body, want) in rows {
+            assert_eq!(hands_off(at_rest, armed, body, &mut last), want, "{case}");
+            assert_eq!(last, body, "{case}: the last body");
+        }
+        // A panel with no named body always hands off.
+        let mut last = None;
+        assert!((0..3).all(|_| hands_off(true, true, None, &mut last)));
     }
 
     #[test]
@@ -5496,7 +5544,7 @@ pub(crate) mod tests {
         let mut cache = bead_render::tree::TreeCache::default();
         let [mut a, mut b, mut reference] = [clock("12:00"), clock("12:01"), clock("12:00")];
         for shown in [&mut a, &mut b, &mut reference] {
-            bake(&mut cache, shown, &[1.]).unwrap();
+            bake(&mut cache, shown, &[1.], true).unwrap();
         }
         assert!(painted(&b) != painted(&reference), "the text draws");
         assert!(

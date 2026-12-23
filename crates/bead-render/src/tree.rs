@@ -704,7 +704,8 @@ pub struct TreeCache {
     frame_budget: Option<bead_core::cache::Budget>,
     /// B0117: pre-rasterised growing edges (None: unusable, draw that piece per frame); the artwork and a shadow.
     edges: Vec<(u64, Option<EdgeTemplate>)>,
-    /// B0460: set on a worker's cache, whose frames carry the edge templates of a revealing panel.
+    /// B0460: set on a worker's cache, whose frames carry the edge templates of a revealing panel
+    /// (B0605: per bake; a body resizing at rest hands off none).
     pub hand_off_edges: bool,
     /// The last frame derived for a reveal pose: an unchanged pose is not rebuilt.
     revealed_pose: Option<(RevealPose, Arc<Frame>)>,
@@ -1578,7 +1579,7 @@ impl TreeCache {
         }
         hash.finish()
     }
-    /// Build the growing-edge templates of a reveal's parts unless cached (the worker and the presenter share this).
+    /// Build the growing-edge templates of a reveal's parts unless cached (a worker's hand-off).
     fn ensure_edges(
         &mut self,
         scene: &Scene,
@@ -1621,10 +1622,12 @@ impl TreeCache {
             }
         }
     }
-    /// Build the edge template for this piece now unless it is already cached (called when a prepared frame
-    /// arrives, so the first reveal frame does not pay for it).
+    /// Build the edge template for this piece now unless it is already cached (a worker's bake calls
+    /// it, so the first reveal frame does not pay for it).
     fn ensure_edge(&mut self, scene: &Scene, item: &Item, kind: EdgeKind<'_>, scale: f32) {
-        let Some(spec) = Self::edge_spec(scene, item, kind) else {
+        // B0605: `edge_items` never reads a template this short (the key fixes the length).
+        let spec = Self::edge_spec(scene, item, kind);
+        let Some(spec) = spec.filter(|spec| spec.length >= 2. * EDGE_MIN_REVEALED) else {
             return;
         };
         let key = Self::edge_key(&spec, item, scale);
@@ -2347,14 +2350,10 @@ impl TreeCache {
                 })
             })
         {
-            if let Some(motion) = scene.motion.as_ref().filter(|m| m.reveal) {
-                // Adopt the worker's templates, then build the rest as the prepared frame arrives, not in the first reveal frame.
-                for edge in &frame.edges {
-                    if self.edges.iter().all(|(k, _)| *k != edge.0) {
-                        self.edges.push(edge.clone());
-                    }
-                }
-                self.ensure_edges(scene, &frame.items, &motion.parts, scale);
+            // B0605: adopt the worker's templates as one set (appending kept one per resize bake).
+            // A frame without them builds its own in its first reveal pose (`edge_items`).
+            if scene.motion.as_ref().is_some_and(|m| m.reveal) && !frame.edges.is_empty() {
+                self.edges.clone_from(&frame.edges);
             }
             let pose = scene
                 .motion
@@ -7988,6 +7987,110 @@ mod tests {
         let mut cold = TreeCache::default();
         cold.trim_idle();
         assert!(cold.edges.is_empty());
+    }
+    /// B0605: production order for a CPU panel whose body resizes at rest. The worker bakes six
+    /// sizes and hands off templates on the first and last bake only (those between are armed),
+    /// the presenter prepares each bake twice, then a close poses the last. Neither side builds a
+    /// template for the bakes between, the presenter holds one set (appending kept one per bake),
+    /// and every presented frame paints the bytes of the reference that hands off every bake. A
+    /// close from a bake without templates builds once, in its first pose; a body too short for
+    /// an edge band (a 120 px peek) builds none.
+    #[test]
+    fn a_body_resizing_at_rest_builds_no_edge_per_bake_and_paints_the_same() {
+        let scale = 1.25f32;
+        let sized = |(w, h): (f32, f32)| {
+            let mut scene = edge_shadow_scene();
+            for p in &mut scene.primitives {
+                if let Primitive::Shadow { rect, .. } | Primitive::Rounded { rect, .. } = p {
+                    (rect.w, rect.h) = (rect.w - 1000. + w, rect.h - 800. + h);
+                }
+            }
+            (scene.width, scene.bounds.w, scene.bounds.h) = (w, w + 64., h + 64.);
+            scene.reveal(1.);
+            scene
+        };
+        // A presented frame: the presenter's edge builds and templates, whether it draws an edge
+        // band, and its pixels.
+        fn show(presenter: &mut TreeCache, scene: &Scene) -> (usize, usize, bool, Vec<u8>) {
+            EDGE_BUILDS.set(0);
+            presenter.prepare(scene, 1.25).unwrap();
+            let frame = presenter.frame.as_ref().unwrap();
+            let band = frame.items.iter().any(|item| item.id.ends_with("/edge"));
+            let (width, height) = (520, 370);
+            let mut bytes = vec![0; width as usize * height as usize * 4];
+            let target = ShmTarget {
+                bytes: &mut bytes,
+                width,
+                height,
+                scale: 1.25,
+                format: PixelFormat::Rgba,
+            };
+            paint(frame, scene.offset, target, Damage::full(width, height)).unwrap();
+            (EDGE_BUILDS.get(), presenter.edges.len(), band, bytes)
+        }
+        // The worker's edge builds per bake and the presented frames.
+        let run = |hand_off: &[bool]| {
+            let (mut worker, mut presenter) = (TreeCache::default(), TreeCache::default());
+            let (mut baked, mut shown, mut last) = (vec![], vec![], None);
+            for (step, &hand_off) in hand_off.iter().enumerate() {
+                let mut scene = sized((300. + 8. * step as f32, 200. + 5. * step as f32));
+                worker.hand_off_edges = hand_off;
+                EDGE_BUILDS.set(0);
+                worker.prepare(&scene, scale).unwrap();
+                baked.push(EDGE_BUILDS.get());
+                let frame = worker.frame.clone().unwrap();
+                scene.prepared.insert(scale.to_bits(), frame);
+                shown.push(show(&mut presenter, &scene));
+                shown.push(show(&mut presenter, &scene));
+                last = Some(scene);
+            }
+            let mut scene = last.unwrap();
+            for progress in [0.9, 0.7, 0.5] {
+                scene.panel_offset(progress, false);
+                shown.push(show(&mut presenter, &scene));
+            }
+            (baked, shown)
+        };
+        let builds = |shown: &[(usize, usize, bool, Vec<u8>)]| {
+            shown.iter().map(|frame| frame.0).collect::<Vec<_>>()
+        };
+        let resize = [true, false, false, false, false, true];
+        let ((baked, shown), (all_baked, all)) = (run(&resize), run(&[true; 6]));
+        assert_eq!(baked, [1, 0, 0, 0, 0, 1], "the worker's builds per bake");
+        assert_eq!(all_baked, [1; 6], "the reference builds one per size");
+        assert_eq!(builds(&shown), [0; 15], "the presenter's builds per frame");
+        assert_eq!(builds(&all), [0; 15], "the reference presenter's builds");
+        for frames in [&shown, &all] {
+            let most = frames.iter().map(|frame| frame.1).max().unwrap();
+            assert!(most <= 2, "the presenter holds {most} templates");
+            assert!(frames[12..].iter().all(|frame| frame.2), "a slow close");
+        }
+        let same = shown.iter().zip(&all).all(|(a, b)| a.3 == b.3);
+        assert!(same, "a presented frame's pixels differ from the reference");
+        // The close starts from a bake that handed off nothing: its first pose builds the template.
+        let ((baked, shown), (_, all)) = (run(&resize[..4]), run(&[true; 4]));
+        assert_eq!(baked, [1, 0, 0, 0]);
+        assert_eq!(builds(&shown), [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
+        let same = shown.iter().zip(&all).all(|(a, b)| a.3 == b.3);
+        assert!(same, "a presented frame's pixels differ from the reference");
+        assert!(shown[8..].iter().all(|frame| frame.2), "a slow close");
+        // A body too short for an edge band (a 120 px peek) builds no template on either side.
+        let mut peek = sized((320., 120.));
+        let mut worker = TreeCache {
+            hand_off_edges: true,
+            ..Default::default()
+        };
+        EDGE_BUILDS.set(0);
+        worker.prepare(&peek, scale).unwrap();
+        assert_eq!(EDGE_BUILDS.get(), 0, "the peek's bake built a template");
+        peek.prepared
+            .insert(scale.to_bits(), worker.frame.clone().unwrap());
+        let mut presenter = TreeCache::default();
+        for progress in [1., 0.9, 0.5] {
+            peek.panel_offset(progress, false);
+            let (built, _, band, _) = show(&mut presenter, &peek);
+            assert_eq!((built, band), (0, false), "the peek at {progress}");
+        }
     }
     #[test]
     fn a_revealing_edge_band_draws_the_art_past_the_body_whole() {
