@@ -270,16 +270,19 @@ and tree prepare under 1 % and semantic damage under 0.1 %. About half of the pa
 on the blend's load of the destination pixel: a steep hairline enters another row, another page of
 the 20.7 MB target, at every step. The Wu loop now prefetches the pixel 16 steps ahead (clamped
 into the canvas) and floors inline instead of calling `floorf` (x86-64 has no SSE4.1 baseline);
-the blend arithmetic is untouched, so no pixel can change. In the same rig, cycles per frame fell
-49 % on hover, 46 % on select and 39 % on the full repaints of the scale change
+the blend arithmetic is untouched. In the same rig, cycles per frame fell 50 % on hover, 47 % on
+select, 38 % on zoom and 43 % on the scale change's full repaints
 (`the_hairline_floor_is_f32_floor_and_its_hint_stays_in_the_canvas`). A hover repaints most of
 the canvas because the window path unions a frame's damage into one rectangle: the demo's status
 line at the bottom joins the hovered node's disc, and below `lod_zoom` the incident edges' boxes
 span the graph. Edges now count only when their drawn alpha changes
 (`a_far_hover_damages_only_the_edges_it_toggles`; `interaction_damage_matches_full_repaint` now
-also covers a highlight and scale 1.25). Repairing the window's damage as separate rectangles and
-copying the pixels of a pan need bead-wayland and tree.rs and stay designs; the BEFORE/AFTER
-timing on a quiet host is pending.
+also covers a highlight and scale 1.25). A repair clips each hairline to the graph rect, not to
+the damage, and culls 2 px out: a region border used to restart a line's stepping (±1 per channel)
+and drop the coverage its first row gets from outside; a full paint inside the target is
+unchanged (`a_hairline_repaired_in_any_region_matches_the_full_paint`). Repairing the window's
+damage as separate rectangles and copying the pixels of a pan need bead-wayland and tree.rs and
+stay designs; the BEFORE/AFTER timing on a quiet host is pending.
 
 Memory (phase 2a follow-up). Same method as the checkpoint: five alternating fresh-process
 pairs, an empty-graph control (`ui.graph({}, {})`) against the 2k/10k demo, one release probe
