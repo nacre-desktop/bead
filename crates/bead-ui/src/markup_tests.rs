@@ -6605,3 +6605,65 @@ fn form_row_stacks_a_description_when_the_room_is_narrow() {
         "no width stays 56"
     );
 }
+
+/// B0591c G6: a SelectRow's `width` is the field's, so a 256 px field leaves its label room; `row_width` is the row's.
+#[test]
+fn select_row_width_is_the_field_and_row_width_is_the_row() {
+    let select = |extra: &str| {
+        format!(
+            r#"kit.SelectRow{{id="r",label="Pick",description=d,text="One",on_toggle=ui.action("select","r"),on_change="select",options={{{{id="a",label="One"}}}},{extra}}},
+ ui.Text{{id="m",text="MARK",width=40,height=20}}"#
+        )
+    };
+    let field = |rect: &dyn Fn(&str) -> (f32, f32, f32, f32)| {
+        let (value, indicator) = (rect("One"), rect("expand_more"));
+        (indicator.0 + indicator.2 + 8.) - (value.0 - 12.)
+    };
+    let source = select("width=256");
+    let rect = form_rects(&source);
+    assert!((field(&rect) - 256.).abs() < 1., "field {}", field(&rect));
+    assert!(rect("Pick").2 >= 100., "label {:?}", rect("Pick"));
+    assert!(
+        (rect("MARK").1 - 56.).abs() < 1.,
+        "no stack: {}",
+        rect("MARK").1
+    );
+    let source = select("width=160,row_width=400");
+    let rect = form_rects(&source);
+    assert!((field(&rect) - 160.).abs() < 1., "field {}", field(&rect));
+    assert!(rect("Pick").2 >= 200., "label {:?}", rect("Pick"));
+    assert!(
+        rect("MARK").1 > 56. + 15.,
+        "wrapped beside: {}",
+        rect("MARK").1
+    );
+}
+
+/// B0591c G8: a narrow row without a description keeps its 56 px; no blank band under it.
+#[test]
+fn narrow_form_row_without_a_description_stays_56() {
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Long",description="",ui.Box{id="c",width=300,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20}"#,
+    );
+    assert!((rect("MARK").1 - 56.).abs() < 1., "row {}", rect("MARK").1);
+}
+
+/// B0591c G7: stacked, the controls row keeps its 56 px and the description sits directly under it.
+#[test]
+fn stacked_form_row_keeps_its_controls_row_56_tall() {
+    let rect = form_rects(
+        r#"kit.FormRow{id="r",width=400,label="Long",description=d,ui.Box{id="c",width=300,height=24}},
+ ui.Text{id="m",text="MARK",width=40,height=20}"#,
+    );
+    assert!(
+        (rect("mmm").1 - 56.).abs() < 1.,
+        "description {:?}",
+        rect("mmm")
+    );
+    assert!(
+        (rect("Long").1 - 18.).abs() < 1.,
+        "label {:?}",
+        rect("Long")
+    );
+}

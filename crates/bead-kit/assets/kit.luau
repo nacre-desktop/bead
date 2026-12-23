@@ -720,7 +720,7 @@ return function(ui, tokens)
                     room=w and room-w-sp.md
                 end
             end
-            under=room~=nil and room<128
+            under=room~=nil and room<128 and (p.description or "")~=""
             n=wrapped_lines(p.description or "",tx.caption*4/3,under and inner or room)
         end
         local height=p.height or 56
@@ -736,8 +736,9 @@ return function(ui, tokens)
             if type(k)=="number" then row[k+1]=v elseif not under then row[k]=v end
         end
         if not under then return ui.Row(row) end
-        local col={gap=0,align="start"}
+        local col={}
         for k,v in out do if type(k)~="number" then col[k]=v end end
+        col.gap=0;col.align="start"
         col[1]=ui.Row(row);col[2]=desc
         return ui.Column(col)
     end
@@ -1024,10 +1025,10 @@ return function(ui, tokens)
         return ui.Column{id=p.id,width=p.width or sp.huge*8,shrink=0,gap=sp.xs,field,popup}
     end
     -- A form row (label and description on the left) whose control is a select; the list opens under the row,
-    -- right-aligned with the field.
+    -- right-aligned with the field. `width` is the field's width; `row_width` is the row's (B0591c).
     function kit.SelectRow(p)
         local field,popup,pop_w,height=select_parts(p)
-        local row=kit.FormRow{id="row",width=p.width,label=p.label,description=p.description,enabled=p.enabled,field}
+        local row=kit.FormRow{id="row",width=p.row_width,label=p.label,description=p.description,enabled=p.enabled,field}
         if not popup then return ui.Column{id=p.id,width="fill",shrink=0,row} end
         return ui.Column{id=p.id,width="fill",shrink=0,gap=sp.xs,row,
             ui.Row{id="popup-row",width="fill",height=height,shrink=0,justify="end",padding_right=sp.sm,popup}}
