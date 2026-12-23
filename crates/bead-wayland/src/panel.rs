@@ -31,6 +31,12 @@ fn close_acts(live: bool, parks: bool, detached: bool, target: bool) -> bool {
 fn unmaps_now(answered: bool, stands: bool) -> Option<bool> {
     stands.then_some(answered)
 }
+/// B0581: a close undone before that answer replaces the idle controller a motion close kept at
+/// its closed pose (`motion_end_drops_controller`), or a reopen drawn on the CPU would stay hidden
+/// under it; one driving a motion again stays, and an unmapped surface's goes with the surface.
+fn replaces_kept_controller(mapped: bool, idle: bool) -> bool {
+    mapped && idle
+}
 fn open_kick(companion: bool, fresh: bool, callbacks: &mut policy::Callbacks) -> bool {
     let kick = companion && fresh;
     if kick {
@@ -1706,7 +1712,17 @@ impl App {
                 self.conn.display().sync(&self.qh, barrier.clone());
                 return;
             }
-            None => return,
+            None => {
+                let s = &mut self.surfaces[i];
+                let kept = s.layer_motion.as_ref();
+                let idle = kept.is_some_and(|m| !m.has_active_serial());
+                if replaces_kept_controller(!s.panel_unmapped, idle && !s.layer_motion_active) {
+                    drop(s.layer_motion.take());
+                    let manager = self.layer_motion_manager.as_ref();
+                    s.layer_motion = manager.map(|m| m.create(s.layer.wl_surface(), &self.qh));
+                }
+                return;
+            }
         }
         let output = self.surfaces[i].output_name.clone();
         let s = &mut self.surfaces[i];
@@ -2179,6 +2195,13 @@ mod placement_tests {
             "reopened, closed again or unmapped"
         );
         assert_eq!(unmaps_now(false, false), None);
+    }
+    /// B0581: a reopen before the sync's answer replaces the controller a motion close kept.
+    #[test]
+    fn a_reopen_before_the_unmap_answer_replaces_the_kept_controller() {
+        assert!(replaces_kept_controller(true, true), "its pose goes");
+        assert!(!replaces_kept_controller(true, false), "a motion stays");
+        assert!(!replaces_kept_controller(false, true), "unmapped");
     }
     #[test]
     fn the_open_kick_skips_a_panel_that_already_drew_this_open() {
