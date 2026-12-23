@@ -10,7 +10,7 @@ view = "view/calendar.luau"   # relative, inside the app folder; sibling behavio
 size = [320, 240]             # fixed logical size, both > 0
 ```
 
-Rules: `[panels]` requires `[layer]` (a window app has no bar to hang popups from); names follow the framework catalog rule (1–64 chars of `a-z`, `0-9`, `-`, `_`, `.`; at most 32 panels); unknown keys are rejected; `view` must be relative and stay inside the folder. Errors (prefixed by the manifest path): `panels require a [layer] surface`, `panel 'NAME' size must be positive`, the path errors of spec 0234, and the catalog message from `Panels::new`. `bead check` loads and CPU-renders every panel view at its declared size after the main view, with the same empty service snapshot.
+Rules: `[panels]` requires `[layer]` (a window app has no bar to hang popups from); names follow the framework catalog rule (1–64 chars of `a-z`, `0-9`, `-`, `_`, `.`; at most 64 panels (B0591)); unknown keys are rejected; `view` must be relative and stay inside the folder. Errors (prefixed by the manifest path): `panels require a [layer] surface`, `panel 'NAME' size must be positive`, the path errors of spec 0234, and the catalog message from `Panels::new`. `bead check` loads and CPU-renders every panel view at its declared size after the main view, with the same empty service snapshot.
 
 ## Opening, toggling, closing
 

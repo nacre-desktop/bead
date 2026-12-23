@@ -144,8 +144,8 @@ pub struct Panels {
 }
 impl Panels {
     pub fn new(default: String, views: BTreeMap<String, PanelSpec>) -> Result<Self, String> {
-        if views.is_empty() || views.len() > 32 || !views.contains_key(&default) {
-            return Err("panel catalog needs a configured default and at most 32 views".into());
+        if views.is_empty() || views.len() > 64 || !views.contains_key(&default) {
+            return Err("panel catalog needs a configured default and at most 64 views".into());
         }
         if views.keys().any(|name| {
             name.is_empty()
@@ -503,9 +503,13 @@ mod tests {
             )
             .is_err()
         );
-        let too_many = (0..33)
-            .map(|i| (format!("view-{i}"), spec(calls.clone())))
-            .collect();
-        assert!(Panels::new("view-0".into(), too_many).is_err());
+        let catalog = |n: usize| {
+            (0..n)
+                .map(|i| (format!("view-{i}"), spec(calls.clone())))
+                .collect()
+        };
+        assert!(Panels::new("view-0".into(), catalog(64)).is_ok());
+        let error = Panels::new("view-0".into(), catalog(65)).err().unwrap();
+        assert!(error.contains("at most 64 views"), "{error}");
     }
 }
