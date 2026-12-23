@@ -22,6 +22,15 @@ fn panel_surface_missing_for_open(
 fn close_acts(live: bool, parks: bool, detached: bool, target: bool) -> bool {
     live && (parks || detached || target)
 }
+/// B0581: SCTK acks each layer configure as it arrives, and a null attach makes the compositor
+/// forget the ones it sent, so a configure still in flight (a close's keyboard release and catcher
+/// teardown reconfigure every layer on the output) was acked against the reset role: a fatal
+/// "wrong configure serial". A closed panel's surface first asks for a sync (`Some(false)`) and
+/// unmaps on its answer (`Some(true)`), which follows them all; nothing once its close no longer
+/// `stands` (reopened, closed again or already unmapped).
+fn unmaps_now(answered: bool, stands: bool) -> Option<bool> {
+    stands.then_some(answered)
+}
 fn open_kick(companion: bool, fresh: bool, callbacks: &mut policy::Callbacks) -> bool {
     let kick = companion && fresh;
     if kick {
@@ -1678,10 +1687,28 @@ impl App {
     }
     /// A closed panel's surface `i` unmaps once its close motion has ended, or at once under a
     /// shell hide, which draws none (B0540): the tab goes first, then the park grace starts.
+    /// B0581: the null attach waits for the answer to a sync sent after the tab (`unmaps_now`).
     pub(super) fn unmap_closed_panel(&mut self, i: usize) {
-        let output = self.surfaces[i].output_name.clone();
         // The edge lip redraws before the tab goes with its parent.
         self.lip_tab_detach();
+        let surface = self.surfaces[i].wl_surface().clone();
+        self.unmap_closed_after(&UnmapBarrier(surface, self.panel.close_epoch), false);
+    }
+    fn unmap_closed_after(&mut self, barrier: &UnmapBarrier, answered: bool) {
+        let surface = |s: &Surface| *s.wl_surface() == barrier.0;
+        let Some(i) = self.surfaces.iter().position(surface) else {
+            return;
+        };
+        let stands = !self.panel.target && self.panel.close_epoch == barrier.1;
+        match unmaps_now(answered, stands && !self.surfaces[i].panel_unmapped) {
+            Some(true) => {}
+            Some(false) => {
+                self.conn.display().sync(&self.qh, barrier.clone());
+                return;
+            }
+            None => return,
+        }
+        let output = self.surfaces[i].output_name.clone();
         let s = &mut self.surfaces[i];
         s.unmap_layer();
         s.panel_unmapped = true;
@@ -1990,6 +2017,26 @@ impl App {
     }
 }
 
+/// B0581: a closed panel's surface and the close epoch its unmap waits for (`unmaps_now`).
+#[derive(Clone)]
+pub(super) struct UnmapBarrier(wl_surface::WlSurface, u64);
+impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, UnmapBarrier> for App {
+    fn event(
+        app: &mut Self,
+        _: &wayland_client::protocol::wl_callback::WlCallback,
+        _: wayland_client::protocol::wl_callback::Event,
+        barrier: &UnmapBarrier,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(id) = app.slot_of_surface(&barrier.0) {
+            app.in_slot(id, |app| app.unmap_closed_after(barrier, true));
+        } else {
+            app.unmap_closed_after(barrier, true);
+        }
+    }
+}
+
 fn report_slide(reported: &mut Option<bool>, open: bool, report: impl FnOnce(bool)) {
     if reported.replace(open) != Some(open) {
         report(open);
@@ -2115,6 +2162,23 @@ mod placement_tests {
         assert!(close_acts(true, true, false, false), "a window parks");
         assert!(close_acts(true, false, true, false), "a pearl goes");
         assert!(!close_acts(false, true, true, true), "no live panel");
+    }
+    /// B0581: every close path (Escape, the view's Close, a toggle, a shell hide) settles through
+    /// `unmap_closed_panel`, so each acks the configures its close caused before the null attach.
+    #[test]
+    fn a_closed_panel_unmaps_only_on_the_answer_to_its_sync() {
+        assert_eq!(
+            unmaps_now(false, true),
+            Some(false),
+            "a settled close asks for a sync first: a configure may still be in flight"
+        );
+        assert_eq!(unmaps_now(true, true), Some(true), "its answer unmaps");
+        assert_eq!(
+            unmaps_now(true, false),
+            None,
+            "reopened, closed again or unmapped"
+        );
+        assert_eq!(unmaps_now(false, false), None);
     }
     #[test]
     fn the_open_kick_skips_a_panel_that_already_drew_this_open() {
