@@ -621,12 +621,19 @@ pub(super) struct PanelOpen {
     /// B0415: ms from the request to that first fresh scene (0 until then).
     pub(super) resume_ms: f64,
     pub(super) first_frame_seen: bool,
+    /// B0611: a frame with that fresh content has been committed (`commit_content`).
+    pub(super) content_committed: bool,
 }
 impl PanelOpen {
     /// Ends the open when a presented frame of its epoch was committed with fresh content.
     fn take_first_content(open: &mut Option<Self>, epoch: u64, content: bool) -> Option<Self> {
         let fresh = open.as_ref().is_some_and(|o| o.epoch == epoch && content);
         if fresh { open.take() } else { None }
+    }
+    /// B0611: a companion frame was committed; true once per open, for its first with content.
+    pub(super) fn commit_content(open: &mut Option<Self>) -> bool {
+        open.as_mut()
+            .is_some_and(|o| o.content && !std::mem::replace(&mut o.content_committed, true))
     }
 }
 #[cfg(test)]
@@ -641,6 +648,7 @@ mod panel_open_latency_tests {
             content: false,
             resume_ms: 0.,
             first_frame_seen: false,
+            content_committed: false,
         })
     }
     #[test]

@@ -4148,6 +4148,7 @@ mod swap_tests {
             content: odd,
             resume_ms: 0.,
             first_frame_seen: odd,
+            content_committed: odd,
         });
         (p.gpu_suspended, p.snapshot_pending, p.ambient) = (odd, odd, odd);
         #[cfg(feature = "native-gl")]

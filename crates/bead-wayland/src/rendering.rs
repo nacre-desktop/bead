@@ -116,6 +116,118 @@ mod layer_motion_renderer_tests {
     }
 }
 
+/// Whether `prepare_panel_gl` starts the one GL preparation: an open retained panel that wants GL
+/// in a CPU process, with no transport up or preparing (`busy`). B0611: a cold open whose first
+/// content the CPU draws (it has a fallback factory) waits for that content frame's commit
+/// (`PanelOpen::commit_content`): the driver's `dlopen` holds glibc's loader lock, which each
+/// thread-local destructor a new worker registers waits for. Without a fallback factory the
+/// content waits for GL, so it starts at the open.
+#[cfg(feature = "native-gl")]
+fn panel_gl_starts(panel: &PanelState, renderer: RendererKind, busy: bool) -> bool {
+    let spec = panel.spec.as_ref();
+    let held = spec.is_some_and(|s| s.fallback_factory.is_some())
+        && panel
+            .open
+            .as_ref()
+            .is_some_and(|o| o.cold && !o.content_committed);
+    !busy
+        && !held
+        && panel.gl_prewarm_error.is_none()
+        && renderer == RendererKind::Cpu
+        && panel.target
+        && spec.is_some_and(|s| s.retain_when_closed)
+        && panel.option_companion.as_ref().map(|(_, kind)| *kind) == Some(RendererKind::FemtovgGl)
+}
+
+/// B0611: a cold retained GL panel's open and every draw before its first content frame is
+/// committed start no GL preparation; that commit starts it, once.
+#[cfg(all(test, feature = "native-gl"))]
+mod panel_gl_start_tests {
+    use super::*;
+    use bead_render::RendererKind::{Cpu, FemtovgGl};
+
+    /// An open retained panel that wants GL, as `start_panel` leaves a cold (`cold`) or warm open.
+    fn opened(cold: bool, fallback_factory: bool) -> PanelState {
+        let factory: PanelFallbackFactory = std::sync::Arc::new(|_| None);
+        let spec = PanelSpec {
+            engages_decorations: false,
+            overlay: false,
+            retain_when_closed: true,
+            passive: false,
+            keyboard_focus: true,
+            text_focus_only: false,
+            initial_open: false,
+            factory: std::sync::Arc::new(|_| Err("unused".into())),
+            fallback: Scene::empty(1., 1.),
+            fallback_factory: fallback_factory.then_some(factory),
+            renderer: FemtovgGl,
+            position: None,
+            app: None,
+            window: None,
+        };
+        let mut panel = PanelState::empty(1, Some("p".into()), Some(spec));
+        panel.target = true;
+        panel.option_companion = Some((Scene::empty(1., 1.), FemtovgGl));
+        panel.open = Some(protocols::PanelOpen {
+            epoch: 1,
+            requested: Instant::now(),
+            cold,
+            name: "p".into(),
+            content: false,
+            resume_ms: 0.,
+            first_frame_seen: false,
+            content_committed: false,
+        });
+        panel
+    }
+    #[test]
+    fn a_cold_open_starts_gl_once_after_its_first_content_commit() {
+        let mut p = opened(true, true);
+        assert!(!panel_gl_starts(&p, Cpu, false), "not at the cold open");
+        // The fallback frame is committed before any content.
+        assert!(!protocols::PanelOpen::commit_content(&mut p.open));
+        assert!(
+            !panel_gl_starts(&p, Cpu, false),
+            "not at the fallback's commit"
+        );
+        // The worker's first scene is installed; the draw that commits it has not run.
+        p.open.as_mut().unwrap().content = true;
+        assert!(
+            !panel_gl_starts(&p, Cpu, false),
+            "not before its content is committed"
+        );
+        assert!(protocols::PanelOpen::commit_content(&mut p.open));
+        assert!(
+            panel_gl_starts(&p, Cpu, false),
+            "the first content commit starts it"
+        );
+        // It is preparing now: later commits and draws start no second one.
+        assert!(
+            !protocols::PanelOpen::commit_content(&mut p.open),
+            "only once"
+        );
+        assert!(!panel_gl_starts(&p, Cpu, true));
+    }
+    #[test]
+    fn gl_up_or_preparing_a_warm_open_and_one_without_a_fallback_are_unchanged() {
+        // GL already up or preparing: nothing starts, before or after the commit, as before.
+        let mut p = opened(true, true);
+        assert!(!panel_gl_starts(&p, Cpu, true));
+        p.open.as_mut().unwrap().content = true;
+        assert!(protocols::PanelOpen::commit_content(&mut p.open));
+        assert!(!panel_gl_starts(&p, Cpu, true));
+        // A warm or reused open (its worker runs already) starts at the open, as before.
+        assert!(panel_gl_starts(&opened(false, true), Cpu, false));
+        // So does a cold one without a fallback factory: its content waits for GL.
+        assert!(panel_gl_starts(&opened(true, false), Cpu, false));
+        // And the rest of the old rule holds: a GL process, a closed panel.
+        assert!(!panel_gl_starts(&opened(false, true), FemtovgGl, false));
+        let mut closed = opened(false, true);
+        closed.target = false;
+        assert!(!panel_gl_starts(&closed, Cpu, false));
+    }
+}
+
 /// B0334: a retained GL panel closes without a CPU snapshot and reopens on GL.
 #[cfg(test)]
 mod retained_gl_open_tests {
@@ -1311,17 +1423,8 @@ impl App {
     }
     #[cfg(feature = "native-gl")]
     pub(super) fn prepare_panel_gl(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.panel.gl_prewarm_error.is_some()
-            || self.options.renderer != RendererKind::Cpu
-            || !self.panel.target
-            || !self
-                .panel
-                .spec
-                .as_ref()
-                .is_some_and(|s| s.retain_when_closed)
-            || self.panel.option_companion.as_ref().map(|(_, kind)| *kind)
-                != Some(RendererKind::FemtovgGl)
-        {
+        let busy = self.gl.is_some() || self.gl_preparation.is_some();
+        if !panel_gl_starts(&self.panel, self.options.renderer, busy) {
             return Ok(());
         }
         self.start_gl_preparation()
@@ -2387,6 +2490,15 @@ impl App {
             let pending = (self.surfaces[index].frames > previous_frames)
                 .then(|| self.pointer_visual_retire(index));
             std::mem::swap(&mut self.animations, &mut self.panel.animations);
+            if self.surfaces[index].frames > previous_frames
+                && protocols::PanelOpen::commit_content(&mut self.panel.open)
+            {
+                // B0611: a cold open's first content frame is committed: its GL may start now.
+                #[cfg(feature = "native-gl")]
+                if let Err(error) = self.prepare_panel_gl() {
+                    self.fail(error);
+                }
+            }
             #[cfg(feature = "native-gl")]
             if self.surfaces[index].gl_prepare_pending {
                 self.surfaces[index].gl_prepare_pending = false;

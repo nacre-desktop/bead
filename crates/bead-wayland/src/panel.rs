@@ -957,6 +957,7 @@ impl App {
             content: false,
             resume_ms: 0.,
             first_frame_seen: false,
+            content_committed: false,
         });
         if open {
             self.panel.gpu_suspended = false;

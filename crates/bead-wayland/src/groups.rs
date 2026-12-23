@@ -900,6 +900,7 @@ mod tests {
                 content: false,
                 resume_ms: 0.,
                 first_frame_seen: false,
+                content_committed: false,
             });
             let now = self.now;
             let reveal = &mut self.resident.animations;
