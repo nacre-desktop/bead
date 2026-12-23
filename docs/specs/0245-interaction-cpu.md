@@ -617,6 +617,14 @@ already band-only (`clip_difference`, `grown_band`).
   beside a training the worker's `ensure_edge` fell from 1.30 to 0.05 Mcycles a frame in a
   bar-with-panels status grow (−16 % of the phase) and from 0.85 to 0 in a shrink (−14 %), with
   none moved to the UI thread.
+- B0605: `pixel_difference` compares a replaced raster's rows as byte slices and scans a row that
+  differs texel by texel only where it can widen the bounds, instead of a per-texel closure over
+  the union extent, with the old scan's damage
+  (`pixel_difference_by_rows_finds_the_damage_of_the_texel_scan`, that scan kept as `B0584_OFF`
+  128). In the same profiles it fell from 1.88 to 0.60 Mcycles a frame in a status grow (−16 % of
+  the phase) and from 1.05 to 0.27 in a shrink (−13 %); the rest is the rows' memcmp. With the
+  edge change, status grow went from 7.75 to 5.14 Mcycles a frame (−34 %) and shrink from 5.93
+  to 4.37 (−26 %).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen

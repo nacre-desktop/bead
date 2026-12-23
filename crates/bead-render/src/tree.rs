@@ -725,7 +725,7 @@ thread_local! {
     /// B0584: a test reference turns fixes off (1: the edge band crop, 2: a strip's rows copied,
     /// 4: polylines drawn once, 8: exact row runs; B0592 16: a long clip splits only where a
     /// corner box widens it; B0598 32: a stretched raster's first-paint copy; B0602 64: a fill's
-    /// hole cut out of its path).
+    /// hole cut out of its path; B0605 128: rows compared as slices in `pixel_difference`).
     static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// B0602: the fills painted with their hole cut out of the path.
     static HOLED_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1185,7 +1185,55 @@ fn signature(
     }
     hash.finish()
 }
+/// The bounds of the texels that differ. B0605: rows are compared as byte slices, and a row that
+/// differs is scanned texel by texel only where it can widen the bounds found so far.
 fn pixel_difference(before: &Pixmap, after: &Pixmap) -> Damage {
+    #[cfg(test)]
+    if B0584_OFF.get() & 128 != 0 {
+        return pixel_difference_texels(before, after);
+    }
+    let width = before.width().max(after.width()) as usize;
+    let height = before.height().max(after.height());
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    fn row(image: &Pixmap, y: u32) -> &[u8] {
+        let mut rows = image.data().chunks_exact(image.width() as usize * 4);
+        rows.nth(y as usize).unwrap_or(&[])
+    }
+    for y in 0..height {
+        // Missing texels are transparent. Include removed tails as well as new
+        // ink; the CPU repair clears and repaints the union of both extents.
+        let (a, b) = (row(before, y), row(after, y));
+        let n = a.len().min(b.len());
+        let tail = if a.len() > n { &a[n..] } else { &b[n..] };
+        // No texel in `lo..hi` differs.
+        let same = |lo: usize, hi: usize| {
+            let (i, j) = ((lo * 4).min(n), (hi * 4).min(n));
+            let (s, e) = ((lo * 4).max(n) - n, (hi * 4).max(n) - n);
+            let ink = &tail[s.min(tail.len())..e.min(tail.len())];
+            a[i..j] == b[i..j] && ink.iter().all(|&c| c == 0)
+        };
+        if same(0, width) {
+            continue;
+        }
+        (top, bottom) = (top.min(y), y + 1);
+        if !same(0, left) {
+            left = (0..left).find(|&x| !same(x, x + 1)).unwrap_or(left);
+        }
+        if !same(right, width) {
+            let last = (right..width).rev().find(|&x| !same(x, x + 1));
+            right = last.map_or(right, |x| x + 1);
+        }
+    }
+    Damage {
+        x: left.min(right) as u32,
+        y: top.min(bottom),
+        w: right.saturating_sub(left) as u32,
+        h: bottom.saturating_sub(top),
+    }
+}
+/// B0605: the per-texel scan `pixel_difference` ran before (`B0584_OFF` 128).
+#[cfg(test)]
+fn pixel_difference_texels(before: &Pixmap, after: &Pixmap) -> Damage {
     let width = before.width().max(after.width());
     let height = before.height().max(after.height());
     let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
@@ -11913,6 +11961,128 @@ mod tests {
             .unwrap();
         assert_eq!(raster.base_key, None);
         assert_eq!(raster.changed, Damage::full(8, 8));
+    }
+    /// B0605: `pixel_difference` (rows as slices) finds the damage of the texel scan from before
+    /// (`B0584_OFF` 128): anti-aliased bodies of several sizes at sub-pixel shifts, random ink in
+    /// equal and unequal sizes with transparent or inked tails, and one changed texel first, in
+    /// the middle and last. Every pair is compared both ways.
+    #[test]
+    fn pixel_difference_by_rows_finds_the_damage_of_the_texel_scan() {
+        fn check(before: &Pixmap, after: &Pixmap, case: &str) -> Damage {
+            for (a, b) in [(before, after), (after, before)] {
+                B0584_OFF.set(128);
+                let want = pixel_difference(a, b);
+                B0584_OFF.set(0);
+                assert_eq!(pixel_difference(a, b), want, "{case}");
+            }
+            pixel_difference(before, after)
+        }
+        // A translucent oval: anti-aliased rims, as a shadow's or a glyph's.
+        let shaded = |w: u32, h: u32, phase: f32| {
+            let mut pixmap = Pixmap::new(w, h).unwrap();
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(200, 120, 40, 180);
+            let (ow, oh) = (w as f32 - 1.5, h as f32 - 1.);
+            let oval = tiny_skia::Rect::from_xywh(phase, phase * 0.5, ow, oh).unwrap();
+            let path = PathBuilder::from_oval(oval).unwrap();
+            let identity = Transform::identity();
+            pixmap.fill_path(&path, &paint, FillRule::Winding, identity, None);
+            pixmap
+        };
+        let phases = [0., 0.3, 0.5, 0.77];
+        for (w, h) in [(4, 4), (9, 7), (31, 26), (64, 7)] {
+            for (i, &phase) in phases.iter().enumerate() {
+                let before = shaded(w, h, phase);
+                for (dw, dh) in [(0, 0), (1, 0), (0, 1), (2, 1), (-1, -2), (3, -1)] {
+                    let (w2, h2) = ((w as i32 + dw).max(4) as u32, (h as i32 + dh).max(4) as u32);
+                    for shift in [phase, phases[(i + 1) % 4]] {
+                        let case = format!("{w}x{h} at {phase} -> {w2}x{h2} at {shift}");
+                        check(&before, &shaded(w2, h2, shift), &case);
+                    }
+                }
+            }
+        }
+        // Random ink in blocks; the rest is transparent.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        fn ink(next: &mut dyn FnMut(u32) -> u32) -> [u8; 4] {
+            let alpha = 1 + next(255) as u8;
+            [next(256) as u8, next(256) as u8, next(256) as u8, alpha]
+        }
+        for case in 0..600 {
+            let (w, h) = (1 + next(48), 1 + next(24));
+            let (w2, h2) = if case % 3 == 0 {
+                (w, h)
+            } else {
+                (1 + next(48), 1 + next(24))
+            };
+            let mut before = Pixmap::new(w, h).unwrap();
+            let mut after = Pixmap::new(w2, h2).unwrap();
+            for _ in 0..next(4) {
+                let (x, y, color) = (next(w), next(h), ink(&mut next));
+                let texels = before.data_mut().as_chunks_mut::<4>().0;
+                for (i, texel) in texels.iter_mut().enumerate() {
+                    let (tx, ty) = (i as u32 % w, i as u32 / w);
+                    if tx >= x && ty >= y && tx < x + 9 && ty < y + 5 {
+                        *texel = color;
+                    }
+                }
+            }
+            // The same texels where both have them, ink in its tail every other case, and a few
+            // changed texels.
+            let texels = after.data_mut().as_chunks_mut::<4>().0;
+            for (i, texel) in texels.iter_mut().enumerate() {
+                let (x, y) = (i as u32 % w2, i as u32 / w2);
+                if x < w && y < h {
+                    *texel = before.data().as_chunks::<4>().0[(y * w + x) as usize];
+                } else if case % 2 == 0 && next(6) == 0 {
+                    *texel = ink(&mut next);
+                }
+            }
+            for _ in 0..next(4) {
+                let at = next(w2 * h2) as usize;
+                after.data_mut().as_chunks_mut::<4>().0[at] = ink(&mut next);
+            }
+            check(
+                &before,
+                &after,
+                &format!("case {case}: {w}x{h} -> {w2}x{h2}"),
+            );
+        }
+        // One changed texel, first, in the middle and last: in place, and as the ink of a raster
+        // one texel wider and taller (its last texel).
+        for (w, h) in [(1, 1), (3, 1), (1, 4), (5, 3), (17, 9), (64, 7)] {
+            let crop = tiny_skia::IntRect::from_xywh(2, 2, w, h).unwrap();
+            let base = shaded(w + 4, h + 4, 0.3).clone_rect(crop).unwrap();
+            for at in [0, w * h / 2, w * h - 1] {
+                let mut changed = base.clone();
+                changed.data_mut()[at as usize * 4 + 1] ^= 1;
+                let (x, y) = (at % w, at / w);
+                let case = format!("{w}x{h}, texel {at}");
+                assert_eq!(check(&base, &changed, &case), Damage { x, y, w: 1, h: 1 });
+            }
+            let mut wider = Pixmap::new(w + 1, h + 1).unwrap();
+            for y in 0..h as usize {
+                let (row, stride) = (y * w as usize * 4, (w as usize + 1) * 4);
+                wider.data_mut()[y * stride..][..w as usize * 4]
+                    .copy_from_slice(&base.data()[row..][..w as usize * 4]);
+            }
+            let last = wider.data().len() - 4;
+            wider.data_mut()[last..].copy_from_slice(&[9, 9, 9, 9]);
+            let case = format!("{w}x{h} -> one wider and taller");
+            let damage = Damage {
+                x: w,
+                y: h,
+                w: 1,
+                h: 1,
+            };
+            assert_eq!(check(&base, &wider, &case), damage);
+        }
     }
 
     #[test]
