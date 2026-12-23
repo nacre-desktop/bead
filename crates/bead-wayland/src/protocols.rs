@@ -538,6 +538,12 @@ fn layout_input_point(visual_point: (f32, f32), content_offset: (f32, f32)) -> (
         visual_point.1 - content_offset.1,
     )
 }
+/// B0579: the output under the pointer, copied only when the pointer moves to another output.
+fn keep_output_name(active: &mut Option<String>, name: &str) {
+    if active.as_deref() != Some(name) {
+        *active = Some(name.to_owned());
+    }
+}
 
 impl App {
     fn record_first_frame(&mut self, surface: &wl_surface::WlSurface, revision: u64, epoch: u64) {
@@ -1555,9 +1561,9 @@ impl App {
         let offset = surface.offset;
         let input_content_offset = surface.input_content_offset;
         let configured = surface.configured;
-        let surface_output_name = surface.output_name.clone();
-        let hovered_output = self.output.info(&surface.output).and_then(|i| i.name);
-        self.active_input_output = Some(surface_output_name.clone());
+        // B0579: no copies per motion; the output's info (5 copies) only on a prepare-region entry.
+        let wl_output = surface.output.clone();
+        keep_output_name(&mut self.active_input_output, &surface.output_name);
         if panel {
             match event.kind {
                 PointerEventKind::Enter { .. } => {
@@ -1576,8 +1582,9 @@ impl App {
         }
         if !panel {
             let source = if self.options.primary_factory.is_some() {
-                self.output_sessions
-                    .get(&surface_output_name)
+                self.active_input_output
+                    .as_ref()
+                    .and_then(|name| self.output_sessions.get(name))
                     .and_then(|s| s.source.as_ref())
             } else {
                 self.runtime.as_ref()
@@ -1608,6 +1615,7 @@ impl App {
             let entered = target.is_some() && target != self.panel_hovered;
             self.panel_hovered = target;
             if entered && let Some(region) = hovered {
+                let hovered_output = self.output.info(&wl_output).and_then(|i| i.name);
                 if let Some(name) = region.prepare_view.as_deref() {
                     self.prepare_named_panel(
                         Some(name),
@@ -1781,6 +1789,18 @@ mod input_coordinate_tests {
         );
         let point = layout_input_point(visual_point, content_offset);
         assert_eq!(point, layout_point);
+    }
+
+    /// B0579: bar motion on one output keeps its name; another output replaces it.
+    #[test]
+    fn motion_on_the_same_output_keeps_its_name() {
+        let mut active = None;
+        keep_output_name(&mut active, "DP-1");
+        let kept = active.as_ref().map(|name| name.as_ptr());
+        keep_output_name(&mut active, "DP-1");
+        assert_eq!(active.as_ref().map(|name| name.as_ptr()), kept);
+        keep_output_name(&mut active, "HDMI-A-1");
+        assert_eq!(active.as_deref(), Some("HDMI-A-1"));
     }
 }
 impl KeyboardHandler for App {

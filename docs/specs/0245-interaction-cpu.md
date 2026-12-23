@@ -335,6 +335,8 @@ B0579: a hover whose target is unchanged borrows the hit node's id and returns b
 
 B0579: the focused input is read borrowed, so `Session::surrounding_text` makes 1 allocation (the text it returns; 7 before) and `Session::focused_masked` none (3 before); a worker reads both for every packet while an input has the focus.
 
+B0579: pointer motion over a bar copies no output data on the main thread: the output's info (up to 5 allocations: make, model, modes, name, description) is read only when the pointer enters a panel-preparing region, and the active input output's name only when the pointer changes output (up to 7 allocations per motion event before).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no
