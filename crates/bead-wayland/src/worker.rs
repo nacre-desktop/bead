@@ -246,6 +246,8 @@ enum Job {
     Viewport(u32, u32),
     Watch(Box<dyn Fn(Result<(), String>) + Send>),
     Ack(u64, Result<(), String>),
+    /// B0599: a scene the window replaced. The worker built it and drops it between jobs.
+    Discard(Arc<Scene>),
     Stop,
 }
 /// One window of worker CPU, printed as `WORKER_BUSY` only when it ran hot (B0296).
@@ -544,6 +546,8 @@ fn enqueue_pending(
             complete_pending(pending);
             false
         }),
+        // B0599: a discarded scene is no job: it drops here, so it never bars a coalesce.
+        Job::Discard(_) => return,
         _ => {}
     }
     if enqueue(queue, job) {
@@ -579,8 +583,9 @@ pub struct Source {
     /// B0562: (summary, resource line) for mirror reads; only diagnostics print them: the
     /// summary under verbose logging or `BEAD_PRIVATE_INPUT_PROOF`, the resources under verbose.
     diagnostics: (bool, bool),
-    current: Scene,
-    candidate: Option<Scene>,
+    /// B0599: shared with the window that draws them (`stage_shared`), never deep-copied there.
+    current: Arc<Scene>,
+    candidate: Option<Arc<Scene>>,
     viewport: Option<(u32, u32)>,
     frame_interval: Option<std::time::Duration>,
     label: String,
@@ -612,7 +617,7 @@ impl Source {
                     || std::env::var_os("BEAD_PRIVATE_INPUT_PROOF").is_some(),
                 bead_core::profile::verbose(),
             ),
-            current: fallback,
+            current: Arc::new(fallback),
             candidate: None,
             viewport: None,
             frame_interval: None,
@@ -668,6 +673,107 @@ impl Source {
             let _ = sender.send(Job::Stop);
         }
         self.thread.take()
+    }
+    /// `SceneSource::stage`, with the scene shared with the candidate (B0599): the window
+    /// draws it as is, and only `stage` copies it for hosts that own their scene.
+    pub(crate) fn stage_shared(
+        &mut self,
+        event: UiEvent,
+    ) -> Result<Option<Arc<Scene>>, Box<dyn Error>> {
+        if let UiEvent::ResourcesPrepared(result) = event {
+            // B0553: a candidate whose image a budget refused stages without it; its draw asks
+            // again (B0545). Before, an error scene, and a resuming panel restarted cold.
+            if let Err(error) = result
+                && !budget_refusal(&error)
+            {
+                return Err(error.into());
+            }
+            self.preparation_retry = false;
+            return Ok(self.candidate.clone());
+        }
+        if let UiEvent::Worker(packet) = event {
+            if packet.has_error() {
+                self.poisoned = true;
+            } else if packet.is_accepted() {
+                self.poisoned = false;
+            }
+            if matches!(
+                packet.phase,
+                Phase::Accepted | Phase::Settled | Phase::Failed
+            ) {
+                complete_pending(&self.pending);
+            }
+            self.token = packet.token;
+            if packet.animation_frame
+                && matches!(
+                    packet.phase,
+                    Phase::Accepted | Phase::Settled | Phase::Failed
+                )
+            {
+                self.frame_pending = false;
+            }
+            if let Some(mirror) = &packet.mirror {
+                self.mirror = mirror.clone();
+                if mirror.restores >= self.restores {
+                    self.restoring = None;
+                }
+            }
+            if self.report(&packet) {
+                eprintln!("UI_ERROR {}", packet.error.as_deref().unwrap_or_default());
+            }
+            match packet.phase {
+                Phase::Failed => {
+                    self.retired
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    return Err(packet
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "worker failed".into())
+                        .into());
+                }
+                Phase::Settled => return Ok(None),
+                Phase::Ready => self.accepted = false,
+                Phase::Accepted => self.accepted = true,
+            }
+            let scene = Arc::try_unwrap(packet)
+                .map(|packet| packet.scene)
+                .unwrap_or_else(|packet| packet.scene.clone());
+            if scene.is_none() && self.accepted {
+                // Accepting the Ready packet's candidate: it was delivered once already.
+                return Ok(self.candidate.clone());
+            }
+            self.candidate = scene.clone();
+            return Ok(scene);
+        }
+        if matches!(&event, UiEvent::Model(values) if values.is_empty())
+            && self.mirror.wakeup_at.is_some()
+        {
+            if self.frame_pending {
+                return Ok(None);
+            }
+            self.frame_pending = true;
+        }
+        if let UiEvent::Restore(state) = &event {
+            (self.restoring, self.restores) = (Some(state.clone()), self.restores + 1);
+        }
+        let content_scroll = match &event {
+            UiEvent::Scroll { x, y, .. } | UiEvent::HorizontalScroll { x, y, .. } => self
+                .mirror
+                .scroll_regions
+                .iter()
+                .any(|r| *x >= r.x && *y >= r.y && *x < r.x + r.w && *y < r.y + r.h),
+            _ => false,
+        };
+        self.send_counted(if content_scroll {
+            Job::ContentScroll(event, self.scales.clone())
+        } else {
+            Job::Stage(event, self.scales.clone())
+        })?;
+        Ok(None)
+    }
+    /// B0599: the window's replaced scene goes back to the worker, which drops it between jobs.
+    pub(crate) fn discard(&self, scene: Arc<Scene>) {
+        let _ = self.send(Job::Discard(scene));
     }
 }
 impl Drop for Source {
@@ -902,7 +1008,7 @@ impl SceneSource for Source {
             return;
         }
         for (scale, _) in &matching {
-            self.current.prepared.remove(scale);
+            Arc::make_mut(&mut self.current).prepared.remove(scale);
         }
         let _ = self.send(Job::ReleasePrepared(
             matching.into_iter().map(|(_, frame)| frame).collect(),
@@ -1068,6 +1174,12 @@ impl SceneSource for Source {
                             Err(_) => break,
                         }
                     };
+                    // B0599: a discarded scene drops here. It is no job and no source call.
+                    if let Job::Discard(scene) = job {
+                        drop(scene);
+                        read_last = fresh;
+                        continue;
+                    }
                     let hover = fresh && matches!(&job, Job::Stage(UiEvent::Hover { .. }, _));
                     running = Some((
                         std::time::Instant::now(),
@@ -1139,7 +1251,7 @@ impl SceneSource for Source {
                                 wakeup(UiEvent::WatchError(error.to_string()));
                             }
                         }
-                        Job::Ack(_, _) => {}
+                        Job::Ack(_, _) | Job::Discard(_) => {}
                         Job::Stage(event, job_scales) | Job::ContentScroll(event, job_scales) => {
                             // B0586: the job's own scales move to the source, not a copy.
                             scales.clone_from(&job_scales);
@@ -1568,96 +1680,8 @@ impl SceneSource for Source {
             .or_else(|error| if self.alive() { Err(error) } else { Ok(()) })
     }
     fn stage(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
-        if let UiEvent::ResourcesPrepared(result) = event {
-            // B0553: a candidate whose image a budget refused stages without it; its draw asks
-            // again (B0545). Before, an error scene, and a resuming panel restarted cold.
-            if let Err(error) = result
-                && !budget_refusal(&error)
-            {
-                return Err(error.into());
-            }
-            self.preparation_retry = false;
-            return Ok(self.candidate.clone());
-        }
-        if let UiEvent::Worker(packet) = event {
-            if packet.has_error() {
-                self.poisoned = true;
-            } else if packet.is_accepted() {
-                self.poisoned = false;
-            }
-            if matches!(
-                packet.phase,
-                Phase::Accepted | Phase::Settled | Phase::Failed
-            ) {
-                complete_pending(&self.pending);
-            }
-            self.token = packet.token;
-            if packet.animation_frame
-                && matches!(
-                    packet.phase,
-                    Phase::Accepted | Phase::Settled | Phase::Failed
-                )
-            {
-                self.frame_pending = false;
-            }
-            if let Some(mirror) = &packet.mirror {
-                self.mirror = mirror.clone();
-                if mirror.restores >= self.restores {
-                    self.restoring = None;
-                }
-            }
-            if self.report(&packet) {
-                eprintln!("UI_ERROR {}", packet.error.as_deref().unwrap_or_default());
-            }
-            match packet.phase {
-                Phase::Failed => {
-                    self.retired
-                        .store(false, std::sync::atomic::Ordering::Release);
-                    return Err(packet
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "worker failed".into())
-                        .into());
-                }
-                Phase::Settled => return Ok(None),
-                Phase::Ready => self.accepted = false,
-                Phase::Accepted => self.accepted = true,
-            }
-            let scene = Arc::try_unwrap(packet)
-                .map(|packet| packet.scene)
-                .unwrap_or_else(|packet| packet.scene.clone())
-                .map(Arc::unwrap_or_clone);
-            if scene.is_none() && self.accepted {
-                // Accepting the Ready packet's candidate: it was delivered once already.
-                return Ok(self.candidate.clone());
-            }
-            self.candidate = scene.clone();
-            return Ok(scene);
-        }
-        if matches!(&event, UiEvent::Model(values) if values.is_empty())
-            && self.mirror.wakeup_at.is_some()
-        {
-            if self.frame_pending {
-                return Ok(None);
-            }
-            self.frame_pending = true;
-        }
-        if let UiEvent::Restore(state) = &event {
-            (self.restoring, self.restores) = (Some(state.clone()), self.restores + 1);
-        }
-        let content_scroll = match &event {
-            UiEvent::Scroll { x, y, .. } | UiEvent::HorizontalScroll { x, y, .. } => self
-                .mirror
-                .scroll_regions
-                .iter()
-                .any(|r| *x >= r.x && *y >= r.y && *x < r.x + r.w && *y < r.y + r.h),
-            _ => false,
-        };
-        self.send_counted(if content_scroll {
-            Job::ContentScroll(event, self.scales.clone())
-        } else {
-            Job::Stage(event, self.scales.clone())
-        })
+        self.stage_shared(event)
+            .map(|scene| scene.map(Arc::unwrap_or_clone))
     }
     fn stage_repeat(&mut self, event: UiEvent) -> Result<Option<Scene>, Box<dyn Error>> {
         self.send_counted(Job::Repeat(event, self.scales.clone()))
@@ -1684,7 +1708,7 @@ impl SceneSource for Source {
     }
     fn error_scene(&mut self, error: String) -> Scene {
         let _ = self.send(Job::Ack(self.token, Err(error)));
-        self.current.clone()
+        Scene::clone(&self.current)
     }
     fn state_summary(&self) -> String {
         self.mirror.summary.to_string()
@@ -1936,14 +1960,14 @@ pub(crate) mod tests {
         drop(candidate_frame);
 
         let mut source = Source::new(Box::new(|| Err("unused".into())), current);
-        source.candidate = Some(candidate);
+        source.candidate = Some(Arc::new(candidate));
         source.mirror = Arc::new(Mirror {
             summary: "unchanged model".into(),
             ..Default::default()
         });
         let (sender, receiver) = mpsc::channel();
         source.sender = Some(sender);
-        let expected = source.current.clone();
+        let expected = Scene::clone(&source.current);
         source.release_prepared(&expected);
         drop(expected);
 
@@ -2451,7 +2475,7 @@ pub(crate) mod tests {
     #[test]
     fn a_refused_image_stages_its_candidate_and_a_failure_does_not() {
         let mut source = Source::new(Box::new(|| Err("unused".into())), scene());
-        (source.candidate, source.preparation_retry) = (Some(scene()), true);
+        (source.candidate, source.preparation_retry) = (Some(Arc::new(scene())), true);
         let prepared = |error: &str| UiEvent::ResourcesPrepared(Err(error.into()));
         let staged = source.stage(prepared("retained cache byte budget exceeded"));
         assert!(staged.unwrap().is_some());
@@ -3035,6 +3059,15 @@ pub(crate) mod tests {
             (0..20).any(|_| quiet() && pair(&mut source, click(), &|_| {}) && quiet()),
             "a click that staged nothing was read too"
         );
+        // B0599: the worker waits for a job when the window hands it a scene to drop.
+        let discard = |source: &mut Source| {
+            std::thread::sleep(Duration::from_millis(20));
+            source.discard(Arc::new(scene()));
+        };
+        assert!(
+            (0..20).any(|_| quiet() && pair(&mut source, hover(), &discard) && quiet()),
+            "a discarded scene in between is no job"
+        );
         let viewport = |source: &mut Source| assert!(source.viewport(8, 8));
         assert!(
             !pair(&mut source, hover(), &viewport),
@@ -3193,6 +3226,73 @@ pub(crate) mod tests {
         assert_eq!(json(&source.current), json(&staged));
         assert!(Arc::ptr_eq(&frame(&source.current), &frame(&staged)));
         assert_eq!(commits.load(Ordering::SeqCst), 1);
+    }
+    /// B0599: the window stages one shared scene from its Ready packet through the commit, with
+    /// no copy on the UI thread, and hands the scene it replaces back to the worker to drop.
+    #[test]
+    fn b0599_the_window_shares_its_staged_scene_and_hands_the_old_one_back() {
+        let mut source = Source::new(
+            Box::new(|| {
+                Ok(Box::new(Mock {
+                    commits: Default::default(),
+                    panic: false,
+                    scales: vec![],
+                    expected_scales: None,
+                }))
+            }),
+            scene(),
+        );
+        let (sender, receiver) = mpsc::channel();
+        source.services(Box::new(move |event| {
+            let _ = sender.send(event);
+        }));
+        let packet = || receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        // What the window draws: its fallback, then each committed scene.
+        let mut drawn = Arc::new(scene());
+        let mut replaced = vec![Arc::downgrade(&drawn)];
+        for _ in 0..2 {
+            source.stage(UiEvent::Reload).unwrap();
+            let staged = source.stage_shared(packet()).unwrap().unwrap();
+            let candidate = source.candidate.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&staged, candidate), "Ready: no copy");
+            assert!(!source.commit(), "Ready only acknowledges");
+            let accepted = source.stage_shared(packet()).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&accepted, &staged), "Accepted: the Ready scene");
+            assert!(source.commit());
+            assert!(Arc::ptr_eq(&source.current, &staged), "the commit moves it");
+            drop(staged);
+            replaced.push(Arc::downgrade(&accepted));
+            source.discard(std::mem::replace(&mut drawn, accepted));
+            assert_eq!(Arc::strong_count(&drawn), 2, "the window and the source");
+        }
+        source.stage(UiEvent::Reload).unwrap();
+        let _ready = packet();
+        let alive = replaced.iter().map(|scene| scene.upgrade().is_some());
+        assert_eq!(alive.collect::<Vec<_>>(), [false, false, true]);
+    }
+    /// B0599: a discarded scene reaches the worker alive, and its queue drops it there without
+    /// queueing it: it takes no pending credit and bars no hover coalesce.
+    #[test]
+    fn b0599_a_discarded_scene_drops_on_the_worker_and_is_no_job() {
+        let mut source = Source::new(Box::new(|| Err("unused".into())), scene());
+        let (sender, receiver) = mpsc::channel();
+        source.sender = Some(sender);
+        let old = Arc::new(scene());
+        let weak = Arc::downgrade(&old);
+        source.discard(old);
+        assert!(weak.upgrade().is_some(), "the UI thread does not drop it");
+        assert_eq!(source.pending.load(Ordering::SeqCst), 0);
+        let job = receiver.try_recv().expect("a Discard job");
+        let Job::Discard(scene) = &job else {
+            panic!("a Discard job expected")
+        };
+        assert!(std::ptr::eq(Arc::as_ptr(scene), weak.as_ptr()));
+        let hover = |x| Job::Stage(UiEvent::Hover { x, y: 1. }, vec![1.]);
+        let (mut queue, pending) = (VecDeque::from([hover(1.)]), AtomicUsize::new(1));
+        enqueue_pending(&mut queue, job, &pending, &mut Absorbed::default());
+        assert!(weak.upgrade().is_none(), "dropped, never queued");
+        enqueue_pending(&mut queue, hover(2.), &pending, &mut Absorbed::default());
+        assert_eq!(queue.len(), 1, "the hovers still coalesce");
     }
     #[test]
     fn content_scroll_queue_preserves_travel_without_replaying_every_sample() {

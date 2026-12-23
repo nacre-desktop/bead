@@ -1383,7 +1383,7 @@ impl App {
             Some(InputTarget::Slot(id)) => (self.slots.iter())
                 .find(|g| g.id() == Some(id))
                 .and_then(|g| g.source()),
-            Some(InputTarget::Window) => self.window.as_ref().map(|w| &*w.source),
+            Some(InputTarget::Window) => self.window.as_ref().map(|w| w.source()),
             Some(InputTarget::Panel) if self.processing_panel => self.runtime.as_deref(),
             Some(InputTarget::Panel) => self.panel.runtime.as_deref(),
             Some(InputTarget::Bar) if self.processing_panel => return,

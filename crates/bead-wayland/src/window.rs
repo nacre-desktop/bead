@@ -77,10 +77,11 @@ impl WindowSpec {
 pub(super) struct Win {
     window: Window,
     epoch: u64,
-    pub(super) source: Box<dyn SceneSource>,
+    pub(super) source: Box<worker::Source>,
     output_name: Option<String>,
     refresh_ns: u32,
-    scene: Scene,
+    /// B0599: shared with the source's current scene; the one it replaces drops on the worker.
+    scene: Arc<Scene>,
     renderer: Box<dyn Renderer>,
     pool: Option<SlotPool>,
     buffers: Vec<Buffer>,
@@ -432,7 +433,7 @@ impl App {
         let epoch = self.window_epoch;
         let factory = spec.factory.clone();
         let factory_args = args.to_vec();
-        let mut source: Box<dyn SceneSource> = Box::new(
+        let mut source = Box::new(
             worker::Source::new(
                 Box::new(move || factory(&factory_args)),
                 spec.fallback.clone(),
@@ -485,7 +486,7 @@ impl App {
             source,
             output_name,
             refresh_ns: 0,
-            scene: spec.fallback.clone(),
+            scene: Arc::new(spec.fallback.clone()),
             renderer,
             pool: None,
             buffers: Vec::new(),
@@ -662,7 +663,7 @@ impl App {
         };
         win.source.scales(vec![win.scale120 as f32 / 120.]);
         let scale = win.scale120 as f32 / 120.;
-        let staged = win.source.stage(event).and_then(|scene| {
+        let staged = win.source.stage_shared(event).and_then(|scene| {
             if let Some(scene) = &scene {
                 win.renderer.prepare(scene, scale)?;
             }
@@ -689,10 +690,10 @@ impl App {
             }
             Err(e) => {
                 eprintln!("UI_ERROR {e}");
-                win.source.error_scene(e.to_string())
+                Arc::new(win.source.error_scene(e.to_string()))
             }
         };
-        win.scene = scene;
+        win.source.discard(std::mem::replace(&mut win.scene, scene));
         win.ui_serial = win.ui_serial.wrapping_add(1);
         let trace_window_state = self.options.trace_state
             || (std::env::var_os("BEAD_PRIVATE_INPUT_PROOF").is_some()
@@ -759,14 +760,8 @@ impl App {
         let win = self.window.as_mut().ok_or("window closed")?;
         let scale = win.scale120 as f32 / 120.;
         let (w, h, stride, size) = buffer_dimensions(win.size.0, win.size.1, win.scale120)?;
-        let scene = &mut win.scene;
-        scene.offset = (0., 0.);
-        scene.slide = None;
-        scene.bounds.x = 0.;
-        scene.bounds.y = 0.;
-        scene.bounds.w = win.size.0 as f32;
-        scene.bounds.h = win.size.1 as f32;
-        scene.width = win.size.0 as f32;
+        place(&mut win.scene, win.size);
+        let scene = &*win.scene;
         if win.geometry != (w, h) || win.buffers.is_empty() {
             win.buffers.clear();
             let mut pool = SlotPool::new(size.next_multiple_of(64) * 3, &self.shm)?;
@@ -1124,6 +1119,21 @@ mod key_command_tests {
     }
 }
 
+/// The window draws its scene at the origin, at the window's size, with no slide. B0599: the
+/// scene is shared with the source, so it is copied only when this changes a bit of it.
+fn place(scene: &mut Arc<Scene>, (w, h): (u32, u32)) {
+    let (w, h) = (w as f32, h as f32);
+    let (o, b) = (scene.offset, scene.bounds);
+    let now = [o.0, o.1, b.x, b.y, b.w, b.h, scene.width].map(f32::to_bits);
+    if scene.slide.is_some() || now != [0., 0., 0., 0., w, h, w].map(f32::to_bits) {
+        let scene = Arc::make_mut(scene);
+        scene.offset = (0., 0.);
+        scene.slide = None;
+        scene.bounds = Rect::new(0., 0., w, h);
+        scene.width = w;
+    }
+}
+
 /// B0512b: `bead.window close` ends a panel app (app mode, no window mode, no window open).
 fn window_close_quits(app_mode: bool, window_app: bool, window_open: bool) -> bool {
     app_mode && !window_app && !window_open
@@ -1150,5 +1160,70 @@ mod window_close_tests {
             !window_close_quits(false, false, false),
             "the shell never quits on it"
         );
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::{Arc, Scene, place};
+    /// The window's placement before B0599, on its own copy of the scene.
+    fn before(scene: &mut Scene, size: (u32, u32)) {
+        scene.offset = (0., 0.);
+        scene.slide = None;
+        scene.bounds.x = 0.;
+        scene.bounds.y = 0.;
+        scene.bounds.w = size.0 as f32;
+        scene.bounds.h = size.1 as f32;
+        scene.width = size.0 as f32;
+    }
+    fn bits(s: &Scene) -> ([u32; 7], bool) {
+        let (o, b) = (s.offset, s.bounds);
+        let at = [o.0, o.1, b.x, b.y, b.w, b.h, s.width];
+        (at.map(f32::to_bits), s.slide.is_some())
+    }
+    /// B0599: placing a shared scene gives the old placement's bits, and copies the scene only
+    /// when the old placement changed a bit of it (a field, -0, NaN, a slide, another size).
+    #[test]
+    fn b0599_placing_matches_the_old_placement_and_copies_only_a_changed_scene() {
+        let slide = bead_render::Slide {
+            closed_y: -40.,
+            open_y: 0.,
+            period_seconds: 0.2,
+        };
+        let mut shared = 0;
+        for size in [(640, 480), (1, 1), (641, 480), (640, 479), (1920, 1200)] {
+            for field in 0..8 {
+                for value in [0., -0., 0.5, -32., 480., 640., f32::NAN] {
+                    let mut scene = Scene::empty(640., 480.);
+                    match field {
+                        0 => scene.offset.0 = value,
+                        1 => scene.offset.1 = value,
+                        2 => scene.bounds.x = value,
+                        3 => scene.bounds.y = value,
+                        4 => scene.bounds.w = value,
+                        5 => scene.bounds.h = value,
+                        6 => scene.width = value,
+                        _ => scene.slide = (value == 0.5).then_some(slide),
+                    }
+                    let mut old = scene.clone();
+                    before(&mut old, size);
+                    let given = bits(&scene);
+                    let source = Arc::new(scene);
+                    let mut drawn = source.clone();
+                    place(&mut drawn, size);
+                    let case = format!("{size:?} field {field} = {value}");
+                    assert_eq!(bits(&drawn), bits(&old), "{case}");
+                    let copied = !Arc::ptr_eq(&source, &drawn);
+                    assert_eq!(copied, given != bits(&old), "{case}");
+                    assert_eq!(
+                        bits(&source),
+                        given,
+                        "{case}: the source's scene is untouched"
+                    );
+                    shared += usize::from(!copied);
+                }
+            }
+        }
+        assert!(shared > 0, "an unchanged scene is drawn as shared");
     }
 }
