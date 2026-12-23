@@ -721,8 +721,8 @@ thread_local! {
     /// B0574: opaque fill pixels stored without the mask; a test reference fills them through it.
     static DIRECT_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// B0584: a test reference turns fixes off (1: the edge band crop, 4: polylines drawn once,
-    /// 8: exact row runs).
+    /// B0584: a test reference turns fixes off (1: the edge band crop, 2: a strip's rows copied,
+    /// 4: polylines drawn once, 8: exact row runs).
     static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4129,7 +4129,8 @@ fn paint_items_on(
                     Err(true) => {
                         let len = at.w as usize * at.h as usize * 4;
                         let charge = repair_scratch.charge_mask(len);
-                        match (charge, Pixmap::new(at.w, at.h), &mut repair_scratch.polylines) {
+                        let pixmap = Pixmap::new(at.w, at.h);
+                        match (charge, pixmap, &mut repair_scratch.polylines) {
                             (Ok(charge), Some(mut drawn), Some(cache)) => {
                                 draw(&mut drawn);
                                 cache.push((index, at, drawn, charge));
@@ -4335,6 +4336,19 @@ fn paint_items_on(
                             }
                         }
                     }
+                    // B0584: a tall piece clear of the corners has the same coverage in every row
+                    // (only the vertical sides cross it), so where its rows hold the same pixels
+                    // too, its first row paints alone and is copied down.
+                    let row_at = |k: u32| ((clip.y + k) * width + clip.x) as usize * 4;
+                    let (first, len) = (row_at(0), clip.w as usize * 4);
+                    let same = |k: u32| bytes[row_at(k)..][..len] == bytes[first..first + len];
+                    let rows = tall && clear && (y, h) == (clip.y, clip.h) && (1..h).all(same);
+                    #[cfg(test)]
+                    let rows = rows && B0584_OFF.get() & 2 == 0;
+                    let rows = if rows { clip.h } else { 1 };
+                    if rows > 1 {
+                        (clip.h, h) = (1, 1);
+                    }
                     let bottom = y + h;
                     match repair_scratch.obtain(w, h) {
                         Ok((scratch, scratch_mask)) => {
@@ -4424,6 +4438,9 @@ fn paint_items_on(
                             drop(mask_charge);
                             mask_clip = None;
                         }
+                    }
+                    for k in 1..rows {
+                        bytes.copy_within(first..first + len, row_at(k));
                     }
                 }
             }
@@ -14201,7 +14218,7 @@ mod tests {
             "the polyline's scratch: {drawn} px, then {}",
             scratch.obtained
         );
-        assert_eq!(scratch.strip_masks, 0, "B0584: a polyline blends over its clip");
+        assert_eq!(scratch.strip_masks, 0, "B0584: no polyline needs one");
     }
     /// B0574: an opaque fill stores its interior band without the mask, and every full paint
     /// (a layer flatten) and damage piece equals the masked fill from before (`OLD_FILL`).
@@ -14291,7 +14308,8 @@ mod tests {
     }
     /// B0584: a borderless opaque body's piece clear of its corners (a side strip, an end band)
     /// stores its 255 band directly and sends tiny-skia only the edge band beside it, at either
-    /// end, with the pixels from before (`B0584_OFF`).
+    /// end, and a side strip over equal rows paints one row, with the pixels from before
+    /// (`B0584_OFF`).
     #[test]
     fn a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band() {
         let body = Primitive::rounded(Rect::new(10.5, 20., 100., 200.), 8., [40, 70, 100, 255]);
@@ -14319,16 +14337,18 @@ mod tests {
             (bytes, scratch.obtained)
         };
         let d = |x, y, w, h| Damage { x, y, w, h };
-        // The left and right side strips, the top and bottom bands: scratch px, then off.
+        // The left and right side strips, the top and bottom bands: scratch px with both fixes,
+        // without the crop, without the row copy, without either.
         for (piece, px) in [
-            (d(0, 60, 20, 120), [360, 1440]),
-            (d(100, 60, 30, 120), [360, 1560]),
-            (d(40, 10, 40, 30), [80, 880]),
-            (d(40, 200, 40, 40), [80, 880]),
+            (d(0, 60, 20, 120), [3, 12, 360, 1440]),
+            (d(100, 60, 30, 120), [3, 13, 360, 1560]),
+            (d(40, 10, 40, 30), [80, 880, 80, 880]),
+            (d(40, 200, 40, 40), [80, 880, 80, 880]),
         ] {
-            let (new, old) = (draw(piece, 0), draw(piece, 1));
-            assert!(new.0 == old.0, "{piece:?}: not the pixels from before");
-            assert_eq!([new.1, old.1], px, "{piece:?}: scratch px");
+            let drawn = [0, 1, 2, 3].map(|off| draw(piece, off));
+            let same = drawn.iter().all(|(bytes, _)| *bytes == drawn[3].0);
+            assert!(same, "{piece:?}: not the pixels from before");
+            assert_eq!(drawn.map(|r| r.1), px, "{piece:?}: scratch px");
         }
     }
     /// B0584: a slide body's pieces (its side strips and end bands, the flat middle) over 64

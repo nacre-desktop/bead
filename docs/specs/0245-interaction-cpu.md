@@ -564,6 +564,13 @@ already band-only (`clip_difference`, `grown_band`).
   once per call over only their overlap, with the pixels from before
   (`slide_frames_paint_the_pixels_from_before_b0584`, `slide_body_pieces_paint_the_pixels_from_before`,
   `a_damage_piece_away_from_a_polyline_paints_only_its_fill`: `strip_masks` 0).
+- B0584: a borderless fill's tall piece clear of its corners, whose rows already hold the same
+  pixels (the cleared slide body), paints its first row through tiny-skia and copies it down, since
+  only the vertical sides cross it and every row has the same coverage (no blend math of its own),
+  so a 120-row side strip rasterises 3 px instead of 360 after the crop (B0580 estimated a strip
+  fast path at about −27 % of a control-centre open bench frame), with the pixels from before
+  (`a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band`,
+  `slide_body_pieces_paint_the_pixels_from_before`, `slide_frames_paint_the_pixels_from_before_b0584`).
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen
