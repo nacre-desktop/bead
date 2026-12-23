@@ -1294,6 +1294,9 @@ impl App {
             // B0521: a window lays out at its configured size, not its content's, and has no
             // reveal. B0534: its gate (`window_configure`) opens with the scene of the
             // transaction that carried its size, not with one that was already on its way.
+            if let Some((scene, _, _)) = self.panel.companion.as_mut() {
+                groups::at_window_origin(scene);
+            }
             self.settle_motion();
             let answered = (self.panel.runtime.as_ref()).and_then(|s| Some(s.transactions()?.0));
             if let (Some(target), Some(answered)) = (self.panel.window_gate, answered)
@@ -3514,6 +3517,7 @@ impl App {
                     app.panel.cover.as_ref().is_some_and(own) && app.panel.window_gate == gate;
                 if app.panel.windowed() && own {
                     (app.panel.cover, app.panel.window_gate) = (None, None);
+                    app.sync_native_pearl_scene(); // what it has, at the body's origin (B0589)
                     app.draw_companions();
                 }
             });

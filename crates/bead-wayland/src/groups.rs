@@ -353,6 +353,15 @@ pub(crate) fn open_viewport(panel: &PanelState, output: (u32, u32)) -> (u32, u32
     let window = window_size(panel).filter(|_| panel.windowed());
     window.unwrap_or(output)
 }
+/// B0589: a window draws its scene at the body's origin: its surface is the body, and the
+/// compositor draws its border. A docked scene keeps a shadow margin (bead-ui's 32 px) in its
+/// `bounds` origin, where a motion rests the offset, so both move; the extent stays, as a dock
+/// back sizes its layer from it. A host that zeroed the offset already, or a scene without a
+/// margin, ends the same.
+pub(crate) fn at_window_origin(scene: &mut Scene) {
+    (scene.bounds.x, scene.bounds.y) = (scene.bounds.x.max(0.), scene.bounds.y.max(0.));
+    scene.offset = (0., 0.);
+}
 /// B0534: a resized or detached window draws again with the answer to the transaction sent at
 /// its configure: every one in flight then was laid out for the old size or form.
 pub(crate) fn gate_target((answered, in_flight): (u64, usize)) -> u64 {
@@ -1392,6 +1401,56 @@ mod tests {
         // An axis the compositor leaves free takes the minimum, never less.
         desk.configure("dashboard", 0, 0);
         assert!(laid_out(&desk).ends_with(&format!("Some({MIN:?})")));
+    }
+
+    #[test]
+    fn a_window_draws_its_scene_at_the_body_origin_also_when_its_host_zeroed_the_offset() {
+        // As bead-ui stages a view: a 984x650 body at 0,0 in a 32 px shadow margin.
+        let docked = || {
+            let mut scene = Scene::empty(984., 650.);
+            (scene.offset, scene.bounds) = ((32., 32.), Rect::new(-32., -32., 1048., 714.));
+            scene.motion = Some(bead_render::Motion {
+                id: REVEAL.into(),
+                open: true,
+                duration: 0.36,
+                return_duration: None,
+                return_curve: None,
+                auto_open: false,
+                spring: false,
+                curve: None,
+                edge: bead_core::Edge::Top,
+                slide_distance: None,
+                scale_from: None,
+                fade: false,
+                reveal: true,
+                progress: 1.,
+                parts: Vec::new(),
+                art: None,
+                body: Some(Rect::new(0., 0., 984., 650.)),
+                origin: None,
+            });
+            scene
+        };
+        let mut zeroed = docked();
+        zeroed.offset = (0., 0.);
+        let drawn = crate::rendering::content_window_rect(&zeroed);
+        assert_eq!(drawn, Some([32, 32, 984, 650]), "a motion rests at -bounds");
+        let body = Some([0, 0, 984, 650]);
+        for mut scene in [docked(), zeroed] {
+            at_window_origin(&mut scene);
+            assert_eq!(scene.offset, (0., 0.));
+            assert_eq!(crate::rendering::content_window_rect(&scene), body, "drawn");
+            assert_eq!(crate::rendering::content_input_rect(&scene), body, "hit");
+            let extent = crate::panels::content_extent(&scene);
+            assert_eq!(extent, (1048, 714), "a dock back sizes its layer as before");
+            let once = (scene.offset, scene.bounds);
+            at_window_origin(&mut scene);
+            assert_eq!(
+                (scene.offset, scene.bounds),
+                once,
+                "a second pass is a no-op"
+            );
+        }
     }
 
     #[test]
