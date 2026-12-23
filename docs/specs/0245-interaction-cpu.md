@@ -349,6 +349,8 @@ B0586: the main thread's `ui:` busy label is static for output, panel, window, h
 
 B0586: a bar whose edge hosts no lip returns from its lip pointer check before copying its output's name and info (6 allocations per pointer event on bar-with-panels before, per B0579's sweep).
 
+B0599: the window shares the worker's scene by `Arc` (the source's candidate and current and the window's drawn scene; `SceneSource::stage` still returns other hosts their own copy) and hands the scene it replaces back to the worker, which drops it between jobs as no job, so a window frame deep-copies and drops no scene on the main thread (2 copies and 3 drops before). In kit-gallery fp profiles (4 interleaved pairs in a steady host state) main-thread cycles a frame fell 41 % on hover (4.10 to 2.40 Mcycles) and 48 % on press (2.76 to 1.42), and the worker took on the moved drop (+3 % and +10 %).
+
 `ui.animate` markers (A1) were not done: 10 of the 19 call sites in the Nacre
 shell pass the value through `math.min/max/ceil/clamp`, `tostring` or
 comparisons, which Luau's standard library evaluates eagerly and which no
