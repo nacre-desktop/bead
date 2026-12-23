@@ -821,7 +821,9 @@ pub trait SceneSource {
     fn state_summary(&self) -> String;
     /// Changes whenever `accessibility_tree`, `state_summary` or `saved_state` may return
     /// something else. While it holds, the worker reuses its last copies of them; None
-    /// reads them for every worker packet.
+    /// reads them for every worker packet. B0586: a hover that stages nothing must not change
+    /// the input regions, scroll regions or steps, viewports or focused text without moving it,
+    /// since the worker then shares its last mirror.
     fn state_revision(&self) -> Option<u64> {
         None
     }
