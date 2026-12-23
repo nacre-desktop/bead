@@ -136,7 +136,7 @@ pub(crate) fn hash_graph(
 }
 /// The alpha edge `index` draws with (0: not drawn), given whether an end is focused.
 fn edge_alpha(style: &GraphStyle, far: bool, dimmed: bool, index: usize, focus: bool) -> u8 {
-    if far && !focus && index % 4 != 0 {
+    if far && !focus && !index.is_multiple_of(4) {
         return 0;
     }
     let alpha = if far {
@@ -286,6 +286,9 @@ struct Canvas<'a> {
     y0: i32,
     x1: i32,
     y1: i32,
+    /// B0582: inclusive bounds a hairline is clipped to whatever the damage (the graph rect in
+    /// the target's columns), so a repair steps every line from the start a full paint does.
+    frame: [i32; 4],
 }
 impl Canvas<'_> {
     #[inline]
@@ -305,15 +308,16 @@ impl Canvas<'_> {
         }
         px[3] = (255. * a + f32::from(px[3]) * inv + 0.5) as u8;
     }
-    /// Wu's anti-aliased hairline, after Liang–Barsky clipping to the canvas.
+    /// Wu's anti-aliased hairline, after Liang–Barsky clipping to the frame.
     fn line(&mut self, mut p0: [f32; 2], mut p1: [f32; 2], color: [u8; 4]) {
         let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
         let (mut t0, mut t1) = (0f32, 1f32);
+        let [x0, y0, x1, y1] = self.frame.map(|v| v as f32);
         let bounds = [
-            (-dx, p0[0] - self.x0 as f32),
-            (dx, self.x1 as f32 + 1. - p0[0]),
-            (-dy, p0[1] - self.y0 as f32),
-            (dy, self.y1 as f32 + 1. - p0[1]),
+            (-dx, p0[0] - x0),
+            (dx, x1 + 1. - p0[0]),
+            (-dy, p0[1] - y0),
+            (dy, y1 + 1. - p0[1]),
         ];
         for (p, q) in bounds {
             if p == 0. {
@@ -354,15 +358,22 @@ impl Canvas<'_> {
         let mut y = a[1] + gradient * (a[0].round() - a[0]);
         let (x_start, x_end) = (a[0].round() as i32, b[0].round() as i32);
         let ahead = gradient * AHEAD as f32;
-        for x in x_start..=x_end {
-            // B0582: a steep line enters another row (another page) at every step, so the
-            // blend's load of the pixel stalled; ask for the pixel AHEAD steps on early.
-            let (ax, ay) = (x + AHEAD, (y + ahead) as i32);
-            self.prefetch(if steep { (ay, ax) } else { (ax, ay) });
-            let fy = floor(y);
-            let frac = y - fy;
-            plot(self, x as f32, fy, 1. - frac);
-            plot(self, x as f32, fy + 1., frac);
+        let (lo, hi) = if steep {
+            (self.y0, self.y1)
+        } else {
+            (self.x0, self.x1)
+        };
+        for x in x_start..=x_end.min(hi) {
+            if x >= lo {
+                // B0582: a steep line enters another row (another page) at every step, so the
+                // blend's load of the pixel stalled; ask for the pixel AHEAD steps on early.
+                let (ax, ay) = (x + AHEAD, (y + ahead) as i32);
+                self.prefetch(if steep { (ay, ax) } else { (ax, ay) });
+                let fy = floor(y);
+                let frac = y - fy;
+                plot(self, x as f32, fy, 1. - frac);
+                plot(self, x as f32, fy + 1., frac);
+            }
             y += gradient;
         }
     }
@@ -419,12 +430,13 @@ pub fn paint(
     let top = ((rect.y + oy) * scale).floor() as i32;
     let right = ((rect.x + ox + rect.w) * scale).ceil() as i32 - 1;
     let bottom = ((rect.y + oy + rect.h) * scale).ceil() as i32 - 1;
-    let clip = strip.clip;
+    let (clip, last) = (strip.clip, strip.width as i32 - 1);
     let mut canvas = Canvas {
         x0: left.max(clip.x as i32),
         y0: top.max(clip.y as i32),
         x1: right.min((clip.x + clip.w) as i32 - 1),
         y1: bottom.min((clip.y + clip.h) as i32 - 1),
+        frame: [left.max(0), top.max(0), right.min(last), bottom],
         strip,
     };
     if canvas.x1 < canvas.x0 || canvas.y1 < canvas.y0 || !camera.zoom.is_finite() {
@@ -447,9 +459,10 @@ pub fn paint(
         }
         color
     };
+    // A hairline's plots reach 1.5 px past its ends (half a step, then the row below).
     let (fx0, fy0, fx1, fy1) = (
-        canvas.x0 as f32 - 1.,
-        canvas.y0 as f32 - 1.,
+        canvas.x0 as f32 - 2.,
+        canvas.y0 as f32 - 2.,
         canvas.x1 as f32 + 2.,
         canvas.y1 as f32 + 2.,
     );
@@ -678,6 +691,57 @@ mod tests {
         paint_into(&mut bytes, w, h, &geometry, Camera::default(), None);
         let alpha = |x: u32, y: u32| bytes[((y * w + x) * 4 + 3) as usize];
         assert!(alpha(16, 20) > 0 && alpha(17, 62) > 0, "the edge is drawn");
+    }
+    #[test]
+    fn a_hairline_repaired_in_any_region_matches_the_full_paint() {
+        // Shallow, steep and diagonal edges at scale 1.5, painted whole, then region by region.
+        let geometry = GraphGeometry {
+            revision: 1,
+            positions: Arc::from([[-19.3, -11.7], [17.9, 2.1], [3.3, 13.6], [-6.1, -14.2]]),
+            radii: Arc::from([0.5; 4]),
+            edges: Arc::from([[0, 1], [1, 2], [2, 3], [3, 1], [0, 2]]),
+            ..Default::default()
+        };
+        let (w, h) = (64, 48);
+        let draw = |bytes: &mut [u8], clip| {
+            let strip = Strip {
+                bytes,
+                width: w,
+                strip_y: 0,
+                clip,
+                scale: 1.5,
+                offset: (0., 0.),
+            };
+            paint(
+                strip,
+                Rect::new(0., 0., 42., 32.),
+                &geometry,
+                Camera::default(),
+                &GraphStyle::default(),
+                None,
+                None,
+                None,
+            );
+        };
+        let mut full = strip(w, h);
+        draw(&mut full, Damage::full(w, h));
+        for x in (0..w).step_by(7) {
+            for y in (0..h).step_by(5) {
+                let region = Damage {
+                    x,
+                    y,
+                    w: (w - x).min(9),
+                    h: (h - y).min(6),
+                };
+                let mut part = strip(w, h);
+                draw(&mut part, region);
+                for row in y..y + region.h {
+                    let start = ((row * w + x) * 4) as usize;
+                    let span = start..start + (region.w * 4) as usize;
+                    assert_eq!(part[span.clone()], full[span], "{region:?} row {row}");
+                }
+            }
+        }
     }
     #[test]
     fn a_far_hover_damages_only_the_edges_it_toggles() {
