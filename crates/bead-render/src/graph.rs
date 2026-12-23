@@ -279,6 +279,40 @@ fn floor(y: f32) -> f32 {
         y.floor()
     }
 }
+/// The painter's blend: `color` at alpha `a` (its own alpha included, so its alpha lane counts
+/// as 255) over the premultiplied pixel `px`, rounded half up.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn over_scalar(mut px: [u8; 4], color: [u8; 4], a: f32) -> [u8; 4] {
+    let inv = 1. - a;
+    for c in 0..3 {
+        px[c] = (f32::from(color[c]) * a + f32::from(px[c]) * inv + 0.5) as u8;
+    }
+    px[3] = (255. * a + f32::from(px[3]) * inv + 0.5) as u8;
+    px
+}
+#[cfg(not(target_arch = "x86_64"))]
+use self::over_scalar as over;
+/// B0595: `over_scalar` in one SSE2 f32x4 (x86-64 baseline), byte for byte: each lane takes its
+/// rounded f32 steps in its order (rustc never fuses them), and cvttps and the packs truncate and
+/// saturate as `as u8` does for any sum below 2^31 (with `a` in (0, 1] it lies in [0, 256)).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[allow(unused_unsafe)] // The intrinsics are safe fns on newer toolchains.
+fn over(px: [u8; 4], color: [u8; 4], a: f32) -> [u8; 4] {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is in the x86-64 baseline, and these intrinsics touch registers only.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let wide = |v: [u8; 4]| {
+            let v = _mm_unpacklo_epi8(_mm_cvtsi32_si128(i32::from_ne_bytes(v)), zero);
+            _mm_cvtepi32_ps(_mm_unpacklo_epi16(v, zero))
+        };
+        let ca = _mm_mul_ps(wide([color[0], color[1], color[2], 255]), _mm_set1_ps(a));
+        let pi = _mm_mul_ps(wide(px), _mm_set1_ps(1. - a));
+        let v = _mm_cvttps_epi32(_mm_add_ps(_mm_add_ps(ca, pi), _mm_set1_ps(0.5)));
+        _mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(v, zero), zero)).to_ne_bytes()
+    }
+}
 struct Canvas<'a> {
     strip: Strip<'a>,
     // Inclusive pixel bounds.
@@ -301,12 +335,8 @@ impl Canvas<'_> {
             return;
         }
         let i = self.offset((x, y));
-        let px = &mut self.strip.bytes[i..i + 4];
-        let inv = 1. - a;
-        for c in 0..3 {
-            px[c] = (f32::from(color[c]) * a + f32::from(px[c]) * inv + 0.5) as u8;
-        }
-        px[3] = (255. * a + f32::from(px[3]) * inv + 0.5) as u8;
+        let px: &mut [u8; 4] = (&mut self.strip.bytes[i..i + 4]).try_into().unwrap();
+        *px = over(*px, color, a);
     }
     /// Wu's anti-aliased hairline, after Liang–Barsky clipping to the frame.
     fn line(&mut self, mut p0: [f32; 2], mut p1: [f32; 2], color: [u8; 4]) {
@@ -739,6 +769,36 @@ mod tests {
                     let start = ((row * w + x) * 4) as usize;
                     let span = start..start + (region.w * 4) as usize;
                     assert_eq!(part[span.clone()], full[span], "{region:?} row {row}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_sse2_blend_matches_the_scalar_blend_byte_for_byte() {
+        // B0595: every byte in every pixel lane (odd strides), alphas 0, 1, 127, 254 and 255,
+        // coverages 0, 1e-7, 0.5, 1, 1 - 1 ulp, 2 (both saturations), the hundredths (sums land
+        // on exact halves there, so a reordered f32 add shows) and seeded random ones.
+        let mut state = 0xb0595_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 32) as u32) as f32 / u32::MAX as f32
+        };
+        let mut coverages = vec![0., 1e-7, 0.5, 1., 1f32.next_down(), 2.];
+        coverages.extend((1..100).map(|k| k as f32 / 100.));
+        coverages.extend((0..200).map(|_| next()));
+        for alpha in [0u8, 1, 127, 254, 255] {
+            for [r, g, b] in [[0; 3], [255; 3], [1, 128, 254], [37, 200, 99], [9, 0, 7]] {
+                let color = [r, g, b, alpha];
+                for &coverage in &coverages {
+                    let a = f32::from(alpha) / 255. * coverage;
+                    for v in 0..=255u8 {
+                        let px = [1u8, 7, 31, 101].map(|m| v.wrapping_mul(m) ^ m);
+                        assert_eq!(
+                            over(px, color, a),
+                            over_scalar(px, color, a),
+                            "{color:?} {coverage} {px:?}"
+                        );
+                    }
                 }
             }
         }
