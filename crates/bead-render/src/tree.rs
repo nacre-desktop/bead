@@ -722,7 +722,8 @@ thread_local! {
     static DIRECT_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OLD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// B0584: a test reference turns fixes off (1: the edge band crop, 2: a strip's rows copied,
-    /// 4: polylines drawn once, 8: exact row runs).
+    /// 4: polylines drawn once, 8: exact row runs; B0592 16: a long clip splits only where a
+    /// corner box widens it).
     static B0584_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4218,8 +4219,8 @@ fn paint_items_on(
                 // B0548: tiny-skia rasterises a curve the scratch's edge cuts otherwise than a
                 // whole one, but cuts an axis-aligned line exactly. So the scratch takes in each
                 // corner's box (its arc and the item's pad, as `bounds` above) that reaches the
-                // clip, and no more; a long clip one widens splits at the corners' rows (columns),
-                // its straight part unpadded.
+                // clip, and no more; a long clip splits at the corners' rows (columns), its
+                // straight part unpadded.
                 let o = border.as_ref().map_or(0., |(_, w)| *w * 0.5) + 2. / scale;
                 let b = Rect::new(r.x - o, r.y - o, r.w + 2. * o, r.h + 2. * o)
                     .translated(offset.0, offset.1);
@@ -4239,7 +4240,7 @@ fn paint_items_on(
                     let right = (s[2].ceil() as u32).min(width);
                     (x, y, right - x, (s[3].ceil() as u32).min(height) - y)
                 };
-                let (tall, (_, _, w, h)) = (clip.h >= clip.w, guard(clip));
+                let tall = clip.h >= clip.w;
                 let (at, end, (_, lo), (hi, _)) = if tall {
                     (clip.y, clip.y + clip.h, ys[0], ys[1])
                 } else {
@@ -4247,7 +4248,14 @@ fn paint_items_on(
                 };
                 let cut = |v: f32| (v.max(at as f32) as u32).min(end);
                 let (lo, hi) = (cut(lo.ceil()), cut(hi.floor()));
-                let split = lo < hi && if tall { w > clip.w } else { h > clip.h };
+                // B0592: also where no corner box widens it (a control-centre side strip, wider
+                // than its leading corner's box), so its straight part takes the crop and row copy.
+                let split = lo < hi;
+                #[cfg(test)]
+                let (_, _, w, h) = guard(clip);
+                #[cfg(test)]
+                let split = split
+                    && (B0584_OFF.get() & 16 == 0 || if tall { w > clip.w } else { h > clip.h });
                 // A border's stroke is quads whose end tangents are only nearly axis-aligned: a
                 // clipped scratch chops them at their x extrema, and the chop's f32 rounding moves
                 // with the scratch's origin, so a corner-sized scratch can flip a border pixel on a
@@ -9335,7 +9343,8 @@ mod tests {
         }
     }
     /// B0584: slide frames (open and close, a border, fractional scales) paint the pixels from
-    /// before every B0584 fix (`B0584_OFF`); a slide call draws its fillets outside the scratch.
+    /// before every B0584 fix and B0592's split (`B0584_OFF`); a slide call draws its fillets
+    /// outside the scratch.
     #[test]
     fn slide_frames_paint_the_pixels_from_before_b0584() {
         use bead_core::Edge::{Bottom, Left, Right, Top};
@@ -9354,11 +9363,42 @@ mod tests {
                 B0584_OFF.set(0);
                 (shown, renderer.repair_scratch.obtained)
             };
-            let (new, old, lines) = (run(0), run(0xf), run(4));
+            let (new, old, lines) = (run(0), run(0x1f), run(4));
             let case = format!("{edge:?} s{scale} open={open} {border:?}");
             assert!(new.0 == old.0, "{case}: not the pixels from before");
             let (px, more) = (new.1, lines.1);
             assert!(px < more, "{case}: {px} vs {more} scratch px");
+        }
+    }
+    /// B0592: a control-centre-sized slide (732 × 1206 px at 1.5) of a fill joined on its right:
+    /// its side strip is wider than its leading corners' boxes, which only lengthen it, and it
+    /// splits at their rows anyway, so its straight part takes the B0584 crop and row copy, with
+    /// the pixels from before (`B0584_OFF`).
+    #[test]
+    fn a_control_slide_side_strip_takes_the_crop_and_the_row_copy() {
+        let base = fill_slide(bead_core::Edge::Right, (424., 740.), 1.5, None);
+        for open in [true, false] {
+            let run = |off: u8| {
+                let mut renderer = TreeCpuRenderer::default();
+                B0584_OFF.set(off);
+                let case = (open, 1.5, 6);
+                let (shown, _) = draw_art_slide(&mut renderer, &base, case, false, |_, _| {});
+                B0584_OFF.set(0);
+                (shown, renderer.repair_scratch.obtained)
+            };
+            let new = run(0);
+            assert!(
+                new.0 == run(0x1f).0,
+                "open={open}: not the pixels from before"
+            );
+            if open {
+                // Scratch px (the opening, as profiled) with both fixes and without the row copy,
+                // under this split and the one from before (16): the crop alone, and the row copy
+                // on top of it, save more (the layer's own px count in all four).
+                let px = [new.1, run(2).1, run(16).1, run(18).1];
+                assert!(px[1] < px[3], "no crop {px:?}");
+                assert!(px[3] - px[2] < px[1] - px[0], "no row copy {px:?}");
+            }
         }
     }
     #[test]
@@ -14309,7 +14349,7 @@ mod tests {
     /// B0584: a borderless opaque body's piece clear of its corners (a side strip, an end band)
     /// stores its 255 band directly and sends tiny-skia only the edge band beside it, at either
     /// end, and a side strip over equal rows paints one row, with the pixels from before
-    /// (`B0584_OFF`).
+    /// (`B0584_OFF`). B0592: a side strip past a corner box splits at that corner's rows first.
     #[test]
     fn a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band() {
         let body = Primitive::rounded(Rect::new(10.5, 20., 100., 200.), 8., [40, 70, 100, 255]);
@@ -14344,6 +14384,8 @@ mod tests {
             (d(100, 60, 30, 120), [3, 13, 360, 1560]),
             (d(40, 10, 40, 30), [80, 880, 80, 880]),
             (d(40, 200, 40, 40), [80, 880, 80, 880]),
+            // Into the bottom corner's rows: 3 × 1 and 16 × 12 (with the corner box) px.
+            (d(0, 60, 24, 155), [195, 208, 642, 2592]),
         ] {
             let drawn = [0, 1, 2, 3].map(|off| draw(piece, off));
             let same = drawn.iter().all(|(bytes, _)| *bytes == drawn[3].0);
@@ -14355,7 +14397,8 @@ mod tests {
     /// sub-pixel offsets × scales 1-2, opaque and translucent, radii 0, 3 and 12, a border, with
     /// fillets, over a cleared, a flat and a striped destination, paint the pixels from before
     /// every B0584 fix (`B0584_OFF`), each fillet drawn once for all the pieces, and a bare
-    /// opaque body takes fewer scratch px.
+    /// opaque body takes fewer scratch px. B0592: and a body joined above and on its right, a side
+    /// strip past its corner box (a control centre's), the pixels from before B0592's split.
     #[test]
     fn slide_body_pieces_paint_the_pixels_from_before() {
         fn draw(
@@ -14409,13 +14452,15 @@ mod tests {
             })
         });
         let border = Some(([90, 90, 110, 255], 1.5));
+        let joined = Rect::new(body.x, body.y - 12., body.w + 12., body.h + 12.);
         let fills = [
-            (0., opaque, None),
-            (3., opaque, None),
-            (12., opaque, None),
-            (3., glass, None),
-            (12., glass, None),
-            (8., opaque, border),
+            (body, 0., opaque, None),
+            (body, 3., opaque, None),
+            (body, 12., opaque, None),
+            (body, 3., glass, None),
+            (body, 12., glass, None),
+            (body, 8., opaque, border),
+            (joined, 12., opaque, None),
         ];
         // The flat middle and the pieces around it, as `paint_slide` cuts a frame.
         let (x0, x1) = (body.x + 8., body.x + body.w - 8.);
@@ -14426,6 +14471,7 @@ mod tests {
             Rect::new(0., 0., cw, y0),
             Rect::new(0., y1, cw, ch - y1),
             Rect::new(x0, y0, x1 - x0, y1 - y0),
+            Rect::new(0., y0, body.x + 15., y1 - y0),
         ];
         let (mut new_px, mut old_px) = (0, 0);
         for s in [1_f32, 1.25, 1.5, 2.] {
@@ -14436,10 +14482,10 @@ mod tests {
             for k in 0..64 {
                 let (under, k) = (&unders[k % 3], k as f32);
                 let at = (k / 64. + 0.00173 * k, 0.5 - k / 128. - 0.0041 * k);
-                for &(radius, fill, border) in &fills {
+                for &(rect, radius, fill, border) in &fills {
                     let mut items = under.clone();
                     items.push(item(Primitive::Rounded {
-                        rect: body,
+                        rect,
                         radius,
                         fill,
                         border,
@@ -14447,18 +14493,18 @@ mod tests {
                     }));
                     items.extend(fillets.iter().cloned());
                     let new = draw(&items, at, &back, size, &pieces, 0);
-                    let old = draw(&items, at, &back, size, &pieces, 0xf);
+                    let old = draw(&items, at, &back, size, &pieces, 0x1f);
                     if new.0 != old.0 {
                         let first = new.0.iter().zip(&old.0).position(|(a, b)| a != b);
                         let px = first.unwrap_or(0) / 4;
                         let (x, y) = (px % w as usize, px / w as usize);
                         // The fixes that, each off alone, give other pixels.
                         let off = |b| draw(&items, at, &back, size, &pieces, b).0;
-                        let alone: Vec<u8> = [1, 2, 4, 8]
+                        let alone: Vec<u8> = [1, 2, 4, 8, 16]
                             .into_iter()
                             .filter(|&b| off(b) != new.0)
                             .collect();
-                        let case = format!("s{s} {at:?} r{radius} {fill:?} {border:?}");
+                        let case = format!("s{s} {at:?} {rect:?} r{radius} {fill:?} {border:?}");
                         panic!("{case} under {}: px ({x}, {y}); {alone:?}", under.len());
                     }
                     assert_eq!(new.2, 2, "each fillet drawn once for all the pieces");

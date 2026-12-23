@@ -583,6 +583,17 @@ already band-only (`clip_difference`, `grown_band`).
   fast path at about −27 % of a control-centre open bench frame), with the pixels from before
   (`a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band`,
   `slide_body_pieces_paint_the_pixels_from_before`, `slide_frames_paint_the_pixels_from_before_b0584`).
+- B0592: a fill's long repair piece splits at its corners' rows (columns) wherever it reaches them,
+  not only where a corner box widens it, because a control-centre slide's side strip is wider than
+  its leading corner's box and reaches that corner's rows (the body is joined only above and on the
+  right), so it never split, missed both B0584 paths and kept its body fill at 29-39 % of a
+  control-centre bench frame in B0588's profile (12-17 % in the dashboard's and launcher's, whose
+  narrower strips split); its straight part now takes the crop and row copy, so a 16 × 155 px strip
+  into a corner's rows rasterises 195 px instead of 2592 and a six-frame control-centre-sized
+  opening's repairs (with its layer) 69983 px instead of 162020, with the pixels from before
+  (`a_control_slide_side_strip_takes_the_crop_and_the_row_copy` at 732 × 1206 px and 1.5,
+  `a_body_piece_clear_of_its_corners_rasterises_only_its_edge_band`,
+  `slide_body_pieces_paint_the_pixels_from_before`); bench pending.
 - Later: U3b's plane band path can take `flat_colour` for a host's art body too.
 - B0450 (parked, reverted): carrying unchanged primitives' prepared items and rasters across
   frames cut a pulse tick's re-prepares (63 of 63 to 10 or fewer) but bought no measurable reopen
