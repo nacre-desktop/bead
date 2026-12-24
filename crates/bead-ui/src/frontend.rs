@@ -2479,3 +2479,126 @@ return ui.Box{id="root",text=tostring(ui.resolve_for_check(ui.bind("n")))}"#
         assert!(Arc::ptr_eq(&frontend.compiled[&entry], &shared));
     }
 }
+/// B0629: the corpus every Lua -> RawNode -> ViewSpec change is checked on.
+#[cfg(test)]
+mod b0629_tests {
+    use super::*;
+    use crate::layout::{REFERENCE, ViewSpec, b0629_tests::dump};
+
+    /// B0614's generated kit page: `n` cards, each a title and a switch.
+    fn page(n: usize) -> String {
+        let mut s = String::from("local ui=require('bead.ui')\nlocal kit=require('bead.kit')\n");
+        s += "return ui.Column{id='page',width=600,gap=8,\n";
+        for i in 0..n {
+            s += &format!(
+                " kit.Card{{id='c{i}',width=560,height=48,ui.Row{{id='r{i}',height=32,gap=8,\
+                 align='center',ui.Text{{id='t{i}',text='Row {i} title',height=20,font_size=14,\
+                 color='onSurface',grow=1}},kit.Switch{{id='s{i}',checked={},\
+                 aria_label='S{i}'}}}}}},\n",
+                i % 2 == 0
+            );
+        }
+        s + "}\n"
+    }
+
+    /// Builds every entry of the corpus once and hands `each` its tree and resolver: kit-gallery's
+    /// main with B0614's p1/p2/p3 beside it, then every view of every example that builds.
+    fn corpus(mut each: impl FnMut(&Path, &RawNode, &Resolve<'_>)) -> usize {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fonts = manifest.join("../bead-test/fonts");
+        let files = vec![
+            fonts.join("IBMPlexSans.ttf"),
+            fonts.join("FixtureSymbols.ttf"),
+        ];
+        let picker: crate::transcript::Picker = Arc::new(move |_| files.clone());
+        let examples = manifest.join("../../examples");
+        let gallery = std::env::temp_dir().join(format!("b0629-{}", std::process::id()));
+        std::fs::create_dir_all(gallery.join("view")).unwrap();
+        let source = examples.join("kit-gallery");
+        std::fs::copy(source.join("palette.json"), gallery.join("palette.json")).unwrap();
+        for file in ["art.svg", "behavior.luau", "bundle.json", "main.luau"] {
+            let view = Path::new("view").join(file);
+            std::fs::copy(source.join(&view), gallery.join(&view)).unwrap();
+        }
+        for (name, cards) in [("p1", 2), ("p2", 5), ("p3", 20)] {
+            std::fs::write(gallery.join(format!("view/{name}.luau")), page(cards)).unwrap();
+        }
+        let mut roots: Vec<PathBuf> = std::fs::read_dir(&examples)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .filter(|root| root.join("view").is_dir() && !root.ends_with("kit-gallery"))
+            .collect();
+        roots.sort();
+        roots.insert(0, gallery.clone());
+        let mut built = 0;
+        for root in &roots {
+            let mut views: Vec<PathBuf> = std::fs::read_dir(root.join("view"))
+                .unwrap()
+                .map(|item| Path::new("view").join(item.unwrap().file_name()))
+                .filter(|view| view.extension().is_some_and(|e| e == "luau"))
+                .filter(|view| !view.ends_with("behavior.luau"))
+                .collect();
+            views.sort();
+            for entry in views {
+                let Ok((generation, stores)) = crate::generation::Generation::load_with_picker(
+                    crate::generation::Origin::Dir(root),
+                    &entry,
+                    &Default::default(),
+                    0,
+                    Some(picker.clone()),
+                    &Default::default(),
+                    &Default::default(),
+                ) else {
+                    continue;
+                };
+                let resolve: &Resolve<'_> = &|name| match name {
+                    "bead.viewport.width" => Ok(Value::Number(1200.)),
+                    "bead.viewport.height" => Ok(Value::Number(800.)),
+                    _ => generation.script.resolve(name, &stores),
+                };
+                let sources = &generation.sources;
+                let Ok(frontend) =
+                    LuauFrontEnd::new_with_picker(&entry, sources, Some(picker.clone()), None)
+                else {
+                    continue;
+                };
+                if let Ok(raw) = frontend.build(&entry, resolve) {
+                    each(root.join(&entry).as_path(), raw.as_ref(), resolve);
+                    built += 1;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&gallery);
+        built
+    }
+
+    /// t1: every node of the corpus is the same view whether `from_raw` reads its properties by
+    /// slot or, as before, by name.
+    #[test]
+    fn b0629_slots_and_name_lookups_build_the_same_views() {
+        crate::layout::PINNED_CLOCK.set(Some(1_000_000_000));
+        let mut nodes = 0;
+        let built = corpus(|path, raw, resolve| {
+            let view = |reference: bool| {
+                REFERENCE.set(reference);
+                let view = ViewSpec::from_raw(raw, resolve);
+                REFERENCE.set(false);
+                view.map_or_else(|error| format!("{error:?}\n"), |view| dump(&view))
+            };
+            let (old, new) = (view(true), view(false));
+            nodes += old.lines().count();
+            let first = old.lines().zip(new.lines()).find(|(old, new)| old != new);
+            assert!(
+                old == new,
+                "{}: slot != name lookup: {first:?}",
+                path.display()
+            );
+        });
+        crate::layout::PINNED_CLOCK.set(None);
+        println!("B0629 t1: {built} entries, {nodes} nodes");
+        assert!(
+            built >= 8 && nodes >= 400,
+            "corpus: {built} entries, {nodes} nodes"
+        );
+    }
+}

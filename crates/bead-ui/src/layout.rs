@@ -217,16 +217,49 @@ pub const PROPERTIES: &[&str] = &[
     "on_select",
 ];
 pub fn allowed_property(name: &str) -> bool {
-    static SORTED: std::sync::OnceLock<[&str; PROPERTIES.len()]> = std::sync::OnceLock::new();
-    SORTED
-        .get_or_init(|| {
+    Key::named(name).is_some()
+}
+/// A property and its slot in [`Props`]: its position in [`PROPERTIES`] sorted bytewise.
+#[derive(Clone, Copy)]
+struct Key(usize, &'static str);
+/// The [`Key`] of a property name, checked at compile time.
+macro_rules! key {
+    ($name:literal) => {
+        const { Key::new($name) }
+    };
+}
+impl Key {
+    /// The slot is the count of names sorting below `name`.
+    const fn new(name: &'static str) -> Self {
+        let (mut i, mut slot, mut known) = (0, 0, false);
+        while i < PROPERTIES.len() {
+            let (a, b) = (PROPERTIES[i].as_bytes(), name.as_bytes());
+            let mut j = 0;
+            while j < a.len() && j < b.len() && a[j] == b[j] {
+                j += 1;
+            }
+            if j == a.len() && j == b.len() {
+                known = true;
+            } else if j == a.len() || (j < b.len() && a[j] < b[j]) {
+                slot += 1;
+            }
+            i += 1;
+        }
+        assert!(known, "not a property");
+        Key(slot, name)
+    }
+    /// The key of a runtime name, if it is a property.
+    fn named(name: &str) -> Option<Self> {
+        static SORTED: std::sync::OnceLock<[&str; PROPERTIES.len()]> = std::sync::OnceLock::new();
+        let sorted = SORTED.get_or_init(|| {
             let mut names = [""; PROPERTIES.len()];
             names.copy_from_slice(PROPERTIES);
             names.sort_unstable();
             names
-        })
-        .binary_search(&name)
-        .is_ok()
+        });
+        let slot = sorted.binary_search(&name).ok()?;
+        Some(Key(slot, sorted[slot]))
+    }
 }
 
 pub struct ViewSpec {
@@ -353,17 +386,32 @@ pub struct ViewSpec {
     pub children: Vec<ViewSpec>,
     pub source: Source,
 }
-/// A node's authored properties with its bindings resolved on top.
+/// A node's authored properties by [`Key`] slot, and the same with its bindings resolved on top.
 struct Props<'a> {
-    raw: &'a FxHashMap<String, Json>,
-    resolved: FxHashMap<String, Json>,
+    raw: [Option<&'a Json>; PROPERTIES.len()],
+    resolved: [Option<&'a Json>; PROPERTIES.len()],
+    /// B0629 t1: the authored and resolved maps by name, as looked up before the slots.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    reference: Option<(&'a FxHashMap<String, Json>, FxHashMap<String, Json>)>,
 }
 impl Props<'_> {
-    fn get(&self, name: &str) -> Option<&Json> {
-        self.resolved.get(name).or_else(|| self.raw.get(name))
+    fn get(&self, key: Key) -> Option<&Json> {
+        #[cfg(test)]
+        if let Some((raw, resolved)) = &self.reference {
+            return resolved.get(key.1).or_else(|| raw.get(key.1));
+        }
+        self.resolved[key.0]
     }
-    fn contains_key(&self, name: &str) -> bool {
-        self.raw.contains_key(name)
+    fn contains_key(&self, key: Key) -> bool {
+        self.raw(key).is_some()
+    }
+    fn raw(&self, key: Key) -> Option<&Json> {
+        #[cfg(test)]
+        if let Some((raw, _)) = &self.reference {
+            return raw.get(key.1);
+        }
+        self.raw[key.0]
     }
 }
 /// Per-build host presentation inputs, read once instead of once per node.
@@ -464,6 +512,8 @@ fn resolve_track(token: u64) -> Option<Track> {
 pub(crate) const TRACK_POINTS: usize = 32768;
 #[cfg(test)]
 thread_local! {
+    /// B0629 t1: `from_raw` looks properties up by name, as before the slots.
+    pub(crate) static REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's fixed marker clock for both the layout and the patch.
     pub(crate) static PINNED_CLOCK: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
@@ -608,8 +658,9 @@ impl Marker {
         self.track.as_ref().map_or(0, |track| track.len())
     }
 }
-fn number(p: &Props<'_>, name: &str, default: f32, source: &Source) -> Result<f32, Diagnostic> {
-    match p.get(name) {
+fn number(p: &Props<'_>, key: Key, default: f32, source: &Source) -> Result<f32, Diagnostic> {
+    let name = key.1;
+    match p.get(key) {
         None => Ok(default),
         Some(v) => v
             .as_f64()
@@ -677,11 +728,12 @@ fn bake_size(value: Option<&Json>, source: &Source) -> Result<Option<(f32, f32)>
 }
 fn text<'a>(
     p: &'a Props<'_>,
-    name: &str,
+    key: Key,
     default: &'a str,
     source: &Source,
 ) -> Result<&'a str, Diagnostic> {
-    match p.get(name) {
+    let name = key.1;
+    match p.get(key) {
         None => Ok(default),
         Some(v) => v
             .as_str()
@@ -689,8 +741,9 @@ fn text<'a>(
             .ok_or_else(|| source.error(format!("{name} must be text"))),
     }
 }
-fn boolean(p: &Props<'_>, name: &str, default: bool, source: &Source) -> Result<bool, Diagnostic> {
-    match p.get(name) {
+fn boolean(p: &Props<'_>, key: Key, default: bool, source: &Source) -> Result<bool, Diagnostic> {
+    let name = key.1;
+    match p.get(key) {
         None => Ok(default),
         Some(v) => v
             .as_bool()
@@ -702,7 +755,7 @@ fn key_repeat(
     p: &Props<'_>,
     source: &Source,
 ) -> Result<Option<bead_render::KeyRepeat>, Diagnostic> {
-    let table = match p.get("key_repeat") {
+    let table = match p.get(key!("key_repeat")) {
         None => return Ok(None),
         Some(Json::Object(table)) => table,
         // An empty Luau table may arrive as an empty array: all defaults.
@@ -750,7 +803,7 @@ fn scroll_steps(
     has_action: bool,
     source: &Source,
 ) -> Result<Option<bead_render::ScrollSteps>, Diagnostic> {
-    let table = match p.get("scroll_steps") {
+    let table = match p.get(key!("scroll_steps")) {
         None => return Ok(None),
         Some(_) if !has_action => {
             return Err(source.error("scroll_steps requires scroll = ui.action(..), not a binding"));
@@ -804,7 +857,7 @@ fn ready_span(
     scroll: bool,
     source: &Source,
 ) -> Result<Option<(f32, f32)>, Diagnostic> {
-    let Some(v) = p.get("ready") else {
+    let Some(v) = p.get(key!("ready")) else {
         return Ok(None);
     };
     if !scroll {
@@ -830,7 +883,7 @@ pub struct RadialSpec {
 }
 /// The `radial` prop (B0331): up to 6 layers `{cx, cy, rx, ry, stops = {{offset, color}, ...}}`.
 fn radial_layers(p: &Props<'_>, source: &Source) -> Result<Vec<RadialSpec>, Diagnostic> {
-    let layers = match p.get("radial") {
+    let layers = match p.get(key!("radial")) {
         None => return Ok(Vec::new()),
         // B0541: an empty Luau table arrives as an empty object; it is the empty list.
         Some(Json::Object(empty)) if empty.is_empty() => return Ok(Vec::new()),
@@ -907,7 +960,7 @@ fn shadow_style(
         dy: 0.,
         alpha: 1.,
     };
-    let table = match p.get("shadow") {
+    let table = match p.get(key!("shadow")) {
         None => return Ok(default.then_some(style)),
         Some(Json::Bool(on)) => return Ok(on.then_some(style)),
         Some(Json::Object(table)) => table,
@@ -944,11 +997,12 @@ fn shadow_style(
 }
 fn dimension<T: FromLength + FromPercent + TaffyAuto>(
     p: &Props<'_>,
-    name: &str,
+    key: Key,
     default: T,
     source: &Source,
 ) -> Result<T, Diagnostic> {
-    match p.get(name) {
+    let name = key.1;
+    match p.get(key) {
         None => Ok(default),
         Some(Json::String(s)) if s == "auto" => Ok(auto()),
         Some(Json::String(s)) if s == "fill" => Ok(percent(1.0)),
@@ -970,13 +1024,13 @@ fn dimension<T: FromLength + FromPercent + TaffyAuto>(
     }
 }
 /// Colour properties whose expressions may carry a bound amount (`ui.alpha(role, ui.bind(..))`).
-const COLOR_PROPERTIES: [&str; 6] = [
-    "fill",
-    "color",
-    "border_color",
-    "hover_fill",
-    "selected_fill",
-    "pressed_fill",
+const COLOR_PROPERTIES: [Key; 6] = [
+    key!("fill"),
+    key!("color"),
+    key!("border_color"),
+    key!("hover_fill"),
+    key!("selected_fill"),
+    key!("pressed_fill"),
 ];
 /// A copy of an expression with every nested binding replaced by its value; `None` when it has none.
 fn resolve_nested(
@@ -1030,36 +1084,49 @@ impl ViewSpec {
             if *count > 8192 {
                 return Err(raw.source.error("view exceeds 8192 nodes"));
             }
+            let mut resolved = Vec::new();
             let mut props = Props {
-                raw: &raw.props,
-                resolved: FxHashMap::default(),
+                raw: [None; PROPERTIES.len()],
+                resolved: [None; PROPERTIES.len()],
+                #[cfg(test)]
+                reference: None,
             };
             for (name, value) in &raw.props {
-                if !allowed_property(name) {
+                let Some(key) = Key::named(name) else {
                     return Err(raw.source.error(format!("unknown property {name}")));
-                }
-                if let Some(path) = binding(Some(value)) {
-                    props.resolved.insert(
-                        name.clone(),
-                        serde_json::to_value(resolve(path)?).map_err(|e| raw.source.error(e))?,
-                    );
+                };
+                props.raw[key.0] = Some(value);
+                let value = if let Some(path) = binding(Some(value)) {
+                    let value = serde_json::to_value(resolve(path)?);
+                    Some(value.map_err(|e| raw.source.error(e))?)
                 } else if let Some(marker) = marker(value) {
-                    props.resolved.insert(
-                        name.clone(),
-                        Json::from(host.sample(marker, &raw.source, resolve)?),
-                    );
-                } else if COLOR_PROPERTIES.contains(&name.as_str())
-                    && let Some(resolved) = resolve_nested(value, resolve, &raw.source, host)?
-                {
-                    props.resolved.insert(name.clone(), resolved);
+                    Some(Json::from(host.sample(marker, &raw.source, resolve)?))
+                } else if COLOR_PROPERTIES.iter().any(|color| color.0 == key.0) {
+                    resolve_nested(value, resolve, &raw.source, host)?
+                } else {
+                    None
+                };
+                if let Some(value) = value {
+                    resolved.push((key, name, value));
                 }
+            }
+            props.resolved = props.raw;
+            for (key, _, value) in &resolved {
+                props.resolved[key.0] = Some(value);
+            }
+            #[cfg(test)]
+            if REFERENCE.get() {
+                let resolved = resolved
+                    .iter()
+                    .map(|(_, name, v)| (String::clone(name), v.clone()));
+                props.reference = Some((&raw.props, resolved.collect()));
             }
             let p = &props;
             let source = &raw.source;
             if matches!(
                 raw.kind,
                 Widget::Button | Widget::TextInput | Widget::Scroll
-            ) && !p.contains_key("id")
+            ) && !p.contains_key(key!("id"))
             {
                 return Err(source.error("interactive nodes require stable explicit id"));
             }
@@ -1067,47 +1134,47 @@ impl ViewSpec {
                 Some(own) => format!("{scope}{own}"),
                 None => scope.to_owned(),
             };
-            let id = if p.contains_key("id") {
-                format!("{scope}{}", text(p, "id", "", source)?)
+            let id = if p.contains_key(key!("id")) {
+                format!("{scope}{}", text(p, key!("id"), "", source)?)
             } else {
                 format!("{path}._layout{position}")
             };
             if id.len() > 2048 || !seen.insert(id.clone()) {
                 return Err(source.error(format!("duplicate or too long view id {id}")));
             }
-            let font_size = number(p, "font_size", 16., source)?;
+            let font_size = number(p, key!("font_size"), 16., source)?;
             if !(1. ..=256.).contains(&font_size) {
                 return Err(source.error("font_size must be 1..256"));
             }
-            let font_weight = number(p, "font_weight", 400., source)?;
+            let font_weight = number(p, key!("font_weight"), 400., source)?;
             if !(1. ..=1000.).contains(&font_weight) || font_weight.fract() != 0. {
                 return Err(source.error("font_weight must be an integer 1..1000"));
             }
             let font_weight = font_weight as u16;
-            let font_features = font_features(text(p, "font_features", "", source)?)
+            let font_features = font_features(text(p, key!("font_features"), "", source)?)
                 .map_err(|reason| source.error(format!("font_features {reason}")))?;
-            let opacity = number(p, "opacity", 1., source)?;
+            let opacity = number(p, key!("opacity"), 1., source)?;
             if !(0. ..=1.).contains(&opacity) {
                 return Err(source.error("opacity must be 0..1"));
             }
-            let scale = number(p, "scale", 1., source)?;
+            let scale = number(p, key!("scale"), 1., source)?;
             if scale <= 0. || scale > 8. {
                 return Err(source.error("scale must be above 0 and at most 8"));
             }
-            let text_shadow_blur = number(p, "text_shadow_blur", 0., source)?;
+            let text_shadow_blur = number(p, key!("text_shadow_blur"), 0., source)?;
             if !(0. ..=32.).contains(&text_shadow_blur) {
                 return Err(source.error("text_shadow_blur must be 0..32"));
             }
-            let text_shadow_y = number(p, "text_shadow_y", 0., source)?;
+            let text_shadow_y = number(p, key!("text_shadow_y"), 0., source)?;
             if !(-32. ..=32.).contains(&text_shadow_y) {
                 return Err(source.error("text_shadow_y must be -32..32"));
             }
-            let start_angle = number(p, "start_angle", -90., source)?;
-            let sweep_angle = number(p, "sweep_angle", 360., source)?;
-            let stroke_width = number(p, "stroke_width", 4., source)?;
+            let start_angle = number(p, key!("start_angle"), -90., source)?;
+            let sweep_angle = number(p, key!("sweep_angle"), 360., source)?;
+            let stroke_width = number(p, key!("stroke_width"), 4., source)?;
             let points: Vec<[f32; 2]> = if raw.kind == Widget::Polyline {
                 let empty = Json::Array(Vec::new());
-                let value = p.get("points").unwrap_or(&empty);
+                let value = p.get(key!("points")).unwrap_or(&empty);
                 if !value.as_array().is_some_and(|items| items.len() <= 256) {
                     return Err(
                         source.error("Polyline points must be an array of at most 256 pairs")
@@ -1128,7 +1195,7 @@ impl ViewSpec {
             } else {
                 Vec::new()
             };
-            let closed = boolean(p, "closed", false, source)?;
+            let closed = boolean(p, key!("closed"), false, source)?;
             if raw.kind == Widget::Polyline && !(0. ..=64.).contains(&stroke_width) {
                 return Err(source.error("Polyline stroke_width must be within 0..64"));
             }
@@ -1141,11 +1208,11 @@ impl ViewSpec {
                 return Err(source
                     .error("Arc angles must be within -360..360 and stroke_width within 1..64"));
             }
-            let family = host
-                .text_style
-                .family(text(p, "family", &host.default_family, source)?);
+            let family =
+                host.text_style
+                    .family(text(p, key!("family"), &host.default_family, source)?);
             let font_size = host.text_style.size(font_size, &family);
-            let visible = boolean(p, "visible", true, source)?;
+            let visible = boolean(p, key!("visible"), true, source)?;
             let mut style = Style {
                 position: Position::Relative,
                 display: if !visible {
@@ -1174,7 +1241,7 @@ impl ViewSpec {
                     y: taffy::Overflow::Clip,
                 };
             }
-            if let Some(direction) = p.get("direction") {
+            if let Some(direction) = p.get(key!("direction")) {
                 style.flex_direction = match direction.as_str() {
                     Some("row") => FlexDirection::Row,
                     Some("row-reverse") => FlexDirection::RowReverse,
@@ -1193,23 +1260,23 @@ impl ViewSpec {
                 Widget::Image => 32.,
                 _ => 0.,
             };
-            if p.contains_key("position") {
-                style.position = match text(p, "position", "relative", source)? {
+            if p.contains_key(key!("position")) {
+                style.position = match text(p, key!("position"), "relative", source)? {
                     "relative" => Position::Relative,
                     "absolute" => Position::Absolute,
                     _ => return Err(source.error("position must be relative/absolute")),
                 };
             }
             style.inset = taffy::Rect {
-                left: dimension(p, "left", auto(), source)?,
-                right: dimension(p, "right", auto(), source)?,
-                top: dimension(p, "top", auto(), source)?,
-                bottom: dimension(p, "bottom", auto(), source)?,
+                left: dimension(p, key!("left"), auto(), source)?,
+                right: dimension(p, key!("right"), auto(), source)?,
+                top: dimension(p, key!("top"), auto(), source)?,
+                bottom: dimension(p, key!("bottom"), auto(), source)?,
             };
             style.size = Size {
                 width: dimension(
                     p,
-                    "width",
+                    key!("width"),
                     if raw.kind == Widget::Text {
                         percent(1.)
                     } else {
@@ -1219,7 +1286,7 @@ impl ViewSpec {
                 )?,
                 height: dimension(
                     p,
-                    "height",
+                    key!("height"),
                     if leaf_height > 0. {
                         length(leaf_height)
                     } else {
@@ -1229,22 +1296,26 @@ impl ViewSpec {
                 )?,
             };
             style.min_size = Size {
-                width: dimension(p, "min_width", length(0.), source)?,
-                height: dimension(p, "min_height", length(0.), source)?,
+                width: dimension(p, key!("min_width"), length(0.), source)?,
+                height: dimension(p, key!("min_height"), length(0.), source)?,
             };
             style.max_size = Size {
-                width: dimension(p, "max_width", auto(), source)?,
-                height: dimension(p, "max_height", auto(), source)?,
+                width: dimension(p, key!("max_width"), auto(), source)?,
+                height: dimension(p, key!("max_height"), auto(), source)?,
             };
-            style.flex_grow = number(p, "grow", 0., source)?;
-            style.flex_shrink =
-                number(p, "shrink", if leaf_height > 0. { 0. } else { 1. }, source)?;
+            style.flex_grow = number(p, key!("grow"), 0., source)?;
+            style.flex_shrink = number(
+                p,
+                key!("shrink"),
+                if leaf_height > 0. { 0. } else { 1. },
+                source,
+            )?;
             if style.flex_grow < 0. || style.flex_shrink < 0. {
                 return Err(source.error("grow/shrink cannot be negative"));
             }
             let pad = number(
                 p,
-                "padding",
+                key!("padding"),
                 if raw.kind == Widget::Button || raw.kind == Widget::TextInput {
                     8.
                 } else {
@@ -1253,36 +1324,36 @@ impl ViewSpec {
                 source,
             )?;
             style.padding = taffy::Rect {
-                left: length(number(p, "padding_left", pad, source)?),
-                right: length(number(p, "padding_right", pad, source)?),
-                top: length(number(p, "padding_top", pad, source)?),
-                bottom: length(number(p, "padding_bottom", pad, source)?),
+                left: length(number(p, key!("padding_left"), pad, source)?),
+                right: length(number(p, key!("padding_right"), pad, source)?),
+                top: length(number(p, key!("padding_top"), pad, source)?),
+                bottom: length(number(p, key!("padding_bottom"), pad, source)?),
             };
-            let gap = number(p, "gap", 0., source)?;
+            let gap = number(p, key!("gap"), 0., source)?;
             if pad < 0. || gap < 0. {
                 return Err(source.error("padding/gap cannot be negative"));
             }
             style.gap = Size {
-                width: length(number(p, "gap_x", gap, source)?),
-                height: length(number(p, "gap_y", gap, source)?),
+                width: length(number(p, key!("gap_x"), gap, source)?),
+                height: length(number(p, key!("gap_y"), gap, source)?),
             };
-            style.align_items = match text(p, "align", "stretch", source)? {
+            style.align_items = match text(p, key!("align"), "stretch", source)? {
                 "start" => AlignItems::START,
                 "center" => AlignItems::CENTER,
                 "end" => AlignItems::END,
                 "stretch" => AlignItems::STRETCH,
                 _ => return Err(source.error("align needs start/center/end/stretch")),
             };
-            style.justify_content = match text(p, "justify", "start", source)? {
+            style.justify_content = match text(p, key!("justify"), "start", source)? {
                 "start" => AlignContent::START,
                 "center" => AlignContent::CENTER,
                 "end" => AlignContent::END,
                 "space-between" => AlignContent::SPACE_BETWEEN,
                 _ => return Err(source.error("unsupported justify")),
             };
-            if p.contains_key("column_start") || p.contains_key("column_span") {
-                let start = number(p, "column_start", 1., source)?;
-                let columns = number(p, "column_span", 1., source)?;
+            if p.contains_key(key!("column_start")) || p.contains_key(key!("column_span")) {
+                let start = number(p, key!("column_start"), 1., source)?;
+                let columns = number(p, key!("column_span"), 1., source)?;
                 if !(1. ..=4096.).contains(&start)
                     || start.fract() != 0.
                     || !(1. ..=4096.).contains(&columns)
@@ -1302,8 +1373,8 @@ impl ViewSpec {
                 };
             }
             if raw.kind == Widget::Grid {
-                if p.contains_key("min_cell_width") {
-                    let minimum = number(p, "min_cell_width", 116., source)?;
+                if p.contains_key(key!("min_cell_width")) {
+                    let minimum = number(p, key!("min_cell_width"), 116., source)?;
                     if minimum <= 0. {
                         return Err(source.error("min_cell_width must be positive"));
                     }
@@ -1312,14 +1383,14 @@ impl ViewSpec {
                         vec![minmax(length(minimum), fr(1.))],
                     )];
                 } else {
-                    let columns = number(p, "columns", 3., source)?;
+                    let columns = number(p, key!("columns"), 3., source)?;
                     if !(1. ..=4096.).contains(&columns) || columns.fract() != 0. {
                         return Err(source.error("columns needs integer 1..4096"));
                     }
                     style.grid_template_columns =
                         std::iter::repeat_n(fr(1.), columns as usize).collect();
                 }
-                let height = number(p, "row_height", 96., source)?;
+                let height = number(p, key!("row_height"), 96., source)?;
                 if height <= 0. {
                     return Err(source.error("row_height must be positive"));
                 }
@@ -1327,7 +1398,7 @@ impl ViewSpec {
             }
             let input = if raw.kind == Widget::TextInput {
                 Some(
-                    binding(raw.props.get("text"))
+                    binding(p.raw(key!("text")))
                         .ok_or_else(|| {
                             source.error("TextInput.text requires a mutable store binding")
                         })?
@@ -1338,7 +1409,7 @@ impl ViewSpec {
             };
             let scroll = if raw.kind == Widget::Scroll {
                 Some(
-                    binding(raw.props.get("scroll"))
+                    binding(p.raw(key!("scroll")))
                         .ok_or_else(|| {
                             source.error("Scroll.scroll requires a mutable number store binding")
                         })?
@@ -1348,7 +1419,7 @@ impl ViewSpec {
                 None
             };
             // Any other node may take `scroll = ui.action(..)`; a binding there stays inert.
-            let scroll_action = match p.get("scroll").and_then(|v| v.get("name")) {
+            let scroll_action = match p.get(key!("scroll")).and_then(|v| v.get("name")) {
                 Some(name) if raw.kind != Widget::Scroll => Some(
                     name.as_str()
                         .filter(|n| !n.is_empty() && n.len() <= 128)
@@ -1358,25 +1429,25 @@ impl ViewSpec {
                 _ => None,
             };
             let scroll_steps = scroll_steps(p, scroll_action.is_some(), source)?;
-            if raw.kind != Widget::Scroll && p.contains_key("overscan") {
+            if raw.kind != Widget::Scroll && p.contains_key(key!("overscan")) {
                 return Err(source.error("overscan needs a Scroll"));
             }
-            let overscan = number(p, "overscan", 1., source)?;
+            let overscan = number(p, key!("overscan"), 1., source)?;
             if !(0. ..=3.).contains(&overscan) {
                 return Err(source.error("overscan must be 0..3"));
             }
             let ready = ready_span(p, raw.kind == Widget::Scroll, source)?;
-            if raw.kind != Widget::Scroll && p.contains_key("axis") {
+            if raw.kind != Widget::Scroll && p.contains_key(key!("axis")) {
                 return Err(source.error("axis needs a Scroll"));
             }
-            let horizontal = match text(p, "axis", "y", source)? {
+            let horizontal = match text(p, key!("axis"), "y", source)? {
                 "y" => false,
                 "x" => true,
                 _ => return Err(source.error("axis must be \"x\" or \"y\"")),
             };
             // A graph's `on_activate` takes a node id from its canvas, not the generic action.
             let action = p
-                .get("on_activate")
+                .get(key!("on_activate"))
                 .filter(|_| raw.kind != Widget::Graph)
                 .map(|v| {
                     let name = v
@@ -1393,63 +1464,65 @@ impl ViewSpec {
                 })
                 .transpose()?;
             let drag_payload = p
-                .get("drag_payload")
+                .get(key!("drag_payload"))
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|e| source.error(e))?;
-            let parse_action =
-                |property: &str| -> Result<Option<(String, Option<Value>)>, Diagnostic> {
-                    p.get(property)
-                        .map(|value| {
-                            let name =
-                                value.get("name").and_then(Json::as_str).ok_or_else(|| {
-                                    source.error(format!("{property} requires ui.action"))
-                                })?;
-                            if name.is_empty() || name.len() > 128 {
-                                return Err(source.error(format!(
-                                    "{property} action name must be 1 to 128 bytes"
-                                )));
-                            }
-                            let argument = value
-                                .get("argument")
-                                .cloned()
-                                .map(serde_json::from_value)
-                                .transpose()
-                                .map_err(|e| source.error(e))?;
-                            Ok((name.to_owned(), argument))
-                        })
-                        .transpose()
-                };
-            let scroll_only = ["on_settle", "snap", "motion"]
+            let parse_action = |key: Key| -> Result<Option<(String, Option<Value>)>, Diagnostic> {
+                let property = key.1;
+                p.get(key)
+                    .map(|value| {
+                        let name = value.get("name").and_then(Json::as_str).ok_or_else(|| {
+                            source.error(format!("{property} requires ui.action"))
+                        })?;
+                        if name.is_empty() || name.len() > 128 {
+                            return Err(source
+                                .error(format!("{property} action name must be 1 to 128 bytes")));
+                        }
+                        let argument = value
+                            .get("argument")
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .transpose()
+                            .map_err(|e| source.error(e))?;
+                        Ok((name.to_owned(), argument))
+                    })
+                    .transpose()
+            };
+            let scroll_only = [key!("on_settle"), key!("snap"), key!("motion")]
                 .into_iter()
-                .find(|k| p.contains_key(k));
+                .find(|k| p.contains_key(*k));
             if let Some(k) = scroll_only.filter(|_| raw.kind != Widget::Scroll) {
-                return Err(source.error(format!("{k} needs a Scroll")));
+                return Err(source.error(format!("{} needs a Scroll", k.1)));
             }
-            let input_only = ["on_cancel", "autofocus", "focus_border_width"]
-                .into_iter()
-                .find(|k| p.contains_key(k));
+            let input_only = [
+                key!("on_cancel"),
+                key!("autofocus"),
+                key!("focus_border_width"),
+            ]
+            .into_iter()
+            .find(|k| p.contains_key(*k));
             if let Some(k) = input_only.filter(|_| raw.kind != Widget::TextInput) {
-                return Err(source.error(format!("{k} needs a TextInput")));
+                return Err(source.error(format!("{} needs a TextInput", k.1)));
             }
-            let on_settle = parse_action("on_settle")?.map(|(name, _)| name);
-            let snap = number(p, "snap", 0., source)?;
+            let on_settle = parse_action(key!("on_settle"))?.map(|(name, _)| name);
+            let snap = number(p, key!("snap"), 0., source)?;
             if snap < 0. {
                 return Err(source.error("snap must be >= 0"));
             }
-            let scroll_motion = scroll_motion(p.get("motion"), source)?;
+            let scroll_motion = scroll_motion(p.get(key!("motion")), source)?;
             let graph = if raw.kind == Widget::Graph {
                 Some(std::sync::Arc::new(crate::graph::GraphData::parse(
-                    &|name| p.get(name),
-                    &parse_action,
+                    &|name| Key::named(name).and_then(|key| p.get(key)),
+                    &|name| Key::named(name).map_or(Ok(None), parse_action),
                     source,
                 )?))
             } else {
                 None
             };
-            let on_drag = parse_action("on_drag")?;
-            let on_drop = parse_action("on_drop")?;
+            let on_drag = parse_action(key!("on_drag"))?;
+            let on_drop = parse_action(key!("on_drop"))?;
             for value in [
                 drag_payload.as_ref(),
                 on_drag.as_ref().and_then(|action| action.1.as_ref()),
@@ -1462,15 +1535,15 @@ impl ViewSpec {
                     return Err(source.error("drag transfer metadata exceeds 64 KiB"));
                 }
             }
-            let activate_on_release = boolean(p, "activate_on_release", false, source)?;
-            let focus_on_pointer = boolean(p, "focus_on_pointer", true, source)?;
+            let activate_on_release = boolean(p, key!("activate_on_release"), false, source)?;
+            let focus_on_pointer = boolean(p, key!("focus_on_pointer"), true, source)?;
             if activate_on_release && raw.kind != Widget::Button {
                 return Err(source.error("activate_on_release is only valid on Button"));
             }
-            if p.contains_key("focus_on_pointer") && raw.kind != Widget::Button {
+            if p.contains_key(key!("focus_on_pointer")) && raw.kind != Widget::Button {
                 return Err(source.error("focus_on_pointer is only valid on Button"));
             }
-            if p.contains_key("shadow")
+            if p.contains_key(key!("shadow"))
                 && !matches!(
                     raw.kind,
                     Widget::Panel
@@ -1485,46 +1558,50 @@ impl ViewSpec {
                     "shadow is only valid on a surface: Panel, Box, Row, Column, Grid or Button",
                 ));
             }
-            let input_children = match p.get("input") {
+            let input_children = match p.get(key!("input")) {
                 None => false,
                 Some(v) if v == "children" && path == "view" => true,
                 Some(_) => {
                     return Err(source.error("input is only valid on the root, as \"children\""));
                 }
             };
-            if p.contains_key("key_repeat") && (raw.kind != Widget::Panel || path != "view") {
+            if p.contains_key(key!("key_repeat")) && (raw.kind != Widget::Panel || path != "view") {
                 return Err(source.error("key_repeat is only valid on the root Panel"));
             }
-            if p.contains_key("palette_tween") && (raw.kind != Widget::Panel || path != "view") {
+            if p.contains_key(key!("palette_tween"))
+                && (raw.kind != Widget::Panel || path != "view")
+            {
                 return Err(source.error("palette_tween is only valid on the root Panel"));
             }
-            if p.contains_key("body") && (raw.kind != Widget::Panel || path != "view") {
+            if p.contains_key(key!("body")) && (raw.kind != Widget::Panel || path != "view") {
                 return Err(source.error("body is only valid on the root Panel"));
             }
-            let press_scale = number(p, "press_scale", 1., source)?;
-            let reflow = number(p, "reflow", 0., source)?;
+            let press_scale = number(p, key!("press_scale"), 1., source)?;
+            let reflow = number(p, key!("reflow"), 0., source)?;
             if !(0.5..=1.5).contains(&press_scale) || !(0. ..=2.).contains(&reflow) {
                 return Err(source.error("press_scale needs 0.5..1.5 and reflow 0..2 seconds"));
             }
-            let join = number(p, "join", 1., source)?;
+            let join = number(p, key!("join"), 1., source)?;
             if !(0. ..=1.).contains(&join) {
                 return Err(source.error("join needs 0..1"));
             }
-            let fillet = number(p, "fillet", 0., source)?;
-            if !(0. ..=256.).contains(&fillet) || (fillet > 0. && !p.contains_key("join_edge")) {
+            let fillet = number(p, key!("fillet"), 0., source)?;
+            if !(0. ..=256.).contains(&fillet)
+                || (fillet > 0. && !p.contains_key(key!("join_edge")))
+            {
                 return Err(source.error("fillet needs 0..256 and a join_edge"));
             }
-            if raw.kind != Widget::Scroll && p.contains_key("scoped") {
+            if raw.kind != Widget::Scroll && p.contains_key(key!("scoped")) {
                 return Err(source.error("scoped needs a Scroll"));
             }
             // B0526: `scoped=false` on a Scroll adds no id segment for its children.
-            let scoped = boolean(p, "scoped", true, source)?;
-            let child_scope = if scoped && p.contains_key("id") && raw.kind != Widget::Group {
+            let scoped = boolean(p, key!("scoped"), true, source)?;
+            let child_scope = if scoped && p.contains_key(key!("id")) && raw.kind != Widget::Group {
                 format!("{id}.")
             } else {
                 scope.clone()
             };
-            let mut children = Vec::new();
+            let mut children = Vec::with_capacity(raw.children.len());
             for (i, child) in raw.children.iter().enumerate() {
                 let mut child = build(child, resolve, host, &child_scope, i, &id, seen, count)?;
                 if raw.kind == Widget::Panel && child.style.size.height.is_auto() {
@@ -1536,59 +1613,58 @@ impl ViewSpec {
                     children.push(child);
                 }
             }
-            let content = text(p, "text", "", source)?.to_owned();
-            if raw.kind == Widget::Text && !p.contains_key("text") {
+            let content = text(p, key!("text"), "", source)?.to_owned();
+            if raw.kind == Widget::Text && !p.contains_key(key!("text")) {
                 return Err(source.error("Text requires text"));
             }
-            if raw.kind == Widget::Button && !p.contains_key("text") && children.is_empty() {
+            if raw.kind == Widget::Button && !p.contains_key(key!("text")) && children.is_empty() {
                 return Err(source.error("Button requires text or content children"));
             }
             Ok(ViewSpec {
-                id: id.clone(),
                 kind: raw.kind,
                 style,
                 text: content,
-                placeholder: text(p, "placeholder", "", source)?.to_owned(),
-                selected: boolean(p, "selected", false, source)?,
+                placeholder: text(p, key!("placeholder"), "", source)?.to_owned(),
+                selected: boolean(p, key!("selected"), false, source)?,
                 visible,
                 action: action.as_ref().map(|a| a.0.clone()),
                 argument: action.and_then(|a| a.1),
-                translate_x: number(p, "translate_x", 0., source)?,
-                translate_y: number(p, "translate_y", 0., source)?,
+                translate_x: number(p, key!("translate_x"), 0., source)?,
+                translate_y: number(p, key!("translate_y"), 0., source)?,
                 metadata: p
-                    .get("metadata")
+                    .get(key!("metadata"))
                     .cloned()
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|error| source.error(error))?,
                 activate_on_release,
                 focus_on_pointer,
-                focus_ring: boolean(p, "focus_ring", true, source)?,
-                preview_key: text(p, "preview_key", "", source)?.to_owned(),
-                preview_value: number(p, "preview_value", 0., source)?,
-                preview_inset: number(p, "preview_inset", 0., source)?.max(0.),
+                focus_ring: boolean(p, key!("focus_ring"), true, source)?,
+                preview_key: text(p, key!("preview_key"), "", source)?.to_owned(),
+                preview_value: number(p, key!("preview_value"), 0., source)?,
+                preview_inset: number(p, key!("preview_inset"), 0., source)?.max(0.),
                 preview_source: p
-                    .get("preview_source")
-                    .map(|_| number(p, "preview_source", 0., source))
+                    .get(key!("preview_source"))
+                    .map(|_| number(p, key!("preview_source"), 0., source))
                     .transpose()?,
                 preview_expected: p
-                    .get("preview_expected")
-                    .map(|_| number(p, "preview_expected", 0., source))
+                    .get(key!("preview_expected"))
+                    .map(|_| number(p, key!("preview_expected"), 0., source))
                     .transpose()?,
-                preview_tolerance: number(p, "preview_tolerance", 0., source)?.max(0.),
+                preview_tolerance: number(p, key!("preview_tolerance"), 0., source)?.max(0.),
                 pointer_arg: p
-                    .get("pointer_arg")
+                    .get(key!("pointer_arg"))
                     .cloned()
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(|e| source.error(e))?,
-                edge_hover: boolean(p, "edge_hover", false, source)?,
+                edge_hover: boolean(p, key!("edge_hover"), false, source)?,
                 input,
-                multiline: boolean(p, "multiline", false, source)?,
-                masked: boolean(p, "masked", false, source)?,
-                on_cancel: parse_action("on_cancel")?,
-                autofocus: boolean(p, "autofocus", false, source)?,
-                focus_border_width: number(p, "focus_border_width", 0., source)?,
+                multiline: boolean(p, key!("multiline"), false, source)?,
+                masked: boolean(p, key!("masked"), false, source)?,
+                on_cancel: parse_action(key!("on_cancel"))?,
+                autofocus: boolean(p, key!("autofocus"), false, source)?,
+                focus_border_width: number(p, key!("focus_border_width"), 0., source)?,
                 scroll,
                 scroll_action,
                 scroll_steps,
@@ -1598,56 +1674,57 @@ impl ViewSpec {
                 on_settle,
                 snap,
                 scroll_motion,
-                scrollbar: boolean(p, "scrollbar", true, source)?,
-                fill: p.get("fill").cloned(),
-                animated_fill: raw
-                    .props
-                    .get("fill")
+                scrollbar: boolean(p, key!("scrollbar"), true, source)?,
+                fill: p.get(key!("fill")).cloned(),
+                animated_fill: p
+                    .raw(key!("fill"))
                     .and_then(|v| v.get("alpha"))
                     .and_then(marker)
                     .is_some(),
                 radial: radial_layers(p, source)?,
-                color: p.get("color").cloned(),
-                border_color: p.get("border_color").cloned(),
-                drag: boolean(p, "drag", false, source)?,
+                color: p.get(key!("color")).cloned(),
+                border_color: p.get(key!("border_color")).cloned(),
+                drag: boolean(p, key!("drag"), false, source)?,
                 drag_payload,
                 drag_action: on_drag.as_ref().map(|a| a.0.clone()),
                 drop_action: on_drop.as_ref().map(|a| a.0.clone()),
                 drop_argument: on_drop.and_then(|a| a.1),
-                border_width: number(p, "border_width", 0., source)?,
-                blur: number(p, "blur", 0., source)?.clamp(0., 32.),
+                border_width: number(p, key!("border_width"), 0., source)?,
+                blur: number(p, key!("blur"), 0., source)?.clamp(0., 32.),
                 opacity,
                 scale,
                 start_angle,
                 sweep_angle,
                 stroke_width,
-                round_caps: boolean(p, "round_caps", true, source)?,
-                image_fit: match text(p, "image_fit", "fill", source)? {
+                round_caps: boolean(p, key!("round_caps"), true, source)?,
+                image_fit: match text(p, key!("image_fit"), "fill", source)? {
                     "fill" => bead_render::ImageFit::Fill,
                     "cover" => bead_render::ImageFit::Cover,
                     _ => return Err(source.error("image_fit must be fill or cover")),
                 },
-                clip_polygon: polygon(p.get("clip_polygon"), source)?,
-                bake_size: bake_size(p.get("bake_size"), source)?,
-                clip_children: boolean(p, "clip_children", false, source)?,
+                clip_polygon: polygon(p.get(key!("clip_polygon")), source)?,
+                bake_size: bake_size(p.get(key!("bake_size")), source)?,
+                clip_children: boolean(p, key!("clip_children"), false, source)?,
                 points,
                 closed,
                 radius: number(
                     p,
-                    "radius",
+                    key!("radius"),
                     if raw.kind == Widget::Panel { 12. } else { 9. },
                     source,
                 )?,
                 shadow: shadow_style(p, raw.kind == Widget::Panel, source)?,
                 body: p
-                    .get("body")
-                    .map(|_| text(p, "body", "", source).map(|id| format!("{child_scope}{id}")))
+                    .get(key!("body"))
+                    .map(|_| {
+                        text(p, key!("body"), "", source).map(|id| format!("{child_scope}{id}"))
+                    })
                     .transpose()?,
                 input_children,
                 key_repeat: key_repeat(p, source)?,
-                palette_at_rest: !boolean(p, "palette_tween", true, source)?,
+                palette_at_rest: !boolean(p, key!("palette_tween"), true, source)?,
                 join_edge: p
-                    .get("join_edge")
+                    .get(key!("join_edge"))
                     .map(|value| {
                         serde_json::from_value(value.clone())
                             .map_err(|_| source.error("join_edge needs top/bottom/left/right"))
@@ -1660,22 +1737,22 @@ impl ViewSpec {
                 font_features,
                 text_shadow_blur,
                 text_shadow_y,
-                text_shadow_color: p.get("text_shadow_color").cloned(),
+                text_shadow_color: p.get(key!("text_shadow_color")).cloned(),
                 family,
                 icon: p
-                    .get("icon")
-                    .map(|_| text(p, "icon", "", source).map(str::to_owned))
+                    .get(key!("icon"))
+                    .map(|_| text(p, key!("icon"), "", source).map(str::to_owned))
                     .transpose()?,
-                tint: p.get("tint").cloned(),
+                tint: p.get(key!("tint")).cloned(),
                 path: p
-                    .get("path")
-                    .map(|_| text(p, "path", "", source).map(PathBuf::from))
+                    .get(key!("path"))
+                    .map(|_| text(p, key!("path"), "", source).map(PathBuf::from))
                     .transpose()?,
-                aria_label: text(p, "aria_label", "", source)?.to_owned(),
-                motion: if p.contains_key("open") {
+                aria_label: text(p, key!("aria_label"), "", source)?.to_owned(),
+                motion: if p.contains_key(key!("open")) {
                     Some(bead_render::Motion {
-                        slide_distance: if p.contains_key("slide_distance") {
-                            let value = number(p, "slide_distance", 0., source)?;
+                        slide_distance: if p.contains_key(key!("slide_distance")) {
+                            let value = number(p, key!("slide_distance"), 0., source)?;
                             if !(0. ..=4000.).contains(&value) {
                                 return Err(
                                     source.error("slide_distance needs 0..4000 logical pixels")
@@ -1685,12 +1762,12 @@ impl ViewSpec {
                         } else {
                             None
                         },
-                        scale_from: if p.contains_key("scale_from") {
-                            let value = number(p, "scale_from", 1., source)?;
+                        scale_from: if p.contains_key(key!("scale_from")) {
+                            let value = number(p, key!("scale_from"), 1., source)?;
                             if !(0.5..=1.).contains(&value) {
                                 return Err(source.error("scale_from needs 0.5..1"));
                             }
-                            if boolean(p, "reveal", false, source)? {
+                            if boolean(p, key!("reveal"), false, source)? {
                                 return Err(source.error("scale_from cannot combine with reveal"));
                             }
                             Some(value)
@@ -1698,22 +1775,22 @@ impl ViewSpec {
                             None
                         },
                         id: id.clone(),
-                        fade: boolean(p, "fade", true, source)?,
-                        reveal: boolean(p, "reveal", false, source)?,
+                        fade: boolean(p, key!("fade"), true, source)?,
+                        reveal: boolean(p, key!("reveal"), false, source)?,
                         progress: 1.,
                         parts: Vec::new(),
                         art: None,
                         body: None,
-                        open: boolean(p, "open", true, source)?,
+                        open: boolean(p, key!("open"), true, source)?,
                         // Absent: the panel profile's open duration, set once the layout knows the travel.
-                        auto_open: !p.contains_key("duration"),
-                        duration: match number(p, "duration", 0.2, source)? {
+                        auto_open: !p.contains_key(key!("duration")),
+                        duration: match number(p, key!("duration"), 0.2, source)? {
                             // B0541: a negative open would panic the presenter's reverse retarget.
                             value if (0. ..=60.).contains(&value) => f64::from(value),
                             _ => return Err(source.error("duration needs 0..60 seconds")),
                         },
-                        return_duration: if p.contains_key("return_duration") {
-                            let value = number(p, "return_duration", 0., source)?;
+                        return_duration: if p.contains_key(key!("return_duration")) {
+                            let value = number(p, key!("return_duration"), 0., source)?;
                             if !(0. ..=60.).contains(&value) {
                                 return Err(source.error("return_duration needs 0..60 seconds"));
                             }
@@ -1721,8 +1798,8 @@ impl ViewSpec {
                         } else {
                             None
                         },
-                        return_curve: if p.contains_key("return_transition") {
-                            Some(match text(p, "return_transition", "ease", source)? {
+                        return_curve: if p.contains_key(key!("return_transition")) {
+                            Some(match text(p, key!("return_transition"), "ease", source)? {
                                 "ease" => bead_core::animation::Curve::EaseOut,
                                 "ease-in-out" => bead_core::animation::Curve::EaseInOut,
                                 "spring" => bead_core::animation::Curve::Spring,
@@ -1734,19 +1811,19 @@ impl ViewSpec {
                         } else {
                             None
                         },
-                        spring: text(p, "transition", "ease", source)? == "spring",
-                        curve: (text(p, "transition", "ease", source)? == "ease-in-out")
+                        spring: text(p, key!("transition"), "ease", source)? == "spring",
+                        curve: (text(p, key!("transition"), "ease", source)? == "ease-in-out")
                             .then_some(bead_core::animation::Curve::EaseInOut),
                         edge: serde_json::from_value(
-                            p.get("edge")
+                            p.get(key!("edge"))
                                 .cloned()
                                 .unwrap_or_else(|| Json::String("top".into())),
                         )
                         .map_err(|_| source.error("edge needs top/bottom/left/right"))?,
                         // B0499b: an empty origin the presenter replaces with the trigger's rect.
-                        origin: match text(p, "reveal_from", "edge", source)? {
+                        origin: match text(p, key!("reveal_from"), "edge", source)? {
                             "edge" => None,
-                            "trigger" if boolean(p, "reveal", false, source)? => {
+                            "trigger" if boolean(p, key!("reveal"), false, source)? => {
                                 Some((Rect::new(0., 0., 0., 0.), 0.))
                             }
                             _ => {
@@ -1760,24 +1837,25 @@ impl ViewSpec {
                     None
                 },
                 text_align: p
-                    .get("text_align")
+                    .get(key!("text_align"))
                     .map(|v| {
                         serde_json::from_value(v.clone())
                             .map_err(|_| source.error("text_align needs left/center/right"))
                     })
                     .transpose()?,
-                hover_fill: p.get("hover_fill").cloned(),
-                selected_fill: p.get("selected_fill").cloned(),
-                pressed_fill: p.get("pressed_fill").cloned(),
+                hover_fill: p.get(key!("hover_fill")).cloned(),
+                selected_fill: p.get(key!("selected_fill")).cloned(),
+                pressed_fill: p.get(key!("pressed_fill")).cloned(),
                 press_scale,
                 visible_on_hover: p
-                    .get("visible_on_hover")
-                    .map(|_| text(p, "visible_on_hover", "", source).map(str::to_owned))
+                    .get(key!("visible_on_hover"))
+                    .map(|_| text(p, key!("visible_on_hover"), "", source).map(str::to_owned))
                     .transpose()?,
                 reflow,
                 graph,
                 children,
                 source: raw.source.clone(),
+                id,
             })
         }
         let host = Build {
@@ -2748,5 +2826,113 @@ mod scrollbar_property_tests {
         let (few, many) = (gets(3), gets(60));
         assert_eq!(few, many, "role lookups must not scale with nodes");
         assert!(many <= 6, "{many}");
+    }
+}
+/// B0629: `from_raw` reads properties by [`Key`] slot.
+#[cfg(test)]
+pub(crate) mod b0629_tests {
+    use super::*;
+    use std::fmt::Write;
+
+    /// Every field of a view and its subtree, one line per node.
+    pub(crate) fn dump(view: &ViewSpec) -> String {
+        let mut out = String::new();
+        dump_into(view, &mut out);
+        out
+    }
+    fn dump_into(v: &ViewSpec, out: &mut String) {
+        macro_rules! fields {
+            ($($field:ident),* $(,)?) => {
+                $(write!(out, concat!(stringify!($field), "={:?} "), v.$field).unwrap();)*
+            };
+        }
+        fields! {
+            id, metadata, translate_x, translate_y, kind, style, text, placeholder, selected,
+            visible, action, argument, activate_on_release, focus_on_pointer, focus_ring,
+            preview_key, preview_inset, preview_value, preview_source, preview_expected,
+            preview_tolerance, pointer_arg, edge_hover, input, multiline, masked, on_cancel,
+            autofocus, focus_border_width, scroll, scroll_action, scroll_steps, overscan, ready,
+            horizontal, on_settle, snap, scroll_motion, scrollbar, fill, animated_fill, color,
+            border_color, border_width, radius, shadow, body, input_children, key_repeat,
+            palette_at_rest, join_edge, join, fillet, blur, opacity, scale, start_angle,
+            sweep_angle, stroke_width, round_caps, image_fit, clip_polygon, bake_size,
+            clip_children, points, closed, drag, drag_payload, drag_action, drop_action,
+            drop_argument, font_size, font_weight, font_features, text_shadow_blur, text_shadow_y,
+            text_shadow_color, family, icon, tint, path, aria_label, text_align, hover_fill,
+            selected_fill, pressed_fill, press_scale, visible_on_hover, reflow, source,
+        }
+        let radial: Vec<_> = v.radial.iter().map(|r| (r.geometry, &r.stops)).collect();
+        let motion = v.motion.as_ref().map(|m| {
+            let timing = (
+                m.open,
+                m.duration,
+                m.return_duration,
+                m.return_curve,
+                m.auto_open,
+            );
+            let shape = (
+                m.spring,
+                m.curve,
+                m.edge,
+                m.slide_distance,
+                m.scale_from,
+                m.fade,
+            );
+            let pose = (
+                m.reveal,
+                m.progress,
+                m.parts.len(),
+                m.art.is_some(),
+                m.body,
+                m.origin,
+            );
+            format!("{:?}", (&m.id, timing, shape, pose))
+        });
+        let graph = v.graph.as_ref().map(|g| {
+            let actions = (&g.on_hover, &g.on_select, &g.on_activate);
+            let topology = std::sync::Arc::as_ptr(&g.topology);
+            format!("{:?}", (topology, &g.style, &g.highlight, g.fit, actions))
+        });
+        writeln!(out, "radial={radial:?} motion={motion:?} graph={graph:?}").unwrap();
+        for child in &v.children {
+            dump_into(child, out);
+        }
+    }
+
+    #[test]
+    fn b0629_const_slots_are_the_sorted_positions() {
+        for name in PROPERTIES {
+            let key = Key::named(name).unwrap();
+            assert_eq!((key.0, key.1), (Key::new(name).0, *name));
+        }
+        assert!(Key::named("no_such_property").is_none());
+    }
+
+    /// t2: with two bad properties in one node, both lookups report the same first error.
+    #[test]
+    fn b0629_two_errors_in_one_node_report_the_same_first() {
+        let raw = RawNode {
+            kind: Widget::Box,
+            props: serde_json::from_value(serde_json::json!({
+                "opacity": 2, "font_weight": 1.5, "width": "x%", "id": "box"
+            }))
+            .unwrap(),
+            children: vec![],
+            source: Source {
+                file: "test.luau".into(),
+                line: 3,
+            },
+            scope: None,
+        };
+        let resolve = |_: &str| Ok(Value::Number(0.));
+        let first = |reference: bool| {
+            REFERENCE.set(reference);
+            let error = ViewSpec::from_raw(&raw, &resolve).err().unwrap();
+            REFERENCE.set(false);
+            (error.message, error.line)
+        };
+        let expected = ("font_weight must be an integer 1..1000".to_owned(), 3);
+        assert_eq!(first(true), expected);
+        assert_eq!(first(false), expected);
     }
 }
