@@ -2600,6 +2600,122 @@ fn shadow_svg(w: f32, h: f32, radius: f32, blur: f32, alpha: f32) -> String {
         0.32 * alpha
     )
 }
+/// `shadow_svg`'s raster at `w` x `h`, cached under the SVG's bytes as `svg_pixmap` caches it.
+fn shadow_gaussian(
+    (lw, lh): (f32, f32),
+    radius: f32,
+    blur: f32,
+    alpha: f32,
+    (w, h): (u32, u32),
+) -> Result<Arc<Pixmap>> {
+    let svg = shadow_svg(lw, lh, radius, blur, alpha);
+    let render = || match alpha_gaussian(&svg, blur, (w, h))? {
+        Some(pixmap) => Ok(pixmap),
+        None => svg_render(svg.as_bytes(), w, h),
+    };
+    cached_raster(svg.as_bytes(), w, h, render)
+}
+/// B0616: resvg's feGaussianBlur of a `shadow_svg`, byte for byte, as its unfiltered rect with the
+/// alpha plane box-blurred. The rect is black, so premultiplied RGB is 0, which linearRGB and
+/// (de)multiply keep; the blur's channels are independent sums; the filter's and the layer's
+/// composites onto zero are copies. Only resvg's box path (sigma at least 2 px on both axes; under
+/// it resvg runs an IIR) with the filter region (and layer) at the canvas origin qualifies; an
+/// overhang from float rounding is cropped, as resvg's layer composite crops it. None: resvg's.
+fn alpha_gaussian(svg: &str, blur: f32, (w, h): (u32, u32)) -> Result<Option<Pixmap>> {
+    let rect = svg.replace(" filter='url(#s)'", "");
+    let tree = resvg::usvg::Tree::from_data(rect.as_bytes(), &resvg::usvg::Options::default())?;
+    let s = tree.size();
+    let ts = Transform::from_scale(w as f32 / s.width(), h as f32 / s.height());
+    // usvg parses stdDeviation as an f64; resvg scales it by the transform.
+    let dev: f64 = blur.to_string().parse().unwrap_or(f64::NAN);
+    let (sx, sy) = ts.get_scale();
+    let sigma = (dev as f32 * sx, dev as f32 * sy);
+    let boxed = sigma.0 >= 2. && sigma.1 >= 2. && (sigma.0 + sigma.1).is_finite();
+    let canvas = tiny_skia::IntRect::from_xywh(0, 0, w, h).ok_or("shadow size")?;
+    // The filter region, also the filter's layer: from the canvas origin, over all of it.
+    let region = tiny_skia::NonZeroRect::from_xywh(0., 0., s.width(), s.height())
+        .and_then(|r| r.transform(ts))
+        .map(|r| r.to_int_rect())
+        .filter(|r| (r.x(), r.y()) == (0, 0) && r.contains(&canvas));
+    let Some(region) = region.filter(|_| boxed) else {
+        return Ok(None);
+    };
+    let (rw, rh) = (region.width(), region.height());
+    let mut pix = Pixmap::new(rw, rh).ok_or("shadow allocation")?;
+    resvg::render(&tree, ts, &mut pix.as_mut());
+    let mut plane: Vec<u8> = pix.data().iter().skip(3).step_by(4).copied().collect();
+    box_blur(&mut plane, (rw as usize, rh as usize), sigma);
+    let texels = pix.data_mut().as_chunks_mut::<4>().0;
+    for (texel, a) in texels.iter_mut().zip(plane) {
+        texel[3] = a;
+    }
+    #[cfg(test)]
+    ALPHA_GAUSSIANS.set(ALPHA_GAUSSIANS.get() + 1);
+    if region != canvas {
+        pix = pix.clone_rect(canvas).ok_or("shadow crop")?;
+    }
+    Ok(Some(pix))
+}
+/// B0616: resvg 0.47's box blur (src/filter/box_blur.rs, Copyright 2020 the Resvg Authors, MIT OR
+/// Apache-2.0, after fastblur) on one channel: its five box sizes per axis, each a vertical then a
+/// horizontal pass, zero past the edges, its f32 rounding.
+fn box_blur(plane: &mut [u8], (w, h): (usize, usize), (sigma_x, sigma_y): (f32, f32)) {
+    let radii = |sigma: f32| -> [usize; 5] {
+        let n_float = 5.0;
+        let w_ideal = (12.0 * sigma * sigma / n_float).sqrt() + 1.0;
+        let mut wl = w_ideal.floor() as i32;
+        if wl % 2 == 0 {
+            wl -= 1;
+        }
+        let wl_float = wl as f32;
+        let m_ideal = (12.0 * sigma * sigma
+            - n_float * wl_float * wl_float
+            - 4.0 * n_float * wl_float
+            - 3.0 * n_float)
+            / (-4.0 * wl_float - 4.0);
+        let m = m_ideal.round() as usize;
+        std::array::from_fn(|i| {
+            let size = if i < m { wl } else { wl + 2 };
+            ((size - 1) / 2) as usize
+        })
+    };
+    let mut back = plane.to_vec();
+    for (rx, ry) in radii(sigma_x).into_iter().zip(radii(sigma_y)) {
+        for x in 0..w {
+            box_pass(plane, &mut back, (x, w, h), ry);
+        }
+        for y in 0..h {
+            box_pass(&back, plane, (y * w, 1, w), rx);
+        }
+    }
+}
+/// One of resvg's box passes, radius `r`, along `len` px `step` apart from `start`.
+fn box_pass(src: &[u8], dst: &mut [u8], (start, step, len): (usize, usize, usize), r: usize) {
+    let at = |i: usize| isize::from(src[start + i * step]);
+    let iarr = 1.0 / (r + r + 1) as f32;
+    // resvg's fast round, exact below 2^23.
+    let mut put = |i: usize, val: isize| {
+        dst[start + i * step] = (val as f32 * iarr + 12582912.0 - 12582912.0) as u8;
+    };
+    let mut val: isize = (0..r.min(len)).map(at).sum();
+    for i in 0..len.min(r + 1) {
+        if r + i < len {
+            val += at(r + i);
+        }
+        put(i, val);
+    }
+    if len <= r {
+        return;
+    }
+    for i in r + 1..len - r {
+        val += at(i + r) - at(i - r - 1);
+        put(i, val);
+    }
+    for i in (len - r).max(r + 1)..len {
+        val -= at(i - r - 1);
+        put(i, val);
+    }
+}
 /// The shadow a surface's `shadow = true` draws: this margin around the box on every side, this blur.
 pub const SURFACE_SHADOW: (f32, f32) = (30., 10.);
 type ShadowKey = (u32, u32, u32, u32, u32, u32);
@@ -2722,12 +2838,8 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
     let axis = |n: u32| if cut > 0 && n >= side { side } else { n };
     let (tw, th) = (axis(w), axis(h));
     if (tw, th) == (w, h) {
-        return svg_pixmap(
-            shadow_svg(rect.w, rect.h, radius, blur, alpha).as_bytes(),
-            w,
-            h,
-        )
-        .map(std::sync::Arc::unwrap_or_clone);
+        return shadow_gaussian((rect.w, rect.h), radius, blur, alpha, (w, h))
+            .map(std::sync::Arc::unwrap_or_clone);
     }
     let template = shadow_template((tw, th), radius, blur, alpha, scale)?;
     #[cfg(test)]
@@ -2778,11 +2890,8 @@ fn shadow_template(
     let template = if let Some(template) = cached {
         template
     } else {
-        let template = svg_pixmap(
-            shadow_svg(tw as f32 / scale, th as f32 / scale, radius, blur, alpha).as_bytes(),
-            tw,
-            th,
-        )?;
+        let size = (tw as f32 / scale, th as f32 / scale);
+        let template = shadow_gaussian(size, radius, blur, alpha, (tw, th))?;
         if let Ok(mut templates) = TEMPLATES.lock() {
             if templates.len() >= 6 {
                 templates.remove(0);
@@ -2920,9 +3029,31 @@ thread_local! {
     static NINE_DRAWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // B0600: a short axis is rendered at its own size, as before the overlap-add.
     static SHORT_OWN_SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // B0616: shadow Gaussians blurred on the alpha plane (`alpha_gaussian`).
+    static ALPHA_GAUSSIANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<std::sync::Arc<Pixmap>> {
+    cached_raster(data, w, h, || svg_render(data, w, h))
+}
+fn svg_render(data: &[u8], w: u32, h: u32) -> Result<Pixmap> {
+    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default())?;
+    let mut pix = Pixmap::new(w, h).ok_or("SVG allocation")?;
+    let s = tree.size();
+    resvg::render(
+        &tree,
+        Transform::from_scale(w as f32 / s.width(), h as f32 / s.height()),
+        &mut pix.as_mut(),
+    );
+    Ok(pix)
+}
+/// `svg_pixmap`'s cache around `render`, a raster of `data` at `w` x `h` (B0616).
+fn cached_raster(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    render: impl FnOnce() -> Result<Pixmap>,
+) -> Result<std::sync::Arc<Pixmap>> {
     use std::hash::{Hash, Hasher};
     let mut hasher = damage::KEYS.build_hasher();
     data.hash(&mut hasher);
@@ -2942,14 +3073,7 @@ fn svg_pixmap(data: &[u8], w: u32, h: u32) -> Result<std::sync::Arc<Pixmap>> {
     if let Some(pixmap) = cached {
         return Ok(pixmap);
     }
-    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default())?;
-    let mut pix = Pixmap::new(w, h).ok_or("SVG allocation")?;
-    let s = tree.size();
-    resvg::render(
-        &tree,
-        Transform::from_scale(w as f32 / s.width(), h as f32 / s.height()),
-        &mut pix.as_mut(),
-    );
+    let pix = render()?;
     #[cfg(test)]
     SVG_RENDER_COUNT.set(SVG_RENDER_COUNT.get() + 1);
     let pix = std::sync::Arc::new(pix);
@@ -6343,6 +6467,93 @@ mod tests {
             }
         }
         assert!(over.is_empty(), "over 2/255: {over:#?}");
+    }
+    /// B0616: one shape: when `alpha_gaussian` runs, it is resvg's filter on the same SVG
+    /// (`svg_render`, uncached) byte for byte. Returns whether it ran.
+    fn alpha_gaussian_matches(
+        (lw, lh): (f32, f32),
+        px: (u32, u32),
+        (radius, blur, alpha): (f32, f32, f32),
+    ) -> bool {
+        let svg = shadow_svg(lw, lh, radius, blur, alpha);
+        let Some(new) = alpha_gaussian(&svg, blur, px).unwrap() else {
+            return false;
+        };
+        let old = svg_render(svg.as_bytes(), px.0, px.1).unwrap();
+        let what = format!("{px:?} px from {lw}x{lh}: r{radius} b{blur} a{alpha}");
+        assert!(new.data() == old.data(), "{what}");
+        true
+    }
+    /// B0616: template shapes (`side` by a short axis n, at px / scale logical px) and own-size
+    /// ones (both axes under `side`, fractional logical px), n from 1 to side: `every` takes each
+    /// side/32-th n and every shape, else one n and one shape per set, rotating. Returns (shapes,
+    /// shapes the alpha plane took).
+    fn alpha_gaussian_sweep(every: bool) -> (usize, usize) {
+        let (mut shapes, mut ran, mut case) = (0, 0, 0);
+        for scale in [1f32, 1.25, 1.5, 2.] {
+            for radius in [0f32, 8., 16., 24.] {
+                for blur in [2f32, 10., 24.] {
+                    for alpha in [1., 0.5, 0.04] {
+                        let side = 2 * ((radius + 6. * blur) * scale).ceil() as u32 + 2;
+                        let picks = [1, 2, 3, side / 3, side / 2, side - 1, side];
+                        let ns: Vec<u32> = if every {
+                            let step = (side as usize / 32).max(1);
+                            (1..side).step_by(step).chain([side]).collect()
+                        } else {
+                            vec![picks[case % picks.len()]]
+                        };
+                        for n in ns {
+                            let (m, o) = (n.min(side - 1) as f32, (side - n).max(1) as f32);
+                            let own = Rect::new(0., 0., (m - 0.5) / scale, (o - 0.3) / scale);
+                            let (nl, sl) = (n as f32 / scale, side as f32 / scale);
+                            let mut kinds = vec![
+                                ((sl, nl), (side, n)),
+                                ((nl, sl), (n, side)),
+                                ((own.w, own.h), dimensions(own, scale)),
+                            ];
+                            if !every {
+                                kinds = vec![kinds.swap_remove(case % 3)];
+                            }
+                            for (size, px) in kinds {
+                                let set = (radius, blur, alpha);
+                                ran += usize::from(alpha_gaussian_matches(size, px, set));
+                                shapes += 1;
+                            }
+                        }
+                        case += 1;
+                    }
+                }
+            }
+        }
+        (shapes, ran)
+    }
+    /// B0616: a shadow's Gaussian on the alpha plane is resvg's feGaussianBlur byte for byte (radius
+    /// 0..24, blur 2..24, alpha 1..0.04, four scales), it is the path every one of those takes,
+    /// shadow rasters reach it, and a blur under resvg's box cutoff stays resvg's IIR.
+    #[test]
+    fn shadow_gaussian_on_the_alpha_plane_is_resvgs_filter() {
+        let before = ALPHA_GAUSSIANS.get();
+        let (shapes, ran) = alpha_gaussian_sweep(false);
+        assert_eq!(ran, shapes, "shapes that took the alpha plane");
+        assert_eq!(ALPHA_GAUSSIANS.get() - before, ran);
+        // Sigma 1.5 and 1.875 px: resvg's IIR, so resvg renders it.
+        for scale in [1., 1.25] {
+            let size = (61.5 / scale, 40.5 / scale);
+            let iir = alpha_gaussian_matches(size, (62, 41), (8., 1.5, 1.));
+            assert!(!iir, "blur 1.5 at {scale}x took the alpha plane");
+        }
+        // The shadow raster's own-size path reaches it (an odd size no other test caches).
+        let before = ALPHA_GAUSSIANS.get();
+        shadow_raster(Rect::new(0., 0., 97.3, 61.7), 11., 7., 0.9, 1.25).unwrap();
+        assert_eq!(ALPHA_GAUSSIANS.get() - before, 1);
+    }
+    /// B0616's sweep, each side/32-th n and every shape of every set (run optimised).
+    #[test]
+    #[ignore = "about 0.5 G px of Gaussians: the B0616 checks run it optimised"]
+    fn shadow_gaussian_alpha_plane_sweep() {
+        let (shapes, ran) = alpha_gaussian_sweep(true);
+        println!("B0616 sweep: {ran} of {shapes} shapes on the alpha plane");
+        assert_eq!(ran, shapes);
     }
     /// B0600: a status-like panel (a 300x120 body, radius 16, `shadow = true`) revealing from the
     /// top at 1.5x renders no Gaussian on a pose whose shadow is at least n_min (138 px) tall.
