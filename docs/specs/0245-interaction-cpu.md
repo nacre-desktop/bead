@@ -209,6 +209,8 @@ B0512: a panel app started with `Options::app_parked` prepares its default panel
 
 B0514: the main loop runs with no dispatch timeout, and a calloop lifecycle hook marks the watchdog idle right before the loop blocks and active right after it wakes, before any handler, so an idle process wakes neither the main thread nor `bead-ui-watchdog` (they woke 1.00 and 0.20 times/s), while a handler still running 6 s after its wake aborts with `WATCHDOG code=main_loop_timeout` as before.
 
+B0621: at that deadline the watchdog reads the watched thread's state from `/proc/self/task/<tid>/stat`; a thread blocked in IO (state D, as on a frozen filesystem) logs one `WATCHDOG code=main_loop_io_wait` line and is re-checked every 1 s instead of aborted, until it has been out of D for 6 s or the stall reaches 120 s (limit/6, a limit and 20 limits); a beat starts the next stall fresh, and an unreadable state aborts as before.
+
 Reopening uses the normal surface path with an acknowledgement barrier before
 showing cached content. Palette and visibility updates precede resume (B0410: the
 accepted palette again returns no scene from `Session::set_runtime_palette`, so it

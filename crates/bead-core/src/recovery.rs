@@ -295,6 +295,8 @@ pub fn stalled(last_ns: u64, now_ns: u64, limit_ns: u64) -> bool {
 /// Aborts the process when one main-loop wake runs longer than the limit. The loop calls
 /// `idle()` right before it blocks waiting for events and `active()` right after (B0514):
 /// while it waits this thread sleeps with no timeout, so an idle process wakes neither thread.
+/// The thread that starts it is the one watched: while that thread is blocked in IO (state D)
+/// the abort waits, up to 20 limits (B0621).
 pub struct Watchdog {
     shared: Arc<Shared>,
     origin: Instant,
@@ -308,8 +310,30 @@ struct Shared {
     parked: AtomicBool,
     /// Watchdog thread loop iterations (tests count them).
     wakes: AtomicU64,
+    /// `main_loop_io_wait` lines logged (tests count them).
+    io_waits: AtomicU64,
+    /// Tests: the watched thread's state letter in place of /proc's; 0 reads /proc.
+    #[cfg(test)]
+    fake_state: std::sync::atomic::AtomicU8,
     stop: Mutex<bool>,
     wake: Condvar,
+}
+impl Shared {
+    fn state(&self, tid: libc::pid_t) -> Option<u8> {
+        #[cfg(test)]
+        if let state @ 1.. = self.fake_state.load(Ordering::SeqCst) {
+            return Some(state);
+        }
+        std::fs::read(format!("/proc/self/task/{tid}/stat"))
+            .ok()
+            .and_then(|stat| stat_state(&stat))
+    }
+}
+/// Field 3 of a /proc stat line, the state letter. The comm before it is parenthesised and may
+/// hold spaces and ')', so it is read after the last ')'.
+fn stat_state(stat: &[u8]) -> Option<u8> {
+    let comm_end = stat.iter().rposition(|&b| b == b')')?;
+    stat.get(comm_end + 2).copied()
 }
 impl Watchdog {
     pub fn start(timeout: Duration) -> std::io::Result<Self> {
@@ -339,6 +363,9 @@ impl Watchdog {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         let limit = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        // The watched thread: the runtime starts the watchdog on the loop's own thread.
+        // SAFETY: gettid has no preconditions.
+        let tid = unsafe { libc::gettid() };
         let thread = std::thread::Builder::new()
             .name("bead-ui-watchdog".into())
             .spawn(move || {
@@ -348,6 +375,8 @@ impl Watchdog {
                 // After a park it watches one limit before it may park again, so a loop that
                 // idles between busy frames wakes it at most once per limit, not every frame.
                 let mut woken = false;
+                // The stalled beat and when its thread was last seen in an IO wait.
+                let mut io: Option<(u64, u64)> = None;
                 while !*lock {
                     s.wakes.fetch_add(1, Ordering::Relaxed);
                     let idle = s.idle.load(Ordering::SeqCst);
@@ -366,18 +395,41 @@ impl Watchdog {
                     woken = false;
                     let now = origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     let last = s.heartbeat.load(Ordering::Relaxed);
+                    let stall = now.saturating_sub(last);
+                    let mut wait = limit.saturating_sub(stall);
                     if !idle && stalled(last, now, limit) {
-                        eprintln!(
-                            "WATCHDOG code=main_loop_timeout stalled_ms={} monotonic_ns={}",
-                            now.saturating_sub(last) / 1_000_000,
-                            crate::profile::monotonic_ns()
-                        );
-                        abort();
-                        return;
+                        // B0621: a thread blocked in IO (state D, as on a frozen filesystem) is not
+                        // hung. Re-checked every limit/6, it is waited on until it has been out of D
+                        // for a limit or the stall reaches 20 limits (1 s and 120 s at 6 s).
+                        let state = s.state(tid);
+                        let in_io = state == Some(b'D');
+                        let seen = io.filter(|&(beat, _)| beat == last).map(|(_, at)| at);
+                        if in_io && seen.is_none() {
+                            crate::profile::eline(format_args!(
+                                "WATCHDOG code=main_loop_io_wait stalled_ms={} monotonic_ns={}",
+                                stall / 1_000_000,
+                                crate::profile::monotonic_ns()
+                            ));
+                            s.io_waits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The out-of-D window restarts at each sighting of D.
+                        let seen = if in_io { Some(now) } else { seen };
+                        io = seen.map(|at| (last, at));
+                        let cap = limit.saturating_mul(20);
+                        let Some(at) = seen.filter(|&at| {
+                            state.is_some() && !stalled(at, now, limit) && !stalled(last, now, cap)
+                        }) else {
+                            eprintln!(
+                                "WATCHDOG code=main_loop_timeout stalled_ms={} monotonic_ns={}",
+                                stall / 1_000_000,
+                                crate::profile::monotonic_ns()
+                            );
+                            abort();
+                            return;
+                        };
+                        wait = (limit / 6).min(limit - (now - at)).min(cap - stall);
                     }
-                    let wait =
-                        Duration::from_nanos(limit.saturating_sub(now.saturating_sub(last)).max(1));
-                    match s.wake.wait_timeout(lock, wait) {
+                    match s.wake.wait_timeout(lock, Duration::from_nanos(wait.max(1))) {
                         Ok((next, _)) => lock = next,
                         Err(_) => return,
                     }
@@ -424,7 +476,7 @@ impl Drop for Watchdog {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bundle, Run, Watchdog, write_json};
+    use super::{Bundle, Run, Shared, Watchdog, stat_state, write_json};
     use std::io::{self, Write};
     use std::sync::{
         Arc,
@@ -478,6 +530,91 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(watch.shared.wakes.load(SeqCst) - wakes <= 1);
         assert!(!aborted.load(SeqCst));
+    }
+
+    #[test]
+    fn watchdog_waits_out_an_io_wait_and_logs_it_once() {
+        let (watch, aborted) = watchdog(50);
+        watch.shared.fake_state.store(b'D', SeqCst);
+        // Eight limits, short of the cap of 20.
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!aborted.load(SeqCst), "aborted a stall in an IO wait");
+        assert_eq!(watch.shared.io_waits.load(SeqCst), 1, "io wait lines");
+    }
+
+    #[test]
+    fn watchdog_aborts_a_busy_stall_at_the_limit() {
+        let (watch, aborted) = watchdog(50);
+        watch.shared.fake_state.store(b'R', SeqCst);
+        let start = Instant::now();
+        until("a busy stall did not abort", || aborted.load(SeqCst));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(watch.shared.io_waits.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn watchdog_aborts_a_limit_after_the_io_wait_ends() {
+        let (watch, aborted) = watchdog(50);
+        let start = Instant::now();
+        watch.shared.fake_state.store(b'D', SeqCst);
+        until("never logged the IO wait", || {
+            watch.shared.io_waits.load(SeqCst) == 1
+        });
+        watch.shared.fake_state.store(b'R', SeqCst);
+        until("leaving the IO wait did not abort", || aborted.load(SeqCst));
+        // A limit after the thread left D, long before the cap (20 limits, 1 s).
+        let at = start.elapsed();
+        assert!(
+            at < Duration::from_millis(600),
+            "aborted at {at:?}, not a limit after D"
+        );
+    }
+
+    #[test]
+    fn watchdog_aborts_an_io_wait_at_the_cap() {
+        let (watch, aborted) = watchdog(50);
+        let start = Instant::now();
+        watch.shared.fake_state.store(b'D', SeqCst);
+        until("an IO wait up to the cap did not abort", || {
+            aborted.load(SeqCst)
+        });
+        let at = start.elapsed();
+        assert!(
+            at >= Duration::from_millis(950),
+            "aborted at {at:?}, before the cap"
+        );
+        assert_eq!(watch.shared.io_waits.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn watchdog_beat_ends_an_io_wait_and_the_next_stall_starts_fresh() {
+        let (watch, aborted) = watchdog(50);
+        watch.shared.fake_state.store(b'D', SeqCst);
+        std::thread::sleep(Duration::from_millis(700));
+        watch.beat();
+        // Past the first stall's cap (1 s), short of the second's.
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!aborted.load(SeqCst), "the beat did not restart the cap");
+        assert_eq!(
+            watch.shared.io_waits.load(SeqCst),
+            2,
+            "the next stall was not logged"
+        );
+    }
+
+    #[test]
+    fn watchdog_reads_the_state_after_the_last_parenthesis() {
+        // SAFETY: gettid has no preconditions.
+        let tid = unsafe { libc::gettid() };
+        // A thread reading its own stat is running; a thread that is gone reads as None.
+        assert_eq!(Shared::default().state(tid), Some(b'R'));
+        assert_eq!(Shared::default().state(-1), None);
+        let stat = b"4242 (a) b (c)) D 1 4242 4242 0 -1 4194560 0 0";
+        assert_eq!(stat_state(stat), Some(b'D'), "a comm with spaces and ')'");
     }
 
     #[test]
