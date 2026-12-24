@@ -77,14 +77,45 @@ impl Style {
 /// Chooses font files that cover a scene's text (the host's font policy).
 pub type Picker = Arc<dyn Fn(&Scene) -> Vec<PathBuf> + Send + Sync>;
 
+/// B0614: widths and line counts of every meter in the process, keyed by the run and the picked
+/// fonts' identity, so a new generation's meter picks its fonts as before but shapes only runs no
+/// meter has measured with those fonts (a page switch measured its labels from cold).
+static MEASURED: std::sync::Mutex<Option<bead_core::cache::Lru<u64, f32>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    /// Runs this thread shaped; `UNCACHED` measures every run (the reference).
+    pub(crate) static SHAPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static UNCACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn measured(key: impl Hash, measure: impl FnOnce() -> f32) -> f32 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hash);
+    let key = hash.finish();
+    let slot = || MEASURED.lock().unwrap_or_else(|p| p.into_inner());
+    #[cfg(test)]
+    let cached = !UNCACHED.get();
+    #[cfg(not(test))]
+    let cached = true;
+    if cached && let Some(value) = slot().as_ref().and_then(|c| c.get(&key).copied()) {
+        return value;
+    }
+    #[cfg(test)]
+    SHAPED.set(SHAPED.get() + 1);
+    let value = measure();
+    let _ = slot()
+        .get_or_insert_with(|| bead_core::cache::Lru::new("text-widths", 64 * 1024))
+        .insert(key, value, 64);
+    value
+}
 /// Wrapped line counts from the renderer's own shaper.
 pub struct Meter {
     picker: Option<Picker>,
     fixed: Option<Vec<PathBuf>>,
     scene: RefCell<Option<Scene>>,
     covered: RefCell<BTreeSet<char>>,
-    lines: RefCell<HashMap<u64, usize>>,
-    widths: RefCell<bead_core::cache::Lru<u64, f32>>,
+    /// The picked font files' paths, lengths, mtimes and inodes: a replaced file measures again.
+    fonts: std::cell::Cell<u64>,
 }
 impl Meter {
     pub fn new(picker: Picker) -> Self {
@@ -93,8 +124,7 @@ impl Meter {
             fixed: None,
             scene: Default::default(),
             covered: RefCell::new((' '..='~').collect()),
-            lines: Default::default(),
-            widths: RefCell::new(bead_core::cache::Lru::new("text-widths", 32 * 1024)),
+            fonts: Default::default(),
         }
     }
     /// A fixed font set, for deterministic tests.
@@ -104,8 +134,7 @@ impl Meter {
             fixed: Some(fonts),
             scene: Default::default(),
             covered: RefCell::new((' '..='~').collect()),
-            lines: Default::default(),
-            widths: RefCell::new(bead_core::cache::Lru::new("text-widths", 32 * 1024)),
+            fonts: Default::default(),
         }
     }
     fn prepare(&self, text: &str, families: [&str; 2]) {
@@ -158,8 +187,15 @@ impl Meter {
             }
             _ => vec![],
         };
-        self.lines.borrow_mut().clear();
-        self.widths.borrow_mut().clear();
+        let mut fonts = std::collections::hash_map::DefaultHasher::new();
+        for path in &scene.font_files {
+            path.hash(&mut fonts);
+            if let Ok(file) = std::fs::metadata(path) {
+                use std::os::unix::fs::MetadataExt;
+                (file.len(), file.modified().ok(), file.dev(), file.ino()).hash(&mut fonts);
+            }
+        }
+        self.fonts.set(fonts.finish());
         *self.scene.borrow_mut() = Some(scene);
     }
     /// Drawn lines for `text` at `width`. Measured slightly narrower than painted so a
@@ -168,21 +204,19 @@ impl Meter {
         self.prepare(text, [family, family]);
         let family = crate::text_style::family(family);
         let size = crate::text_style::size(size, &family);
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        (text, &family, size.to_bits(), width.to_bits()).hash(&mut hash);
-        let key = hash.finish();
-        if let Some(lines) = self.lines.borrow().get(&key) {
-            return *lines;
-        }
-        let measured = self.scene.borrow().as_ref().map_or(1, |scene| {
-            bead_render::text_lines(scene, text, &family, size, width * 0.98).unwrap_or(1)
-        });
-        let mut cache = self.lines.borrow_mut();
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(key, measured);
-        measured
+        let key = (
+            0u8,
+            self.fonts.get(),
+            text,
+            &family,
+            size.to_bits(),
+            width.to_bits(),
+        );
+        measured(key, || {
+            self.scene.borrow().as_ref().map_or(1, |scene| {
+                bead_render::text_lines(scene, text, &family, size, width * 0.98).unwrap_or(1)
+            }) as f32
+        }) as usize
     }
     /// Unwrapped label width, using the same selected fonts and text-size offset as painting.
     pub fn width(
@@ -196,19 +230,21 @@ impl Meter {
         self.prepare(text, [family, family]);
         let family = crate::text_style::family(family);
         let size = crate::text_style::size(size, &family);
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        (text, &family, size.to_bits(), weight, features).hash(&mut hash);
-        let key = hash.finish();
-        if let Some(width) = self.widths.borrow().get(&key) {
-            return *width;
-        }
-        let width = self.scene.borrow().as_ref().map_or(0., |scene| {
-            bead_render::text_width_styled(scene, text, (&family, weight, features), size)
-                .unwrap_or(0.)
-        });
-        let mut cache = self.widths.borrow_mut();
-        let _ = cache.insert(key, width, 64);
-        width
+        let key = (
+            1u8,
+            self.fonts.get(),
+            text,
+            &family,
+            size.to_bits(),
+            weight,
+            features,
+        );
+        measured(key, || {
+            self.scene.borrow().as_ref().map_or(0., |scene| {
+                bead_render::text_width_styled(scene, text, (&family, weight, features), size)
+                    .unwrap_or(0.)
+            })
+        })
     }
     /// Pixel height of `text`, honouring the host's text-size offset.
     pub fn height(&self, text: &str, family: &str, size: f32, width: f32) -> f32 {
@@ -217,8 +253,6 @@ impl Meter {
     }
     pub fn release(&self) {
         *self.scene.borrow_mut() = None;
-        self.lines.borrow_mut().clear();
-        self.widths.borrow_mut().clear();
     }
 }
 

@@ -1959,6 +1959,118 @@ return ui.Box{id="other",width=400,height=100,
     s.commit(scene);
 }
 
+/// B0614: a page that sizes a label by its measured width and line count, as kit widgets do.
+fn measuring_page(f: &Fixture, page: &str, label: &str) {
+    fs::write(
+        f.0.join(format!("ui/{page}.luau")),
+        format!(
+            r#"local ui=require("bead.ui")
+local label="{label}"
+return ui.Column{{id="{page}",width=400,height=80,
+ ui.Text{{id="w",text=label,width=ui.text_width(label,ui.default_font_family,16),height=24,font_size=16}},
+ ui.Text{{id="n",text=label,width=60,height=20*ui.text_lines(label,ui.default_font_family,14,60),font_size=14}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn measuring_session(f: &Fixture, font: &Path, entry: &str) -> Session {
+    let mut session = f.session();
+    session.entry = entry.into();
+    let font = font.to_path_buf();
+    session.set_font_picker_if_missing(std::sync::Arc::new(move |_| vec![font.clone()]));
+    let scene = session.reload().unwrap();
+    session.commit(scene);
+    session
+}
+
+fn primitives(scene: &Scene) -> serde_json::Value {
+    serde_json::to_value(&scene.primitives).unwrap()
+}
+
+/// What a fresh session shows for `entry` when it measures every run again.
+fn measured_reference(f: &Fixture, font: &Path, entry: &str) -> serde_json::Value {
+    crate::transcript::UNCACHED.set(true);
+    let session = measuring_session(f, font, entry);
+    crate::transcript::UNCACHED.set(false);
+    primitives(&session.current)
+}
+
+fn test_font(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../bead-test/fonts")
+        .join(name)
+}
+
+#[test]
+fn b0614_navigates_between_unchanged_pages_shape_no_label_again() {
+    let f = fixture();
+    measuring_page(&f, "a", "Alpha label");
+    measuring_page(&f, "b", "Beta, a longer label");
+    let mut s = measuring_session(&f, &test_font("IBMPlexSans.ttf"), "ui/a.luau");
+    let scene = s.navigate("ui/b.luau".into(), BTreeMap::new()).unwrap();
+    s.commit(scene);
+    let shaped = crate::transcript::SHAPED.get();
+    let mut shown = serde_json::Value::Null;
+    for entry in ["ui/a.luau", "ui/b.luau"].repeat(3) {
+        let scene = s.navigate(entry.into(), BTreeMap::new()).unwrap();
+        shown = primitives(&scene);
+        s.commit(scene);
+    }
+    assert_eq!(
+        crate::transcript::SHAPED.get() - shaped,
+        0,
+        "six switches between measured pages shape no label again"
+    );
+    let reference = measured_reference(&f, &test_font("IBMPlexSans.ttf"), "ui/b.luau");
+    assert_eq!(shown, reference);
+}
+
+#[test]
+fn b0614_a_navigate_after_a_label_edit_measures_and_shows_the_new_label() {
+    let f = fixture();
+    measuring_page(&f, "a", "Alpha label");
+    measuring_page(&f, "b", "Beta label");
+    let mut s = measuring_session(&f, &test_font("IBMPlexSans.ttf"), "ui/a.luau");
+    let scene = s.navigate("ui/b.luau".into(), BTreeMap::new()).unwrap();
+    s.commit(scene);
+    measuring_page(&f, "a", "Alpha, now a much longer label");
+    let shaped = crate::transcript::SHAPED.get();
+    let scene = s.navigate("ui/a.luau".into(), BTreeMap::new()).unwrap();
+    assert!(crate::transcript::SHAPED.get() > shaped);
+    let reference = measured_reference(&f, &test_font("IBMPlexSans.ttf"), "ui/a.luau");
+    assert_eq!(
+        primitives(&scene),
+        reference,
+        "the edited label at its own width"
+    );
+}
+
+#[test]
+fn b0614_a_navigate_after_a_font_file_is_replaced_measures_again() {
+    let f = fixture();
+    let font = f.0.join("measure.ttf");
+    fs::copy(test_font("IBMPlexSans.ttf"), &font).unwrap();
+    measuring_page(&f, "a", "Alpha label");
+    measuring_page(&f, "b", "Beta label");
+    let mut s = measuring_session(&f, &font, "ui/a.luau");
+    let before = primitives(&s.current);
+    let scene = s.navigate("ui/b.luau".into(), BTreeMap::new()).unwrap();
+    s.commit(scene);
+    fs::copy(test_font("FixtureSymbols.ttf"), &font).unwrap();
+    let scene = s.navigate("ui/a.luau".into(), BTreeMap::new()).unwrap();
+    let reference = measured_reference(&f, &font, "ui/a.luau");
+    assert_ne!(
+        reference, before,
+        "the other font measures the label differently"
+    );
+    assert_eq!(
+        primitives(&scene),
+        reference,
+        "widths from the replaced font"
+    );
+}
+
 #[test]
 fn steady_presentations_do_not_serialize_recovery_bundle_again() {
     let f = fixture();

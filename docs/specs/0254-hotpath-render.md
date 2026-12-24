@@ -119,3 +119,6 @@ All three are failure paths: none was reproduced, and the reading found none on 
 
 ## Why a view rebuilt (B0561)
 With profiling on, a markup rebuild logs `MARKUP_REBUILD read=<store>` (the first recorded read whose value changed, name only; `read=none` when another dependency forced it) and each fresh Luau VM logs `MARKUP_VM_NEW reason=first_build|idle_release|i18n_epoch|globals_not_clean|failed_build`; a `Repeat` row's id prefix is built in one String instead of one `format!` per key byte (same ids), and each frontend keeps the shared bytecode `Arc` instead of a private 0.15-0.33 MB copy.
+
+## Page switches (B0614)
+`ui.text_width` and `ui.text_lines` results are cached process-wide by run, family, size, style and the picked font files' identity (path, length, mtime, inode), so a navigate's fresh meter still picks its fonts but shapes only runs no meter has measured: on a 181-primitive gallery page the Luau build went 2.61 → 1.85 ms (navigate 5.08 → 4.36 ms) when no renderer held the meter's font set, and 1.93 → 1.85 ms when one did. Compiles were already 0 per navigate (B0202); the per-switch rebakes (90 layer bakes, 1.35 ms) are the tree cache keeping only the current frame's layers, and reusing the VM across pages was rejected because pages see each other's writes to the kit, ui and token tables and the shared `math.random` state.
