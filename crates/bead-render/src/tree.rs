@@ -13276,7 +13276,8 @@ mod tests {
     /// shows: a stretched shadow, a translucent fill over it, the opaque body (radii 0 to a pill, a
     /// 1.5 px border, a clip cutting it), an arc and a translucent veil on top (B0584's row copy
     /// sees the arc's rows); 4 scales × 4 offsets × full, corner, band, strip, a tall piece across
-    /// the arc and 24 small damages × Rgba and Bgra, a layer flatten, a shifted scroll plane.
+    /// the arc and the body's clip and 24 small damages × Rgba and Bgra, a layer flatten, a shifted
+    /// scroll plane.
     #[test]
     fn a_write_under_a_later_opaque_fill_is_skipped_with_the_pixels_from_before() {
         let item = |primitive, clip| Item {
@@ -13302,7 +13303,7 @@ mod tests {
             Rect::new(0., 0., 40., 30.),
             Rect::new(0., 40., 150., 20.),
             Rect::new(120., 0., 30., 100.),
-            Rect::new(60., 20., 6., 30.),
+            Rect::new(28., 30., 16., 20.),
         ];
         pieces.extend((0..24).map(|i| {
             let (x, y) = (((i * 17 + 3) % 140) as f32, ((i * 11 + 1) % 90) as f32);
