@@ -158,6 +158,175 @@ fn allowed_chunk() -> String {
     }
     chunk + "}"
 }
+/// B0629: a view tree straight into a [`RawNode`], read as `lua.from_value` reads it: pairs in the
+/// same `lua_next` order, integral numbers as integers, a table with a length or the array marker
+/// as an array, mlua's depth limit. Whatever the constructors never make (another field, a
+/// non-UTF-8 string, a hole, a function, a table nested to the limit) gets serde's own reading.
+fn raw_node(lua: &Lua, node: mlua::Value) -> mlua::Result<RawNode> {
+    let direct = direct::node(lua, &node, 0);
+    #[cfg(test)]
+    direct::check(lua, &node, direct.as_ref());
+    match direct {
+        Some(raw) => Ok(raw),
+        None => lua.from_value(node),
+    }
+}
+mod direct {
+    use super::{Lua, RawNode, Table, Widget};
+    use crate::layout::Source;
+    use mlua::{LuaSerdeExt, Value as V};
+    use serde::Deserialize;
+    use serde_json::Value as Json;
+
+    /// mlua's serde recursion limit: a table with this many tables above it is an error.
+    const DEPTH: usize = 128;
+
+    fn table(value: &V, depth: usize) -> Option<&Table> {
+        match value {
+            V::Table(table) if depth < DEPTH => Some(table),
+            _ => None,
+        }
+    }
+    /// Every pair in `lua_next` order, the order serde reads; `None` once `f` refuses one.
+    fn pairs(table: &Table, mut f: impl FnMut(V, V) -> Option<()>) -> Option<()> {
+        let refused = || mlua::Error::runtime("");
+        table
+            .for_each(|key: V, value: V| f(key, value).ok_or_else(refused))
+            .ok()
+    }
+    fn text(value: &V) -> Option<String> {
+        match value {
+            V::String(s) => Some(String::from(&*s.to_str().ok()?)),
+            _ => None,
+        }
+    }
+    pub(super) fn node(lua: &Lua, value: &V, depth: usize) -> Option<RawNode> {
+        let (mut kind, mut props, mut children, mut source, mut scope) =
+            (None, None, None, None, None);
+        pairs(table(value, depth)?, |key, value| {
+            let V::String(key) = key else { return None };
+            match &*key.as_bytes() {
+                b"kind" => kind = Some(widget(&value)?),
+                b"props" => props = Some(map(lua, &value, depth + 1)?),
+                b"children" => children = Some(nodes(lua, &value, depth + 1)?),
+                b"source" => source = Some(source_of(&value, depth + 1)?),
+                b"scope" => scope = Some(text(&value)?),
+                _ => return None, // deny_unknown_fields
+            }
+            Some(())
+        })?;
+        Some(RawNode {
+            kind: kind?,
+            props: props?,
+            children: children?,
+            source: source?,
+            scope,
+        })
+    }
+    fn widget(value: &V) -> Option<Widget> {
+        let V::String(name) = value else { return None };
+        let name = name.to_str().ok()?;
+        let name = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&name);
+        Widget::deserialize(name).ok()
+    }
+    fn map(lua: &Lua, value: &V, depth: usize) -> Option<rustc_hash::FxHashMap<String, Json>> {
+        let mut props = rustc_hash::FxHashMap::default();
+        pairs(table(value, depth)?, |key, value| {
+            props.insert(text(&key)?, json(lua, value, depth + 1)?);
+            Some(())
+        })?;
+        Some(props)
+    }
+    /// `t[1]`, `t[2]`, ... to the first nil: serde's sequence when no hole sits below `#t`.
+    fn items<T>(table: &Table, mut item: impl FnMut(V) -> Option<T>) -> Option<Vec<T>> {
+        let mut items = Vec::new();
+        for value in table.sequence_values::<V>() {
+            items.push(item(value.ok()?)?);
+        }
+        (items.len() >= table.raw_len()).then_some(items)
+    }
+    fn nodes(lua: &Lua, value: &V, depth: usize) -> Option<Vec<RawNode>> {
+        items(table(value, depth)?, |child| node(lua, &child, depth + 1))
+    }
+    fn source_of(value: &V, depth: usize) -> Option<Source> {
+        let (mut file, mut line) = (None, None);
+        pairs(table(value, depth)?, |key, value| {
+            let V::String(key) = key else { return None };
+            match (&*key.as_bytes(), value) {
+                (b"file", value) => file = Some(text(&value)?),
+                (b"line", V::Integer(n)) => line = Some(usize::try_from(n).ok()?),
+                _ => return None,
+            }
+            Some(())
+        })?;
+        Some(Source {
+            file: file?,
+            line: line?,
+        })
+    }
+    fn json(lua: &Lua, value: V, depth: usize) -> Option<Json> {
+        Some(match value {
+            V::Nil => Json::Null,
+            V::Boolean(on) => Json::Bool(on),
+            V::Integer(n) => Json::Number(n.into()),
+            V::Number(n) => serde_json::Number::from_f64(n).map_or(Json::Null, Json::Number),
+            V::String(_) => Json::String(text(&value)?),
+            V::Table(ref t) if depth < DEPTH => {
+                let marked = || t.metatable().is_some_and(|m| m == lua.array_metatable());
+                if t.raw_len() > 0 || marked() {
+                    Json::Array(items(t, |item| json(lua, item, depth + 1))?)
+                } else {
+                    let mut object = serde_json::Map::new();
+                    pairs(t, |key, value| {
+                        object.insert(text(&key)?, json(lua, value, depth + 1)?);
+                        Some(())
+                    })?;
+                    Json::Object(object)
+                }
+            }
+            V::Table(_) => return None,
+            // Userdata, vectors, buffers, functions: serde reads these leaves alone.
+            other => lua.from_value(other).ok()?,
+        })
+    }
+    #[cfg(test)]
+    thread_local! {
+        /// t3, when on: trees converted, trees serde reads that took its path, disagreements.
+        pub(super) static CHECK: std::cell::RefCell<Option<(usize, usize, Vec<String>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    /// t3: `Ok(true)` when the direct tree was read and equals serde's (fields, map order and
+    /// capacities), `Ok(false)` when serde's reading is used, `Err` when they differ.
+    #[cfg(test)]
+    pub(super) fn agrees(lua: &Lua, value: &V, direct: Option<&RawNode>) -> Result<bool, String> {
+        let serde = lua.from_value::<RawNode>(value.clone());
+        let bytes = crate::layout::raw_bytes;
+        match (direct, &serde) {
+            (None, _) => Ok(false),
+            (Some(direct), Ok(serde))
+                if format!("{direct:?}") == format!("{serde:?}")
+                    && bytes(direct) == bytes(serde) =>
+            {
+                Ok(true)
+            }
+            (Some(direct), _) => Err(format!("direct {direct:?}\nserde {serde:?}")),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn check(lua: &Lua, value: &V, direct: Option<&RawNode>) {
+        CHECK.with_borrow_mut(|check| {
+            let Some((count, fallbacks, failures)) = check else {
+                return;
+            };
+            *count += 1;
+            match agrees(lua, value, direct) {
+                Ok(false) if lua.from_value::<RawNode>(value.clone()).is_ok() => *fallbacks += 1,
+                Ok(_) => {}
+                Err(failure) => failures.push(failure),
+            }
+        });
+    }
+}
 /// `ui.track`'s keys and values as (key, value) pairs; `Err` carries the Luau error message.
 fn track_points(
     keys: &mlua::Value,
@@ -1644,7 +1813,7 @@ impl LuauFrontEnd {
                                 .memo_keys
                                 .pop()
                                 .expect("memo animation scope");
-                            let mut raw: RawNode = lua.from_value(result?)?;
+                            let mut raw = raw_node(lua, result?)?;
                             let mut remaining = 8 * bead_core::cache::MIB;
                             expand_fragments(&mut raw, &fragments.borrow(), &mut remaining)?;
                             // Include the Fragment/Rc header as well as owned data.
@@ -1858,7 +2027,7 @@ impl LuauFrontEnd {
             let node: mlua::Value = vm.chunk(entry, bytes)?.call(())?;
             drop(eval_profile);
             let _serde_profile = bead_core::profile::Span::new("markup_serde");
-            let mut raw: RawNode = lua.from_value(node)?;
+            let mut raw = raw_node(lua, node)?;
             let mut remaining = (8 * bead_core::cache::MIB)
                 .checked_sub(crate::layout::raw_bytes(&raw))
                 .ok_or_else(|| mlua::Error::runtime("markup exceeds 8 MiB"))?;
@@ -2614,6 +2783,154 @@ return ui.Box{{id="root"}}"#,
         }
         let _ = std::fs::remove_dir_all(&gallery);
         built
+    }
+
+    /// t3 on the corpus: every tree its builds converted reads the same directly as through serde,
+    /// and none of them needed serde's path.
+    #[test]
+    fn b0629_direct_reading_equals_from_value_on_the_corpus() {
+        direct::CHECK.set(Some(Default::default()));
+        let built = corpus(|_, _, _| {});
+        let (count, fallbacks, failures) = direct::CHECK.take().unwrap();
+        println!("B0629 t3: {built} entries, {count} trees, {fallbacks} on serde's path");
+        let first = failures
+            .first()
+            .map(|f| f.chars().take(4000).collect::<String>());
+        let differ = failures.len();
+        assert!(
+            differ == 0 && fallbacks == 0 && count >= built,
+            "direct != from_value on {differ} of {count} trees, {fallbacks} fell back: {first:?}"
+        );
+    }
+
+    /// t3 on edge tables: whether the direct reading is used (`true`) or serde's (an error, or a
+    /// shape left to serde), and in both cases `raw_node` returns exactly what serde returns.
+    #[test]
+    fn b0629_direct_reading_equals_from_value_on_edge_tables() {
+        let lua = Lua::new();
+        lua.globals()
+            .set("arrayMarker", lua.array_metatable())
+            .unwrap();
+        let node = |props: &str| {
+            format!(
+                "return {{kind='box', props={props}, children=setmetatable({{}}, arrayMarker), \
+                 source={{file='f.luau', line=3}}}}"
+            )
+        };
+        let nest = |n: usize| format!("{}{{}}{}", "{x=".repeat(n), "}".repeat(n));
+        let chain = |levels: usize| {
+            format!(
+                "local n = {{kind='text', props={{text='leaf'}}, children={{}}, \
+                 source={{file='f', line=0}}}}\nfor i = 1, {levels} do n = {{kind='box', \
+                 props={{}}, children=setmetatable({{n}}, arrayMarker), source={{file='f', \
+                 line=i}}}} end\nreturn n"
+            )
+        };
+        let bare = "kind='box', props={}, children={}";
+        let cases = [
+            (
+                "plain",
+                node("{id='a', width=10, opacity=0.5, text='hi', on=true}"),
+                true,
+            ),
+            ("empty props", node("{}"), true),
+            (
+                "empty table and array marker",
+                node("{a={}, b=setmetatable({}, arrayMarker)}"),
+                true,
+            ),
+            (
+                "plain empty children",
+                format!("return {{{bare}, source={{file='f', line=1}}}}"),
+                true,
+            ),
+            (
+                "integers and floats",
+                node("{a=1, b=1.5, c=-0.0, d=2^53, e=2^63, f=-7}"),
+                true,
+            ),
+            (
+                "nan and inf",
+                node("{a=0/0, b=math.huge, c=-math.huge}"),
+                true,
+            ),
+            ("mixed array and map", node("{a={1, 2, x=3}}"), true),
+            ("integer-keyed array", node("{a={[1]='x', [2]='y'}}"), true),
+            (
+                "shared table",
+                format!("local c = {{r=1}}\n{}", node("{a=c, b=c}")),
+                true,
+            ),
+            (
+                "scope",
+                format!("return {{{bare}, source={{file='f', line=2}}, scope='s.'}}"),
+                true,
+            ),
+            (
+                "nested to the limit",
+                node(&format!("{{a={}}}", nest(125))),
+                true,
+            ),
+            (
+                "nested past the limit",
+                node(&format!("{{a={}}}", nest(126))),
+                false,
+            ),
+            ("children nested to the limit", chain(63), true),
+            ("children nested past the limit", chain(64), false),
+            (
+                "unknown field",
+                format!("return {{{bare}, source={{file='f', line=1}}, extra=1}}"),
+                false,
+            ),
+            ("missing field", format!("return {{{bare}}}"), false),
+            ("integer key", node("{a={[2]=5, y=1}}"), false),
+            ("float key", node("{a={[1.5]='x'}}"), false),
+            ("nil hole", node("{a={1, nil, 3}}"), false),
+            ("non-UTF-8 text", node("{text='\\xff'}"), false),
+            ("function", node("{f=print}"), false),
+            (
+                "recursive props",
+                format!("local p = {{}}\np.me = p\n{}", node("p")),
+                false,
+            ),
+            ("unknown kind", node("{}").replace("'box'", "'nope'"), false),
+            (
+                "source with another key",
+                format!("return {{{bare}, source={{file='f', line=1, column=2}}}}"),
+                false,
+            ),
+            (
+                "negative line",
+                format!("return {{{bare}, source={{file='f', line=-1}}}}"),
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, source, fast) in &cases {
+            let value: mlua::Value = lua.load(source.as_str()).eval().unwrap();
+            let direct = direct::node(&lua, &value, 0);
+            let used = direct::agrees(&lua, &value, direct.as_ref());
+            let text = |raw: RawNode| format!("{raw:?}");
+            let serde = lua.from_value::<RawNode>(value.clone());
+            let serde = serde.map(text).map_err(|e| e.to_string());
+            let read = raw_node(&lua, value).map(text).map_err(|e| e.to_string());
+            if used != Ok(*fast) || read != serde {
+                failures.push(format!(
+                    "{name}: direct {used:?} (want {fast}), {read:?} vs {serde:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "direct != from_value: {failures:#?}");
+        let unknown = cases.iter().find(|case| case.0 == "unknown field").unwrap();
+        let unknown = lua.load(unknown.1.as_str()).eval::<mlua::Value>().unwrap();
+        let error = raw_node(&lua, unknown).err().map(|e| e.to_string());
+        let expected = "unknown field `extra`, expected one of `kind`, `props`, `children`, \
+                        `source`, `scope`";
+        assert!(
+            error.is_some_and(|e| e.contains(expected)),
+            "deny_unknown_fields text"
+        );
     }
 
     /// t1: every node of the corpus is the same view whether `from_raw` reads its properties by
