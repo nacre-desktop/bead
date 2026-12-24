@@ -734,8 +734,9 @@ return function(ui, tokens)
         end
         local height=p.height or 56
         local desc=ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",font_size=tx.caption*4/3,height=lines_height(n),color="onSurfaceVariant"}
-        -- A row with neither label nor description has no labels column (and no gap before its first control).
-        local bare=(p.label or "")=="" and (p.description or "")==""
+        -- A row with no label and no description beside it (none, or under the controls, B0627b) has no labels column
+        -- (and no gap before its first control).
+        local bare=(p.label or "")=="" and ((p.description or "")=="" or under)
         local labels=not bare and ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
             ui.Text{id="label",text=ellipsize(p.label,tx.body*4/3,room),font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
             not under and desc or nil} or nil
@@ -746,6 +747,8 @@ return function(ui, tokens)
         for k,v in out do
             if type(k)=="number" then row[k+1]=v elseif not under then row[k]=v end
         end
+        -- Its controls stay at the end, where the grown labels column put them (B0627b).
+        if bare and row.justify==nil then row.justify="end" end
         if not under then return ui.Row(row) end
         local col={}
         for k,v in out do if type(k)~="number" then col[k]=v end end

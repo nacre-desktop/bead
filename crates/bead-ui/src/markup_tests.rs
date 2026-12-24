@@ -6891,40 +6891,74 @@ fn form_row_label_is_unchanged_when_it_fits_or_the_room_is_unknown() {
     assert_eq!(text("Chrome, ").0, long);
 }
 
-/// B0627: a FormRow with no label and no description has no labels column, so its first control starts at the row's
-/// inner left (8) and not one gap (12) after it; with a label the row lays out as before (label at 8, a 40 px control
-/// at the right end, 400-8-40 = 352, the next row at 56).
+/// B0627, B0627b: a FormRow with no label and no description has no labels column, and its controls stay at the end,
+/// where the column put them: a 40 px control at 400-8-40 = 352, a SelectRow's 256 px field at 136 (its value 12 px
+/// in). A control as wide as the inner row (384) starts at the inner left (8), not one gap (12) after it. With a label
+/// the row lays out as before (label at 8, its control at 352, the next row at 56).
 #[test]
-fn form_row_without_label_or_description_starts_its_control_at_the_inner_left() {
+fn bare_form_row_keeps_its_controls_at_the_end_and_a_full_width_one_at_the_inner_left() {
     let rect = form_rects(
         r#"kit.FormRow{id="a",width=400,label="",ui.Text{id="c",text="CTRLA",width=40,height=20}},
  kit.FormRow{id="b",width=400,label="Name",ui.Text{id="c",text="CTRLB",width=40,height=20}},
+ kit.FormRow{id="f",width=400,label="",ui.Text{id="c",text="CTRLF",width=384,height=20}},
  kit.SelectRow{id="s",row_width=400,label="",text="One",on_toggle=ui.action("select","s"),on_change="select",options={{id="a",label="One"}}}"#,
     );
-    assert!(
-        (rect("CTRLA").0 - 8.).abs() < 0.01,
-        "bare {:?}",
-        rect("CTRLA")
-    );
-    assert!(
-        (rect("One").0 - 12. - 8.).abs() < 1.,
-        "select field {:?}",
-        rect("One")
-    );
-    assert!(
-        (rect("Name").0 - 8.).abs() < 0.01,
-        "label {:?}",
-        rect("Name")
-    );
-    assert!(
-        (rect("CTRLB").0 - 352.).abs() < 0.01,
-        "control {:?}",
-        rect("CTRLB")
-    );
-    assert!(
-        (rect("CTRLB").1 - rect("CTRLA").1 - 56.).abs() < 0.01,
-        "row 56"
-    );
+    let mut wrong = Vec::new();
+    let expected = [
+        ("CTRLA", 352.),
+        ("CTRLF", 8.),
+        ("One", 148.),
+        ("Name", 8.),
+        ("CTRLB", 352.),
+    ];
+    for (name, x) in expected {
+        if (rect(name).0 - x).abs() > 0.01 {
+            wrong.push(format!("{name} at {}, not {x}", rect(name).0));
+        }
+    }
+    if (rect("CTRLB").1 - rect("CTRLA").1 - 56.).abs() > 0.01 {
+        wrong.push(format!("row {}", rect("CTRLB").1 - rect("CTRLA").1));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// B0627b: a ChoiceRow with no label or description puts its buttons where one labelled "X" does, right-aligned at
+/// the inner right edge (400 - 8 = 392), as before B0627.
+#[test]
+fn bare_choice_row_puts_its_buttons_where_a_labelled_one_does() {
+    let f = fixture();
+    write_palette(&f);
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui");local kit=require("bead.kit")
+local options={{id="a",label="Undo"},{id="b",label="Redo"}}
+return ui.Column{id="page",width=400,height=200,gap=0,
+ kit.ChoiceRow{id="bare",width=400,label="",description="",on_change="select",options=options},
+ kit.ChoiceRow{id="named",width=400,label="X",description="",on_change="select",options=options}}"#,
+    )
+    .unwrap();
+    let s = session(&f);
+    let rect = |id: &str| {
+        let node = s.current_nodes.iter().find(|node| node.id.ends_with(id));
+        match node.map(|node| &node.draw) {
+            Some(Primitive::Rounded { rect, .. }) => *rect,
+            _ => panic!("no button {id}"),
+        }
+    };
+    let mut wrong = Vec::new();
+    for button in ["option-1", "option-2"] {
+        let bare = rect(&format!("bare.options.{button}")).x;
+        let named = rect(&format!("named.options.{button}")).x;
+        if (bare - named).abs() > 0.01 {
+            wrong.push(format!("bare {button} at {bare}, labelled at {named}"));
+        }
+    }
+    let last = rect("named.options.option-2");
+    let end = last.x + last.w;
+    if (end - 392.).abs() > 0.01 {
+        wrong.push(format!("the labelled row's buttons end at {end}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// B0627: chips wrap by width as well as by count. Chips of 62/72/82/92 px (326 px with gaps) at ChipsRow width 310
