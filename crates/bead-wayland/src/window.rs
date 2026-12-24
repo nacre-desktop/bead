@@ -87,12 +87,10 @@ pub(super) struct Win {
     buffers: Vec<Buffer>,
     damage: crate::buffer_damage::BufferDamage,
     geometry: (i32, i32),
-    size: (u32, u32),
+    layout: Layout,
     preferred_size: (u32, u32),
-    scale120: u32,
     fractional: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
-    configured: bool,
     pressed: bool,
     cursor_serial: u32,
     last_draw: Option<Instant>,
@@ -111,7 +109,7 @@ impl Win {
         self.window.wl_surface()
     }
     pub(super) fn viewport_size(&self) -> (u32, u32) {
-        self.size
+        self.layout.size
     }
     pub(super) fn source(&self) -> &dyn SceneSource {
         &*self.source
@@ -131,6 +129,72 @@ impl Drop for Win {
         if let Some(v) = self.viewport.take() {
             v.destroy();
         }
+    }
+}
+
+/// B0631: what a window lays out at. Its scale and configure handlers only mark a relayout due;
+/// the first mark queues one idle, which calloop runs after every event source of the dispatch.
+/// So a preferred scale and a configure read together (sway sends both on a scale step) post one
+/// Relayout at the latest size and scale, and a lone one still posts in the same loop turn. Before,
+/// each posted its own, and the first was drawn in full at the old size.
+struct Layout {
+    size: (u32, u32),
+    scale120: u32,
+    configured: bool,
+    due: bool,
+}
+/// B0631: the window's host as its [`Layout`] sees it: the App, or a test host with no compositor.
+trait LayoutHost: Sized + 'static {
+    fn window_layout(&mut self) -> Option<&mut Layout>;
+    fn window_relayout(&mut self);
+    fn idle_handle(&self) -> &LoopHandle<'static, Self>;
+}
+impl LayoutHost for App {
+    fn window_layout(&mut self) -> Option<&mut Layout> {
+        self.window.as_mut().map(|win| &mut win.layout)
+    }
+    fn window_relayout(&mut self) {
+        self.window_ui(UiEvent::Relayout);
+    }
+    fn idle_handle(&self) -> &LoopHandle<'static, Self> {
+        &self.loop_handle
+    }
+}
+impl Layout {
+    /// A new scale (preferred or integer) marks the relayout due. True when it changed.
+    fn scale<H: LayoutHost>(host: &mut H, scale120: u32) -> bool {
+        let Some(layout) = host.window_layout() else {
+            return false;
+        };
+        let changed = std::mem::replace(&mut layout.scale120, scale120) != scale120;
+        if changed && !std::mem::replace(&mut layout.due, true) {
+            Self::queue(host);
+        }
+        changed
+    }
+    /// A new configured size, or the first configure, marks the relayout due. True then.
+    fn configure<H: LayoutHost>(host: &mut H, size: (u32, u32)) -> bool {
+        let Some(layout) = host.window_layout() else {
+            return false;
+        };
+        let first = !std::mem::replace(&mut layout.configured, true);
+        let changed = std::mem::replace(&mut layout.size, size) != size || first;
+        if changed && !std::mem::replace(&mut layout.due, true) {
+            Self::queue(host);
+        }
+        changed
+    }
+    /// The first mark's idle: it posts the relayout still due once the dispatch is handled.
+    fn queue<H: LayoutHost>(host: &mut H) {
+        let post = |host: &mut H| {
+            let Some(layout) = host.window_layout() else {
+                return;
+            };
+            if std::mem::take(&mut layout.due) {
+                host.window_relayout();
+            }
+        };
+        host.idle_handle().insert_idle(post);
     }
 }
 
@@ -218,7 +282,7 @@ impl WindowHandler for App {
             self.in_slot(id, |app| app.native_window_configure(window, configure));
             return;
         }
-        let Some(win) = self.window.as_mut().filter(|w| &w.window == window) else {
+        let Some(win) = self.window.as_ref().filter(|w| &w.window == window) else {
             return;
         };
         let spec = self.options.window.as_ref();
@@ -230,18 +294,18 @@ impl WindowHandler for App {
             fallback,
             min,
         );
-        let changed = win.size != (width, height) || !win.configured;
-        win.size = (width, height);
-        win.configured = true;
-        if changed {
-            if let Some(on_resize) = spec.and_then(|spec| spec.on_resize.as_ref()) {
-                on_resize((width, height));
-            }
+        if !Layout::configure(self, (width, height)) {
+            return;
+        }
+        let spec = self.options.window.as_ref();
+        if let Some(on_resize) = spec.and_then(|spec| spec.on_resize.as_ref()) {
+            on_resize((width, height));
+        }
+        if let Some(win) = self.window.as_mut() {
             if let Some(v) = &win.viewport {
                 v.set_destination(width as i32, height as i32);
             }
             win.source.viewport(width, height);
-            self.window_ui(UiEvent::Relayout);
         }
     }
 }
@@ -351,7 +415,7 @@ impl App {
             let reply = bead_services::ipc::Reply::ok(
                 call.id,
                 serde_json::json!({
-                    "size": self.window.as_ref().map(|w| w.size),
+                    "size": self.window.as_ref().map(|w| w.layout.size),
                     "drawn": self.window.as_ref().map(|w| w.drawn),
                     "first_frame_texts": self.window.as_ref().map(|w| &w.first_frame_texts),
                     "regions": self.window.as_ref().map(|w| w.source.input_regions().into_iter().map(|r|
@@ -492,12 +556,15 @@ impl App {
             buffers: Vec::new(),
             damage: Default::default(),
             geometry: (0, 0),
-            size,
+            layout: Layout {
+                size,
+                scale120: 120,
+                configured: false,
+                due: false,
+            },
             preferred_size: size,
-            scale120: 120,
             fractional,
             viewport,
-            configured: false,
             pressed: false,
             cursor_serial: 0,
             last_draw: None,
@@ -634,16 +701,14 @@ impl App {
         println!("WINDOW_CLOSED resident=0");
     }
     pub(super) fn window_scale(&mut self, scale120: u32) {
-        if let Some(win) = self.window.as_mut()
-            && win.scale120 != scale120
+        if Layout::scale(self, scale120)
+            && let Some(win) = self.window.as_mut()
         {
-            win.scale120 = scale120;
             win.damage.reset(
                 win.geometry.0.max(0) as u32,
                 win.geometry.1.max(0) as u32,
                 win.buffers.len(),
             );
-            self.window_ui(UiEvent::Relayout);
         }
     }
     /// Service wakeups and input for the window; the product source stages them.
@@ -661,8 +726,8 @@ impl App {
         let Some(win) = self.window.as_mut() else {
             return;
         };
-        win.source.scales(vec![win.scale120 as f32 / 120.]);
-        let scale = win.scale120 as f32 / 120.;
+        win.source.scales(vec![win.layout.scale120 as f32 / 120.]);
+        let scale = win.layout.scale120 as f32 / 120.;
         let staged = win.source.stage_shared(event).and_then(|scene| {
             if let Some(scene) = &scene {
                 win.renderer.prepare(scene, scale)?;
@@ -715,7 +780,7 @@ impl App {
         let Some(win) = self.window.as_mut() else {
             return;
         };
-        if !win.configured {
+        if !win.layout.configured {
             return;
         }
         if !self.scrolls.in_frame
@@ -758,9 +823,10 @@ impl App {
         let frame_started = Instant::now();
         let (format, shm_format) = self.shm_format();
         let win = self.window.as_mut().ok_or("window closed")?;
-        let scale = win.scale120 as f32 / 120.;
-        let (w, h, stride, size) = buffer_dimensions(win.size.0, win.size.1, win.scale120)?;
-        place(&mut win.scene, win.size);
+        let (logical, scale120) = (win.layout.size, win.layout.scale120);
+        let scale = scale120 as f32 / 120.;
+        let (w, h, stride, size) = buffer_dimensions(logical.0, logical.1, scale120)?;
+        place(&mut win.scene, logical);
         let scene = &*win.scene;
         if win.geometry != (w, h) || win.buffers.is_empty() {
             win.buffers.clear();
@@ -839,7 +905,7 @@ impl App {
         if win.viewport.is_some() {
             surface.set_buffer_scale(1);
         } else {
-            surface.set_buffer_scale((win.scale120 / 120).max(1) as i32);
+            surface.set_buffer_scale((scale120 / 120).max(1) as i32);
         }
         for d in &win.damage.surface {
             surface.damage_buffer(d.x as i32, d.y as i32, d.w as i32, d.h as i32);
@@ -959,7 +1025,7 @@ impl App {
         {
             eprintln!(
                 "WINDOW_INPUT epoch={} kind={:?} x={} y={} size={}x{}",
-                win.epoch, event.kind, x, y, win.size.0, win.size.1
+                win.epoch, event.kind, x, y, win.layout.size.0, win.layout.size.1
             );
         }
         let pressed = win.pressed;
@@ -1067,6 +1133,149 @@ mod configured_size_tests {
             configured_size((None, n(740)), Some((900, 740)), (1100, 800), (950, 800)),
             (950, 740)
         );
+    }
+}
+
+/// B0631: a window's scale and configure events on a calloop loop, with no compositor.
+#[cfg(test)]
+mod relayout_tests {
+    use super::{Layout, LayoutHost, configured_size};
+    use calloop::{EventLoop, LoopHandle, channel};
+    use std::{num::NonZeroU32, time::Duration};
+
+    const PREFERRED: (u32, u32) = (440, 300);
+    /// A posted Relayout: the size and scale it lays out at, and whether the window was configured
+    /// (only a configured window draws, so its first such Relayout is its first frame).
+    type Posted = ((u32, u32), u32, bool);
+
+    struct Host {
+        layout: Option<Layout>,
+        handle: LoopHandle<'static, Host>,
+        posted: Vec<Posted>,
+    }
+    impl LayoutHost for Host {
+        fn window_layout(&mut self) -> Option<&mut Layout> {
+            self.layout.as_mut()
+        }
+        fn window_relayout(&mut self) {
+            let layout = self.layout.as_ref().unwrap();
+            let posted = (layout.size, layout.scale120, layout.configured);
+            self.posted.push(posted);
+        }
+        fn idle_handle(&self) -> &LoopHandle<'static, Self> {
+            &self.handle
+        }
+    }
+    /// A preferred_scale, an xdg_toplevel configure (0: the client's choice) or a close.
+    enum Wl {
+        Scale(u32),
+        Configure(u32, u32),
+        Close,
+    }
+    /// A window just opened (its Reload staged), on a loop whose one source stands for the Wayland
+    /// socket: the events given to one `dispatch` are read together, as in one socket read.
+    struct Rig {
+        event_loop: EventLoop<'static, Host>,
+        host: Host,
+        socket: channel::Sender<Wl>,
+    }
+    impl Rig {
+        fn new() -> Self {
+            let event_loop = EventLoop::<Host>::try_new().unwrap();
+            let (socket, events) = channel::channel();
+            let handle = event_loop.handle();
+            let read = handle.insert_source(events, |event, _, host| match event {
+                channel::Event::Msg(Wl::Scale(scale120)) => {
+                    Layout::scale(host, scale120);
+                }
+                channel::Event::Msg(Wl::Configure(w, h)) => {
+                    let size = (NonZeroU32::new(w), NonZeroU32::new(h));
+                    Layout::configure(host, configured_size(size, None, PREFERRED, (1, 1)));
+                }
+                channel::Event::Msg(Wl::Close) => host.layout = None,
+                channel::Event::Closed => {}
+            });
+            read.unwrap();
+            let layout = Layout {
+                size: PREFERRED,
+                scale120: 120,
+                configured: false,
+                due: false,
+            };
+            let host = Host {
+                layout: Some(layout),
+                handle,
+                posted: Vec::new(),
+            };
+            Self {
+                event_loop,
+                host,
+                socket,
+            }
+        }
+        /// One loop turn that reads `events`: the Relayouts it posted.
+        fn dispatch<const N: usize>(&mut self, events: [Wl; N]) -> Vec<Posted> {
+            for event in events {
+                self.socket.send(event).unwrap();
+            }
+            let host = &mut self.host;
+            self.event_loop.dispatch(Duration::ZERO, host).unwrap();
+            std::mem::take(&mut self.host.posted)
+        }
+    }
+
+    /// (t1) Sway's scale step sends preferred_scale and configure in one read: one Relayout, in
+    /// that loop turn, at the new size and scale. Before, the first one laid out at the old size.
+    #[test]
+    fn b0631_a_scale_and_a_configure_read_together_post_one_relayout_at_the_new_size_and_scale() {
+        let mut rig = Rig::new();
+        rig.dispatch([Wl::Scale(180), Wl::Configure(1916, 1173)]);
+        let step = rig.dispatch([Wl::Scale(240), Wl::Configure(1436, 873)]);
+        assert_eq!(step, [((1436, 873), 240, true)], "the new size and scale");
+        let back = rig.dispatch([Wl::Configure(1916, 1173), Wl::Scale(180)]);
+        assert_eq!(back, [((1916, 1173), 180, true)], "in either order");
+        assert!(rig.dispatch([]).is_empty(), "and none in the next turn");
+    }
+
+    /// (t2) A lone scale change posts one Relayout in its loop turn; the same scale again none.
+    #[test]
+    fn b0631_a_lone_scale_change_posts_one_relayout_in_its_loop_turn() {
+        let mut rig = Rig::new();
+        rig.dispatch([Wl::Configure(1916, 1173)]);
+        let scaled = rig.dispatch([Wl::Scale(240)]);
+        assert_eq!(scaled, [((1916, 1173), 240, true)], "relayouts once");
+        assert!(rig.dispatch([Wl::Scale(240)]).is_empty(), "unchanged: none");
+    }
+
+    /// (t3) A lone configure posts one Relayout in its loop turn; the same size again none, one
+    /// with no size lays out at the preferred size, and a window closed in that turn gets none.
+    #[test]
+    fn b0631_a_lone_configure_posts_one_relayout_in_its_loop_turn() {
+        let mut rig = Rig::new();
+        rig.dispatch([Wl::Scale(180), Wl::Configure(1916, 1173)]);
+        let resized = rig.dispatch([Wl::Configure(1436, 873)]);
+        assert_eq!(resized, [((1436, 873), 180, true)], "relayouts once");
+        let same = rig.dispatch([Wl::Configure(1436, 873)]);
+        assert!(same.is_empty(), "the same size: none");
+        let free = rig.dispatch([Wl::Configure(0, 0)]);
+        assert_eq!(free, [(PREFERRED, 180, true)], "no size: preferred");
+        let closed = rig.dispatch([Wl::Scale(120), Wl::Close]);
+        assert!(closed.is_empty(), "a closed window: none");
+    }
+
+    /// (t4) Startup: a preferred scale read with the first configure gives one layout, made once
+    /// configured, so one first frame. Sway's (a lone first configure, then the scale with the
+    /// output's size) gives one per read.
+    #[test]
+    fn b0631_a_first_configure_with_a_preferred_scale_gives_one_layout_and_one_first_frame() {
+        let mut rig = Rig::new();
+        let first = rig.dispatch([Wl::Scale(180), Wl::Configure(0, 0)]);
+        assert_eq!(first, [(PREFERRED, 180, true)], "one first frame");
+        let mut sway = Rig::new();
+        let lone = sway.dispatch([Wl::Configure(0, 0)]);
+        assert_eq!(lone, [(PREFERRED, 120, true)]);
+        let mapped = sway.dispatch([Wl::Scale(180), Wl::Configure(1916, 1173)]);
+        assert_eq!(mapped, [((1916, 1173), 180, true)], "then at its scale");
     }
 }
 
