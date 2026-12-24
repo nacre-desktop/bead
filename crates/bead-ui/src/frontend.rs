@@ -125,7 +125,7 @@ fn compiled_prelude(
         .compile(bead_kit::source())
         .map_err(|e| diagnostic(entry, e))?;
     let install = compiler
-        .compile(INSTALL)
+        .compile(allowed_chunk() + INSTALL)
         .map_err(|e| diagnostic(entry, e))?;
     let host = compiler
         .compile(include_str!("../assets/host.luau"))
@@ -148,6 +148,16 @@ fn compiled_prelude(
     Ok(prelude)
 }
 
+/// B0629: INSTALL's first line builds the constructors' `allowed` table from
+/// [`crate::layout::PROPERTIES`] in the compiled chunk, one table constructor instead of a Rust
+/// call per name; the line numbers after it stay the same.
+fn allowed_chunk() -> String {
+    let mut chunk = String::from("local allowed = {");
+    for name in crate::layout::PROPERTIES {
+        chunk += &format!("[{name:?}]=true,");
+    }
+    chunk + "}"
+}
 /// `ui.track`'s keys and values as (key, value) pairs; `Err` carries the Luau error message.
 fn track_points(
     keys: &mlua::Value,
@@ -221,7 +231,7 @@ const BRIDGED: [&str; 12] = [
     "require",
 ];
 const INSTALL: &str = r#"
-return function(ui, constructors, allowed, arrayMarker)
+return function(ui, constructors, arrayMarker)
     -- Nodes built so far; a module that builds nodes while loading is re-run per build.
     local built = 0
     ui.__built = function() return built end
@@ -997,8 +1007,6 @@ impl Vm {
         for (name, kind) in Widget::constructors() {
             constructors.set(name, lua.to_value(&kind)?)?;
         }
-        let allowed =
-            lua.create_table_from(crate::layout::PROPERTIES.iter().map(|name| (*name, true)))?;
         let animations = frontend.animations.clone();
         let calls = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let animated = calls.clone();
@@ -1131,7 +1139,7 @@ impl Vm {
             .load(frontend.prelude.install.as_slice())
             .set_name("@bead.ui")
             .eval()?;
-        install.call::<()>((sdk.clone(), constructors, allowed, lua.array_metatable()))?;
+        install.call::<()>((sdk.clone(), constructors, lua.array_metatable()))?;
         let host_factory: Function = lua
             .load(frontend.prelude.host.as_slice())
             .set_name("@bead.host")
@@ -2483,7 +2491,43 @@ return ui.Box{id="root",text=tostring(ui.resolve_for_check(ui.bind("n")))}"#
 #[cfg(test)]
 mod b0629_tests {
     use super::*;
-    use crate::layout::{REFERENCE, ViewSpec, b0629_tests::dump};
+    use crate::layout::{PROPERTIES, REFERENCE, ViewSpec, b0629_tests::dump};
+
+    /// The compiled `allowed` table holds exactly the properties, and the installed constructors
+    /// take every one of them and still reject an unknown name.
+    #[test]
+    fn b0629_allowed_chunk_holds_exactly_the_properties() {
+        let lua = Lua::new();
+        let chunk = allowed_chunk() + "\nreturn allowed";
+        let allowed: Table = lua.load(chunk).eval().unwrap();
+        let mut names: Vec<String> = allowed
+            .pairs::<String, bool>()
+            .map(|pair| pair.map(|(name, on)| if on { name } else { String::new() }))
+            .collect::<mlua::Result<_>>()
+            .unwrap();
+        names.sort();
+        let mut expected: Vec<String> = PROPERTIES.iter().map(|name| name.to_string()).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        let list: Vec<String> = PROPERTIES.iter().map(|name| format!("{name:?}")).collect();
+        let entry = PathBuf::from("ui/main.luau");
+        let mut sources = Sources::new();
+        let script = format!(
+            r#"local ui=require("bead.ui")
+for _, name in {{{}}} do
+    local ok, message = pcall(ui.Box, {{[name] = 0}})
+    if not ok then error("rejected " .. name .. ": " .. tostring(message)) end
+end
+local ok, message = pcall(ui.Box, {{bogus = 0}})
+assert(not ok and string.find(message, "unknown Box property bogus", 1, true), "bogus passed")
+return ui.Box{{id="root"}}"#,
+            list.join(",")
+        );
+        sources.insert(entry.clone(), script.into_bytes());
+        let frontend = LuauFrontEnd::new(&entry, &sources).unwrap();
+        let raw = frontend.build(&entry, &|_| Ok(Value::Number(0.)));
+        assert!(raw.is_ok(), "{:?}", raw.err());
+    }
 
     /// B0614's generated kit page: `n` cards, each a title and a switch.
     fn page(n: usize) -> String {
