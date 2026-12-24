@@ -171,20 +171,22 @@ impl Raster {
             })
     }
 }
-/// B0622: the texel drawn at `(x, y)` of a `w` x `h` draw of `pixels`, through `stretch_index`
-/// when it is stretched (`Raster::stretch`), as paint gathers it and `nine_copies` copies it.
-fn drawn_texel(
+/// B0622: the texel at `(x, y)` of a `w` x `h` draw of `pixels`, through per-axis `stretch_index`
+/// maps when it is stretched (`Raster::stretch`), as paint gathers it and `nine_copies` copies it.
+fn drawn_texels(
     pixels: &Pixmap,
     stretch: Option<u32>,
-    (x, y): (u32, u32),
     (w, h): (u32, u32),
-) -> [u8; 4] {
-    let (sw, sh) = (pixels.width(), pixels.height());
-    let (x, y) = stretch.map_or((x, y), |cut| {
-        (stretch_index(x, w, sw, cut), stretch_index(y, h, sh, cut))
-    });
-    let i = (y * sw + x) as usize * 4;
-    std::array::from_fn(|c| pixels.data()[i + c])
+) -> impl Fn(u32, u32) -> [u8; 4] + '_ {
+    let map = |n: u32, s: u32| -> Vec<usize> {
+        let at = |i| stretch.map_or(i, |cut| stretch_index(i, n, s, cut)) as usize;
+        (0..n).map(at).collect()
+    };
+    let (xs, ys) = (map(w, pixels.width()), map(h, pixels.height()));
+    move |x, y| {
+        let i = (ys[y as usize] * pixels.width() as usize + xs[x as usize]) * 4;
+        std::array::from_fn(|c| pixels.data()[i + c])
+    }
 }
 /// Worker-prepared image pixels are consumed after upload; the immutable recipe
 /// survives context recreation without retaining a second decoded copy.
@@ -1837,6 +1839,7 @@ impl TreeCache {
                 let mut band = Pixmap::new(w, h).ok_or("edge band allocation")?;
                 let size = crate::dimensions(grown, scale);
                 let (sw, sh) = (i64::from(size.0), i64::from(size.1));
+                let texel = drawn_texels(&whole, stretch.map(|s| s.1), size);
                 for y in 0..h as i64 {
                     for x in 0..w as i64 {
                         let (sx, sy) = if vertical {
@@ -1845,10 +1848,8 @@ impl TreeCache {
                             (x + first - offset, y)
                         };
                         if sx >= 0 && sx < sw && sy >= 0 && sy < sh {
-                            let at = (sx as u32, sy as u32);
-                            let texel = drawn_texel(&whole, stretch.map(|s| s.1), at, size);
                             let o = (y * i64::from(w) + x) as usize * 4;
-                            band.data_mut()[o..o + 4].copy_from_slice(&texel);
+                            band.data_mut()[o..o + 4].copy_from_slice(&texel(sx as u32, sy as u32));
                         }
                     }
                 }
@@ -1894,6 +1895,7 @@ impl TreeCache {
         // Band lines the open-state raster lacks (before its first or past its last line) must be empty:
         // `edge_items` trims them, so a panel at rest or just starting to move still slides the band.
         let (lines, across) = if vertical { (h, w) } else { (w, h) };
+        let texel = drawn_texels(&base.pixels, base.stretch, drawn);
         let matches = (0..lines).all(|i| {
             let line = i64::from(i) + first + shift;
             (0..across).step_by(3).all(|k| {
@@ -1905,7 +1907,6 @@ impl TreeCache {
                     return true;
                 }
                 let line = line as u32;
-                let texel = |x, y| drawn_texel(&base.pixels, base.stretch, (x, y), drawn);
                 let around = if vertical {
                     [-1, 0, 1].map(|d| texel(k, (line as i32 + d) as u32))
                 } else {
@@ -2797,7 +2798,7 @@ impl TreeCache {
             );
             // B0428: a CPU shadow is its template (`crate::shadow_stretch`) that paint stretches
             // like a bake_size image; a pinned (B0156) one is 1:1. B0622: a revealing panel's is
-            // its template too, and its growing edge reads the drawn texels (`drawn_texel`).
+            // its template too, and its growing edge reads the drawn texels (`drawn_texels`).
             let template = match primitive {
                 Primitive::Shadow {
                     rect: r,
