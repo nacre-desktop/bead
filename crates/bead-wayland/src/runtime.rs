@@ -800,6 +800,8 @@ pub fn run_runtime(
     });
     // Drops the watchdog: the teardown below is not timed.
     loop_.handle().remove(watchdog);
+    // B0619: the pearl store's queued saves reach the disk before the process can exit.
+    bead_core::pearl::flush();
     if let Some(error) = conn.backend().last_error() {
         // Nothing can be released through a dead connection, and every request
         // would log the error again: skip teardown and let the service manager

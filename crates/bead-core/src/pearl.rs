@@ -507,8 +507,10 @@ pub fn recover(saved: Option<Rect>, fallback_size: (f64, f64), monitor: &Rect, t
 const MAX_PEARLS: usize = 32;
 impl Layout {
     /// Missing means empty. A file that cannot be understood is preserved beside
-    /// itself and the layout starts empty (never silently overwritten).
+    /// itself and the layout starts empty (never silently overwritten). B0619: queued saves are
+    /// written first.
     pub fn load(path: &Path) -> Self {
+        flush();
         let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
         };
@@ -528,79 +530,112 @@ impl Layout {
             }
         }
     }
-    /// Atomic replace in a private directory. B0590: the write and rename run here (a few ms);
-    /// the fsync runs after them on a background thread, because a save runs on the main loop and
-    /// an fsync there waited behind disk writeback (90-830 ms).
+    /// Atomic replace in a private directory, off the caller's thread. B0619: a save serialises
+    /// here and returns; the store's sync thread creates the directory, writes and renames the
+    /// file and fsyncs it (B0590), because a save runs on the main loop and a stalled disk held
+    /// that loop past its watchdog. [`flush`] waits for the sync thread.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let parent = path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("layout path has no parent"))?;
-        if !parent.exists() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-        }
-        let mut temp = path.as_os_str().to_owned();
-        temp.push(format!(".{}.tmp", std::process::id()));
-        let temp = std::path::PathBuf::from(temp);
         let mut text = serde_json::to_string(self)?;
         text.push('\n');
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.write_all(text.as_bytes())?;
-        }
-        std::fs::rename(&temp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })?;
-        sync_later(path);
+        sync_later(path, text.into_bytes());
         Ok(())
     }
 }
 
-/// Paths saved but not yet fsynced, and whether a sync thread is draining them.
-static SYNCS: std::sync::Mutex<(bool, Vec<std::path::PathBuf>)> =
-    std::sync::Mutex::new((false, Vec::new()));
-/// B0590: fsync a renamed store and its directory off the caller's thread. One thread drains
-/// the paths; a path saved again while it syncs is queued again, so its last write is synced.
-fn sync_later(path: &Path) {
-    let lock = || {
-        SYNCS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    let mut syncs = lock();
-    if !syncs.1.iter().any(|p| p == path) {
-        syncs.1.push(path.to_owned());
-    }
+/// B0619: block until every save queued so far is written, renamed and fsynced. A runtime calls
+/// it as it exits normally; [`Layout::load`] calls it first, so a load reads the last save.
+pub fn flush() {
+    drop(SYNCED.wait_while(syncs(), |(busy, _)| *busy));
+}
+
+/// Whether a sync thread is draining (until it finds the queue empty), and the saves not yet
+/// written and synced.
+type Queue = (bool, Vec<(std::path::PathBuf, Vec<u8>)>);
+static SYNCS: std::sync::Mutex<Queue> = std::sync::Mutex::new((false, Vec::new()));
+/// Notified when the sync thread goes idle.
+static SYNCED: std::sync::Condvar = std::sync::Condvar::new();
+/// Tests hold it to keep the sync thread from taking a save (also when poisoned).
+#[cfg(test)]
+static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The paths the sync thread wrote, renamed and fsynced, in order.
+#[cfg(test)]
+static WRITTEN: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+fn syncs() -> std::sync::MutexGuard<'static, Queue> {
+    SYNCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// B0590, B0619: one thread writes and fsyncs the saved stores off the caller's thread. A save
+/// replaces a queued one of its path, so the path is written once, with its last bytes; one saved
+/// again while it is written is queued again.
+fn sync_later(path: &Path, bytes: Vec<u8>) {
+    let mut syncs = syncs();
+    syncs.1.retain(|(p, _)| p != path);
+    syncs.1.push((path.to_owned(), bytes));
     if std::mem::replace(&mut syncs.0, true) {
         return;
     }
     drop(syncs);
-    let drain = move || loop {
-        let path = {
-            let mut syncs = lock();
-            let path = syncs.1.pop();
-            syncs.0 = path.is_some();
-            path
-        };
-        let Some(path) = path else { return };
-        let _ = std::fs::File::open(&path).and_then(|f| f.sync_all());
-        let _ = path
-            .parent()
-            .map(|d| std::fs::File::open(d).and_then(|d| d.sync_all()));
-    };
     let thread = std::thread::Builder::new().name("bead-store-sync".into());
     if thread.spawn(drain).is_err() {
-        lock().0 = false;
+        drain(); // written on the caller rather than lost
     }
+}
+fn drain() {
+    loop {
+        #[cfg(test)]
+        let _gate = GATE.lock();
+        let next = {
+            let mut syncs = syncs();
+            let next = syncs.1.pop();
+            syncs.0 = next.is_some();
+            next
+        };
+        let Some((path, bytes)) = next else {
+            SYNCED.notify_all();
+            return;
+        };
+        if let Err(error) = write(&path, &bytes) {
+            // One write(2) that cannot panic: a broken stderr must not stop the drain.
+            crate::profile::eline(format_args!("PEARL_SAVE_ERROR {error}"));
+        }
+    }
+}
+/// The atomic replace: a private directory, a private temporary file named for this process,
+/// the rename, then the file's and its directory's fsync.
+fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("layout path has no parent"))?;
+    if !parent.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = std::path::PathBuf::from(temp);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)?
+        .write_all(bytes)?;
+    std::fs::rename(&temp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })?;
+    std::fs::File::open(path)?.sync_all()?;
+    std::fs::File::open(parent)?.sync_all()?;
+    #[cfg(test)]
+    WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(path.to_owned());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1133,6 +1168,68 @@ mod tests {
         assert_eq!(Layout::load(&b), layout);
     }
 
+    fn writes(path: &Path) -> usize {
+        let written = WRITTEN.lock().unwrap();
+        written.iter().filter(|p| *p == path).count()
+    }
+
+    /// B0619: a save only serialises; the sync thread does every filesystem call.
+    #[test]
+    fn a_save_does_no_io_on_the_caller() {
+        let path = temp("no-io").join("state/pearls.json");
+        let mut layout = Layout::default();
+        layout.extra.insert("n".into(), serde_json::json!(1));
+        let held = GATE.lock();
+        layout.save(&path).unwrap();
+        assert!(!path.exists(), "the save wrote on the caller's thread");
+        drop(held);
+        flush();
+        let text = serde_json::to_string(&layout).unwrap() + "\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// B0619: a save replaces a queued save of its path, which is then written once.
+    #[test]
+    fn the_last_queued_save_of_a_path_is_its_only_write() {
+        let path = temp("last-wins").join("pearls.json");
+        let (mut a, mut b) = (Layout::default(), Layout::default());
+        a.extra.insert("n".into(), serde_json::json!("a"));
+        b.extra.insert("n".into(), serde_json::json!("b"));
+        let held = GATE.lock();
+        a.save(&path).unwrap();
+        b.save(&path).unwrap();
+        drop(held);
+        flush();
+        assert_eq!(writes(&path), 1, "one write for the path");
+        assert_eq!(Layout::load(&path), b);
+    }
+
+    /// B0619: flush returns only once every queued path is renamed and fsynced.
+    #[test]
+    fn flush_waits_for_every_queued_rename_and_fsync() {
+        let dir = temp("flush");
+        let paths: Vec<_> = (0..3)
+            .map(|i| dir.join(format!("{i}/pearls.json")))
+            .collect();
+        let (tx, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = GATE.lock();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        held.recv().unwrap();
+        for path in &paths {
+            Layout::default().save(path).unwrap();
+        }
+        flush();
+        let text = serde_json::to_string(&Layout::default()).unwrap() + "\n";
+        for path in &paths {
+            assert_eq!(writes(path), 1, "flush returned before {path:?} was synced");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        }
+        holder.join().unwrap();
+    }
+
     #[test]
     fn layout_round_trips_privately_and_keeps_unknown_fields() {
         let dir = temp("roundtrip");
@@ -1149,6 +1246,7 @@ mod tests {
             placement: Some(Placement::exact(Rect::new(10., 20., 300., 400.))),
         });
         layout.save(&path).unwrap();
+        flush();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
