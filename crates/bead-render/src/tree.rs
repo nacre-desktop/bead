@@ -737,6 +737,9 @@ thread_local! {
     /// opaque fill; the px skipped.
     static B0610_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static DEAD_PX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// B0615: a test reference paints a translucent band of one colour as before; the px stored.
+    static B0615_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TINT_PX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// B0574: the `(id, scale)` keys `slot_key` made.
     static KEY_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -4474,7 +4477,11 @@ fn paint_items_on(
                     let crop = clear && fill[3] == 255;
                     #[cfg(test)]
                     let crop = crop && !OLD_FILL.get() && B0584_OFF.get() & 1 == 0;
-                    if crop {
+                    // B0615: a translucent one too, where its band holds one colour (below).
+                    let tint = clear && fill[3] < 255;
+                    #[cfg(test)]
+                    let tint = tint && !B0615_OFF.get();
+                    if crop || tint {
                         let i = fill_interior(r, radius, place(x, y), clip, (x, y));
                         let i = Damage {
                             x: i.x + x,
@@ -4504,16 +4511,48 @@ fn paint_items_on(
                                 && lands(p.y, (t.sy, t.ty, u.ty), (rest.y - y, rest.h))
                         });
                         if whole && rest != clip && exact {
+                            let band = |row: u32| ((row * width + i.x) * 4) as usize;
+                            let n = i.w as usize * 4;
+                            // B0615: tiny-skia blends each band px (coverage 255; a 255 mask is
+                            // the identity) from the paint and that px alone, so over one colour
+                            // `d` it stores one colour, its own blend over a 1 × 1 `d`. Each row
+                            // is checked as it is stored; at a px off `d`, the rows stored get `d`
+                            // back and the piece paints as before.
+                            let d = bytes[band(i.y)..].as_chunks::<4>().0[0];
+                            let over = if crop {
+                                *fill
+                            } else {
+                                let mut px = d;
+                                let mut one = PixmapMut::from_bytes(&mut px, 1, 1).ok_or("px")?;
+                                let mut color = Paint::default();
+                                color.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
+                                let unit = tiny_skia::Rect::from_xywh(0., 0., 1., 1.);
+                                let unit = unit.ok_or("unit")?;
+                                one.fill_rect(unit, &color, Transform::identity(), None);
+                                px
+                            };
+                            let mut stored = 0;
                             for row in i.y..i.y + i.h {
-                                let s = ((row * width + i.x) * 4) as usize;
-                                let pixels = &mut bytes[s..s + i.w as usize * 4];
-                                pixels.as_chunks_mut::<4>().0.fill(*fill);
+                                let pixels = bytes[band(row)..][..n].as_chunks_mut::<4>().0;
+                                if !crop && pixels.iter().any(|p| *p != d) {
+                                    break;
+                                }
+                                pixels.fill(over);
+                                stored += 1;
                             }
-                            #[cfg(test)]
-                            DIRECT_FILLS.set(DIRECT_FILLS.get() + (i.w * i.h) as usize);
-                            (clip, x, y, w, h) = (rest, rest.x, rest.y, rest.w, rest.h);
-                            if w == 0 || h == 0 {
-                                continue;
+                            if stored < i.h {
+                                for row in i.y..i.y + stored {
+                                    bytes[band(row)..][..n].as_chunks_mut::<4>().0.fill(d);
+                                }
+                            } else {
+                                #[cfg(test)]
+                                let px = if crop { &DIRECT_FILLS } else { &TINT_PX };
+                                #[cfg(test)]
+                                px.set(px.get() + (i.w * i.h) as usize);
+                                (clip, x, y, w, h) = (rest, rest.x, rest.y, rest.w, rest.h);
+                                if w == 0 || h == 0 {
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -15206,6 +15245,172 @@ mod tests {
         let card = [item(Rect::new(12., 12., 1892., 1112.), 8., tint(10), None)];
         let d = (span(18, 18, 2856, 1686), 0);
         assert_eq!(pair(&card, (0., 0.), (w, h, 1.5), &back, d), (true, 1));
+    }
+    /// B0615: a translucent borderless piece clear of its corners stores its band of one colour as
+    /// tiny-skia's blend over it, with the pixels from before (`B0615_OFF`), through the scratch
+    /// and over budget (limit 1): over a uniform opaque fill, B0608's random back and that fill
+    /// with a 1 px stripe across the damage; radii 0 and 12, alphas 10, 128, 252 and 255, borders
+    /// of 1.5 and 0.5 px, scales 1-1.5, sub-pixel origins; damage around the card, 1 and 3 px off
+    /// its edges, wide and tall interior pieces, a piece reaching a corner. Under a later opaque
+    /// fill (B0610's skipped clear) too. graph-demo's card over its surface paints none unmasked.
+    #[test]
+    fn a_translucent_fill_over_one_colour_stores_its_blend_with_the_pixels_from_before() {
+        fn pair(
+            items: &[Item],
+            at: (f32, f32),
+            (w, h, s): (u32, u32, f32),
+            back: &[u8],
+            (d, limit, zeroed, b0610): (Damage, usize, bool, u8),
+        ) -> (bool, usize, usize, Vec<u8>) {
+            let draw = |off: bool| {
+                let mut bytes = back.to_vec();
+                let target = ShmTarget {
+                    bytes: &mut bytes,
+                    width: w,
+                    height: h,
+                    scale: s,
+                    format: PixelFormat::Rgba,
+                };
+                let mut scratch = RepairScratch {
+                    limit,
+                    ..RepairScratch::default()
+                };
+                B0615_OFF.set(off);
+                B0610_OFF.set(b0610);
+                paint_items_on(items, at, target, d, &mut scratch, &[], zeroed).unwrap();
+                B0615_OFF.set(false);
+                B0610_OFF.set(0);
+                bytes
+            };
+            let before = TINT_PX.get();
+            let old = draw(true);
+            assert_eq!(TINT_PX.get(), before, "the reference stores none");
+            let bare = BARE_FILLS.get();
+            let new = draw(false);
+            let (px, bare) = (TINT_PX.get() - before, BARE_FILLS.get() - bare);
+            (old == new, px, bare, new)
+        }
+        let item = |rect, radius, fill, border| Item {
+            id: String::new(),
+            primitive: Primitive::Rounded {
+                rect,
+                radius,
+                fill,
+                border,
+                radial: None,
+            },
+            clip: None,
+            raster: None,
+            image: None,
+        };
+        let rect = Rect::new(10.4, 8.7, 600.3, 380.6);
+        let tint = |a| [40, 70, 100, a];
+        let under = item(Rect::new(-8., -8., 656., 416.), 0., [30, 60, 90, 255], None);
+        let mut cards = Vec::new();
+        for radius in [0., 12.] {
+            for a in [10, 128, 252, 255] {
+                for border in [None, Some((tint(180), 1.5)), Some((tint(90), 0.5))] {
+                    cards.push((radius, a, border));
+                }
+            }
+        }
+        let span = |x: u32, y: u32, right: u32, bottom: u32| Damage {
+            x,
+            y,
+            w: right - x,
+            h: bottom - y,
+        };
+        let (mut stored, mut dead) = (0, 0);
+        for scale in [1_f32, 1.25, 1.5] {
+            let (w, h) = ((640. * scale) as u32, (400. * scale) as u32);
+            let size = (w, h, scale);
+            let random: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+            for at in [(0., 0.), (0.3333, -0.6667)] {
+                let px = rect.translated(at.0, at.1).pixels(scale, w, h);
+                let (x, y, right, bottom) = (px.x, px.y, px.x + px.w, px.y + px.h);
+                // Around the card (both its edge bands: none stored), 1 px off its right and
+                // bottom, 3 px off its left and top, wide and tall pieces inside, a corner.
+                let damage = [
+                    span(x - 4, y - 4, right + 4, bottom + 4),
+                    span(x - 4, y - 4, right - 1, bottom - 1),
+                    span(x + 3, y + 3, right + 4, bottom + 4),
+                    span(x + 40, y + 30, x + 300, y + 42),
+                    span(x + 40, y + 30, x + 52, y + 300),
+                    span(x - 4, y - 4, x + 100, y + 80),
+                ];
+                for &(radius, a, border) in &cards {
+                    // Under the card: 0 a uniform opaque fill, 1 the random back, 2 that fill
+                    // with a 1 px column of another colour through the damage's middle. A
+                    // border keeps the scratch: over the uniform fill only.
+                    for n in (0..3).filter(|&n| n == 0 || border.is_none()) {
+                        let case = format!("s{scale} r{radius} a{a} {border:?} back {n} {at:?}");
+                        let one = n == 0 && a < 255 && border.is_none();
+                        let mut sum = 0;
+                        for d in damage {
+                            let middle = (d.x + d.w / 2) as f32 / scale - at.0;
+                            let stripe = Rect::new(middle, -8., 1. / scale, 416.);
+                            let stripe = item(stripe, 0., [200, 40, 40, 255], None);
+                            let mut items = match n {
+                                0 => vec![under.clone()],
+                                1 => vec![],
+                                _ => vec![under.clone(), stripe],
+                            };
+                            items.push(item(rect, radius, tint(a), border));
+                            for limit in [0, 1] {
+                                let case = format!("{case} {d:?} limit {limit}");
+                                let run = (d, limit, true, 0);
+                                let (same, px, ..) = pair(&items, at, size, &random, run);
+                                assert!(same, "{case}: not the pixels from before");
+                                assert!(px == 0 || one, "{case}: {px} px stored");
+                                sum += px;
+                            }
+                        }
+                        assert_eq!(sum > 0, one, "{case}: {sum} px stored");
+                        stored += sum;
+                    }
+                }
+                // B0610: under a later opaque fill the clear skips what that fill stores, and the
+                // card's band reads what lies there; the pixels with and without either fix.
+                let cover = item(Rect::new(200.3, 100.6, 250., 180.), 0., tint(255), None);
+                let items = [item(rect, 12., tint(128), None), cover];
+                let flat = [9_u8, 8, 7, 255].repeat((w * h) as usize);
+                for d in damage {
+                    for (back, limit) in [(&random, 0), (&random, 1), (&flat, 0), (&flat, 1)] {
+                        let mut drawn = Vec::new();
+                        for b0610 in [0, 1] {
+                            let case = format!("B0610 {b0610} s{scale} {at:?} {d:?} {limit}");
+                            let before = DEAD_PX.get();
+                            let run = (d, limit, false, b0610);
+                            let (same, px, _, new) = pair(&items, at, size, back, run);
+                            assert!(same, "{case}: not the pixels from before");
+                            (stored, dead) = (stored + px, dead + DEAD_PX.get() - before);
+                            drawn.push(new);
+                        }
+                        let case = format!("s{scale} {at:?} {d:?} limit {limit}");
+                        assert!(drawn[0] == drawn[1], "{case}: not the pixels without B0610");
+                    }
+                }
+            }
+        }
+        assert!(stored > 0 && dead > 0, "stored {stored}, skipped {dead}");
+        // graph-demo's card over its surface: the middle piece (pan) and a hover's wide piece
+        // store their band; over budget, no piece paints unmasked.
+        let (w, h) = (2880, 1800);
+        let back: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let surface = item(Rect::new(0., 0., 1920., 1200.), 0., [24, 26, 32, 255], None);
+        let items = [
+            surface,
+            item(Rect::new(12., 12., 1892., 1112.), 8., tint(10), None),
+        ];
+        for d in [span(18, 18, 2856, 1686), span(300, 600, 1500, 640)] {
+            for limit in [0, 1] {
+                let run = (d, limit, true, 0);
+                let (same, px, bare, _) = pair(&items, (0., 0.), (w, h, 1.5), &back, run);
+                let case = format!("graph-demo {d:?} limit {limit}");
+                assert!(same && px > 0, "{case}: {same}, {px} px stored");
+                assert_eq!(bare, 0, "{case}: painted unmasked");
+            }
+        }
     }
     /// B0584: a borderless opaque body's piece clear of its corners (a side strip, an end band)
     /// stores its 255 band directly and sends tiny-skia only the edge band beside it, at either
