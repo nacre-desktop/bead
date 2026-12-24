@@ -6513,6 +6513,12 @@ return ui.Column{{id="page",width=400,height=400,gap=0,
 /// B0591b: lays out `rows` (kit rows and marker Texts) with a calibrated two-word description `d`, each word
 /// 170 px wide at the caption size, 40/3 px (about 345 px with the space; the pitch assumes a 10 px caption token); returns a text's `(x, y, w, h)` by its first letters.
 fn form_rects(rows: &str) -> impl Fn(&str) -> (f32, f32, f32, f32) {
+    let texts = form_texts(rows);
+    move |name: &str| texts(name).1
+}
+
+/// `form_rects`, with the drawn text too: `(text, (x, y, w, h))`.
+fn form_texts(rows: &str) -> impl Fn(&str) -> (String, (f32, f32, f32, f32)) + use<> {
     let f = fixture();
     write_palette(&f);
     fs::write(
@@ -6533,7 +6539,7 @@ return ui.Column{{id="page",width=400,height=600,gap=0,{rows}}}"#
             .iter()
             .find_map(|p| match p {
                 Primitive::Text { text, rect, .. } if text.starts_with(name) => {
-                    Some((rect.x, rect.y, rect.w, rect.h))
+                    Some((text.clone(), (rect.x, rect.y, rect.w, rect.h)))
                 }
                 _ => None,
             })
@@ -6739,4 +6745,36 @@ return ui.Column{id="root",width=40,height=100,kit.FormRow{id="tiny",width=10,la
     )
     .unwrap();
     session(&f);
+}
+
+/// B0617: a label wider than the labels column (400-16-222-12 = 150 px) ends in "…" on one line, the row keeps
+/// its 56 px (the marker below it sits at 56), and the shortened text fits the 0.98 margin.
+#[test]
+fn form_row_label_ends_in_an_ellipsis_when_it_does_not_fit() {
+    let text = form_texts(
+        r#"(function()
+ local fs=kit.tokens.text.body*4/3;local l="Chrome, Brave & Chromium Browser"
+ assert(ui.text_width(l,ui.default_font_family,fs)>150,"wide")
+ local r=kit.FormRow{id="r",width=400,label=l,ui.Box{id="c",width=222,height=24}}
+ local t=r.children[1].children[1].props.text
+ return r,ui.Text{id="m",text="fit:"..tostring(ui.text_width(t,ui.default_font_family,fs)<=0.98*150),width=60,height=20} end)()"#,
+    );
+    let (label, rect) = text("Chrome");
+    assert!(label.ends_with('…'), "label {label:?}");
+    assert!((rect.3 - 20.).abs() < 0.01, "one line {rect:?}");
+    let (fit, mark) = text("fit:");
+    assert_eq!(fit, "fit:true");
+    assert!((mark.1 - 56.).abs() < 0.01, "row {}", mark.1);
+}
+
+/// B0617: a label that fits is untouched, and a row with no `width` leaves even a long one as it is.
+#[test]
+fn form_row_label_is_unchanged_when_it_fits_or_the_room_is_unknown() {
+    let long = "Chrome, Brave & Chromium Browser";
+    let text = form_texts(&format!(
+        r#"kit.FormRow{{id="a",width=400,label="Chrome",ui.Box{{id="c",width=222,height=24}}}},
+ kit.FormRow{{id="b",label="{long}",ui.Box{{id="c2",width=222,height=24}}}}"#
+    ));
+    assert_eq!(text("Chrome").0, "Chrome");
+    assert_eq!(text("Chrome, ").0, long);
 }

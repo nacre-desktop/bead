@@ -672,6 +672,20 @@ return function(ui, tokens)
         if type(width)~="number" or width<=0 or text=="" then return 1 end
         return ui.text_lines(text,ui.default_font_family,size,width)
     end
+    -- A label too wide for its column ends in "…" on one line instead of wrapping into a clipped second (B0617): the
+    -- longest prefix that fits the same 0.98 margin the wrap count uses, found by binary search over characters.
+    local function ellipsize(text,size,width)
+        if type(text)~="string" or type(width)~="number" or width<=0 or text=="" then return text end
+        local family,room=ui.default_font_family,width*0.98
+        if ui.text_width(text,family,size)<=room then return text end
+        local function cut(k) return string.gsub(string.sub(text,1,(utf8.offset(text,k+1) or #text+1)-1),"%s+$","").."…" end
+        local lo,hi=0,(utf8.len(text) or #text)-1
+        while lo<hi do
+            local mid=math.floor((lo+hi+1)/2)
+            if ui.text_width(cut(mid),family,size)<=room then lo=mid else hi=mid-1 end
+        end
+        return cut(lo)
+    end
     -- A description's height: one line keeps 16 px, `n` lines are laid `size*1.4` apart as painted, rounded up so the box is never shorter than its lines (B0591b, B0591f).
     local function lines_height(n) return n==1 and 16 or math.ceil(n*tx.caption*4/3*1.4) end
     -- Pass the row's pixel `width` for a long text to wrap and the row to grow (B0591); a single line is unchanged.
@@ -721,7 +735,7 @@ return function(ui, tokens)
         local height=p.height or 56
         local desc=ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",font_size=tx.caption*4/3,height=lines_height(n),color="onSurfaceVariant"}
         local labels=ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
-            ui.Text{id="label",text=p.label,font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
+            ui.Text{id="label",text=ellipsize(p.label,tx.body*4/3,room),font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
             not under and desc or nil}
         out.height=height+lines_height(n)-(under and 0 or 16)
         local row=under and {id="inner",width="fill",height=height,gap=sp.md,align="center"} or {}
