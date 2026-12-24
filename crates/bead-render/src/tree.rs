@@ -171,6 +171,21 @@ impl Raster {
             })
     }
 }
+/// B0622: the texel drawn at `(x, y)` of a `w` x `h` draw of `pixels`, through `stretch_index`
+/// when it is stretched (`Raster::stretch`), as paint gathers it and `nine_copies` copies it.
+fn drawn_texel(
+    pixels: &Pixmap,
+    stretch: Option<u32>,
+    (x, y): (u32, u32),
+    (w, h): (u32, u32),
+) -> [u8; 4] {
+    let (sw, sh) = (pixels.width(), pixels.height());
+    let (x, y) = stretch.map_or((x, y), |cut| {
+        (stretch_index(x, w, sw, cut), stretch_index(y, h, sh, cut))
+    });
+    let i = (y * sw + x) as usize * 4;
+    std::array::from_fn(|c| pixels.data()[i + c])
+}
 /// Worker-prepared image pixels are consumed after upload; the immutable recipe
 /// survives context recreation without retaining a second decoded copy.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -717,6 +732,9 @@ pub struct TreeCache {
 thread_local! {
     static FILL_TAIL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EDGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// B0622: a test reference keeps a revealing panel's shadow 1:1 at rest and posed, and its
+    /// edge band's ghost a whole 1:1 raster (`reveal_one_to_one`).
+    static REVEAL_ONE_TO_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SLIDE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// B0574: opaque fill pixels stored without the mask; a test reference fills them through it.
@@ -978,7 +996,7 @@ struct EdgeSpec<'a> {
     edge: bead_core::Edge,
     /// The body whose reveal drives the piece (the shadow's rectangle less its margin).
     body: Rect,
-    /// The piece's open-state rectangle and its raster extent along the growth axis.
+    /// The piece's open-state rectangle and its drawn raster extent along the growth axis.
     f: Rect,
     vertical: bool,
     far: bool,
@@ -993,6 +1011,22 @@ const EDGE_INSIDE: f32 = 44.;
 const EDGE_OUTSIDE: f32 = 8.;
 /// Revealed length below which the top join and the growing edge interact: drawn the slow way.
 const EDGE_MIN_REVEALED: f32 = EDGE_INSIDE + 40.;
+/// B0622's reference (`REVEAL_ONE_TO_ONE`): before it, a revealing panel's own shadow (B0458:
+/// `reveal_parts` before the first pose) was 1:1 unless a morph moved it (B0499b).
+#[cfg(test)]
+fn reveal_one_to_one(scene: &Scene, index: usize) -> bool {
+    let motion = scene.motion.as_ref().filter(|_| REVEAL_ONE_TO_ONE.get());
+    let Some(m) = motion.filter(|m| m.reveal) else {
+        return false;
+    };
+    let parts = if m.parts.is_empty() {
+        scene.reveal_parts()
+    } else {
+        m.parts.clone()
+    };
+    let morph = m.origin.is_some() && m.progress < 1.;
+    !morph && parts.iter().any(|(part, _)| *part == index)
+}
 pub fn rect(primitive: &Primitive) -> Rect {
     match primitive {
         Primitive::Arc { rect, .. }
@@ -1452,7 +1486,12 @@ impl TreeCache {
     }
     /// B0117: the geometry of a growing piece (the joined-frame artwork or the panel's shadow) for the edge
     /// template, or None when it is not worth or not possible to slide a template (small reveals).
-    fn edge_spec<'a>(scene: &'a Scene, item: &Item, kind: EdgeKind<'a>) -> Option<EdgeSpec<'a>> {
+    fn edge_spec<'a>(
+        scene: &'a Scene,
+        item: &Item,
+        kind: EdgeKind<'a>,
+        scale: f32,
+    ) -> Option<EdgeSpec<'a>> {
         // One growth axis only: a morph from an origin (B0499b) takes the general path.
         let motion = scene.motion.as_ref().filter(|m| m.origin.is_none())?;
         let base = item.raster.as_ref()?;
@@ -1475,11 +1514,9 @@ impl TreeCache {
             EdgeKind::Art(art) => art.body,
             EdgeKind::Shadow { .. } => Rect::new(f.x + m, f.y + m - dy, f.w - 2. * m, f.h - 2. * m),
         };
-        let (origin, extent) = if vertical {
-            (f.y, base.pixels.height())
-        } else {
-            (f.x, base.pixels.width())
-        };
+        // B0622: a stretched (at-rest template) raster is read as drawn.
+        let (w, h) = base.extent(f, scale);
+        let (origin, extent) = if vertical { (f.y, h) } else { (f.x, w) };
         let lead_of = move |r: Rect| {
             let at = match (vertical, far) {
                 (true, true) => r.y + r.h,
@@ -1516,7 +1553,7 @@ impl TreeCache {
         let Some(motion) = scene.motion.as_ref() else {
             return Ok(None);
         };
-        let Some(spec) = Self::edge_spec(scene, item, kind) else {
+        let Some(spec) = Self::edge_spec(scene, item, kind, scale) else {
             return Ok(None);
         };
         let body = spec.body;
@@ -1685,7 +1722,7 @@ impl TreeCache {
     /// it, so the first reveal frame does not pay for it).
     fn ensure_edge(&mut self, scene: &Scene, item: &Item, kind: EdgeKind<'_>, scale: f32) {
         // B0605: `edge_items` never reads a template this short (the key fixes the length).
-        let spec = Self::edge_spec(scene, item, kind);
+        let spec = Self::edge_spec(scene, item, kind, scale);
         let Some(spec) = spec.filter(|spec| spec.length >= 2. * EDGE_MIN_REVEALED) else {
             return;
         };
@@ -1752,10 +1789,11 @@ impl TreeCache {
         if last - first < 4 {
             return Ok(None);
         }
+        let drawn = base.extent(f, scale);
         let (w, h) = if vertical {
-            (base.pixels.width(), (last - first) as u32)
+            (drawn.0, (last - first) as u32)
         } else {
-            ((last - first) as u32, base.pixels.height())
+            ((last - first) as u32, drawn.1)
         };
         let pixels = match kind {
             EdgeKind::Art(art) => {
@@ -1782,7 +1820,14 @@ impl TreeCache {
                     ghost_body.w + 2. * m,
                     ghost_body.h + 2. * m,
                 );
-                let whole = crate::shadow_pixmap(grown, radius, blur, alpha, scale)?;
+                // B0622: the ghost is read from its template as `shadow_raster` would copy it.
+                let stretch = crate::shadow_stretch(grown, radius, blur, scale);
+                #[cfg(test)]
+                let stretch = stretch.filter(|_| !REVEAL_ONE_TO_ONE.get());
+                let whole = match stretch {
+                    Some((size, _)) => crate::shadow_template(size, radius, blur, alpha, scale)?,
+                    None => Arc::new(crate::shadow_pixmap(grown, radius, blur, alpha, scale)?),
+                };
                 // The ghost raster starts at its own origin; the band is cut at the item's pixel rows/columns.
                 let offset = if vertical {
                     ((grown.y - origin) * scale).round() as i64
@@ -1790,8 +1835,8 @@ impl TreeCache {
                     ((grown.x - origin) * scale).round() as i64
                 };
                 let mut band = Pixmap::new(w, h).ok_or("edge band allocation")?;
-                let source = whole.data();
-                let (sw, sh) = (whole.width() as i64, whole.height() as i64);
+                let size = crate::dimensions(grown, scale);
+                let (sw, sh) = (i64::from(size.0), i64::from(size.1));
                 for y in 0..h as i64 {
                     for x in 0..w as i64 {
                         let (sx, sy) = if vertical {
@@ -1800,9 +1845,10 @@ impl TreeCache {
                             (x + first - offset, y)
                         };
                         if sx >= 0 && sx < sw && sy >= 0 && sy < sh {
-                            let i = (sy * sw + sx) as usize * 4;
+                            let at = (sx as u32, sy as u32);
+                            let texel = drawn_texel(&whole, stretch.map(|s| s.1), at, size);
                             let o = (y * i64::from(w) + x) as usize * 4;
-                            band.data_mut()[o..o + 4].copy_from_slice(&source[i..i + 4]);
+                            band.data_mut()[o..o + 4].copy_from_slice(&texel);
                         }
                     }
                 }
@@ -1859,10 +1905,11 @@ impl TreeCache {
                     return true;
                 }
                 let line = line as u32;
+                let texel = |x, y| drawn_texel(&base.pixels, base.stretch, (x, y), drawn);
                 let around = if vertical {
-                    [-1, 0, 1].map(|d| at(&base.pixels, k, (line as i32 + d) as u32))
+                    [-1, 0, 1].map(|d| texel(k, (line as i32 + d) as u32))
                 } else {
-                    [-1, 0, 1].map(|d| at(&base.pixels, (line as i32 + d) as u32, k))
+                    [-1, 0, 1].map(|d| texel((line as i32 + d) as u32, k))
                 };
                 within(at(&pixels, x, y), around)
             })
@@ -1984,10 +2031,33 @@ impl TreeCache {
                         }
                         _ => None,
                     };
-                    let (pixels, key) = if let Some(pixels) = sliced {
+                    // B0622: a CPU shadow pose is its template stretched, as at rest (B0428).
+                    let stretched = match shaped {
+                        Primitive::Shadow {
+                            rect,
+                            radius,
+                            blur,
+                            alpha,
+                            ..
+                        } if self.image_policy == ImagePolicy::Dense => {
+                            crate::shadow_stretch(rect, radius, blur, scale)
+                                .map(|(size, cut)| (size, cut, [radius, blur, alpha]))
+                        }
+                        _ => None,
+                    };
+                    #[cfg(test)]
+                    let stretched = stretched.filter(|_| !REVEAL_ONE_TO_ONE.get());
+                    let (pixels, key) = if let Some((size, _, [radius, blur, alpha])) = stretched {
+                        let shape = [radius, blur, alpha].map(f32::to_bits);
+                        let key = KEYS.hash_one((size, shape, scale.to_bits()));
+                        (
+                            crate::shadow_template(size, radius, blur, alpha, scale)?,
+                            key,
+                        )
+                    } else if let Some(pixels) = sliced {
                         let pose = (motion.progress.to_bits(), scale.to_bits());
                         let key = KEYS.hash_one((pose, pixels.width(), pixels.height()));
-                        (pixels, key)
+                        (Arc::new(pixels), key)
                     } else {
                         self.raster.prepare(&content, scale)?;
                         let texture = crate::key(&content.primitives[0], scale);
@@ -1997,7 +2067,7 @@ impl TreeCache {
                             .textures
                             .remove(&texture)
                             .ok_or("missing prepared reveal raster")?;
-                        (pixels, key)
+                        (Arc::new(pixels), key)
                     };
                     drop(raster_profile);
                     let bytes = pixels.data().len() + 192;
@@ -2009,11 +2079,11 @@ impl TreeCache {
                         .reserve(bytes)?;
                     let raster = Some(Arc::new(Raster {
                         changed: Damage::full(pixels.width(), pixels.height()),
-                        pixels: Arc::new(pixels),
+                        pixels,
                         origin: (0, 0),
                         key,
                         base_key: None,
-                        stretch: None,
+                        stretch: stretched.map(|(_, cut, _)| cut),
                         _charge: charge,
                     }));
                     if matches!(shaped, Primitive::Shadow { .. }) && item.raster.is_some() {
@@ -2522,11 +2592,6 @@ impl TreeCache {
         let mut prefetch = Vec::new();
         let mut bake = Vec::new();
         let planes = moving_planes(scene);
-        let reveal_pending = scene
-            .motion
-            .as_ref()
-            .filter(|m| m.reveal && m.parts.is_empty())
-            .map(|_| scene.reveal_parts());
         for (index, primitive) in scene.primitives.iter().enumerate() {
             if index == tail_start {
                 tail_hash = Some(frame_hash.clone());
@@ -2560,10 +2625,6 @@ impl TreeCache {
             let reshaped_reveal = scene.motion.as_ref().is_some_and(|motion| {
                 motion.reveal && motion.parts.iter().any(|(part, _)| *part == index)
             });
-            // B0458: before the first reveal pose `parts` is empty; the panel's own shadow is still 1:1.
-            let own_reveal_shadow = reveal_pending
-                .as_ref()
-                .is_some_and(|parts| parts.iter().any(|(part, _)| *part == index));
             // B0328: bake at bake_size, so the key and payload (B0428: or raster) ignore the rect.
             let baked = match primitive {
                 Primitive::Image {
@@ -2734,13 +2795,9 @@ impl TreeCache {
                     ..
                 }
             );
-            // B0428: a CPU shadow is its template (`crate::shadow_raster`'s axis rule) that paint
-            // stretches like a bake_size image; a pinned (B0156) or revealing (B0117) one is 1:1.
-            // B0499b: a moving morph has no growing-edge band, so its shadow stretches (1:1 at rest).
-            let morph = scene
-                .motion
-                .as_ref()
-                .is_some_and(|m| m.origin.is_some() && m.progress < 1.);
+            // B0428: a CPU shadow is its template (`crate::shadow_stretch`) that paint stretches
+            // like a bake_size image; a pinned (B0156) one is 1:1. B0622: a revealing panel's is
+            // its template too, and its growing edge reads the drawn texels (`drawn_texel`).
             let template = match primitive {
                 Primitive::Shadow {
                     rect: r,
@@ -2748,22 +2805,19 @@ impl TreeCache {
                     blur,
                     alpha,
                     ..
-                } if self.image_policy == ImagePolicy::Dense
-                    && (morph || (!reshaped_reveal && !own_reveal_shadow)) =>
-                {
-                    let (w, h) = crate::dimensions(*r, scale);
-                    let cut = ((radius + 6. * blur) * scale).ceil() as u32;
-                    let side = 2 * cut + 2;
-                    let axis = |n| if cut > 0 && n >= side { side } else { n };
-                    let size = (axis(w), axis(h));
+                } if self.image_policy == ImagePolicy::Dense => {
                     let own = crate::shadow_key(*r, *radius, *blur, *alpha, scale);
                     let pinned = crate::PINNED_SHADOWS
                         .lock()
                         .is_ok_and(|pinned| pinned.iter().any(|(key, _)| *key == own));
-                    (size != (w, h) && !pinned).then_some((size, cut, [*radius, *blur, *alpha]))
+                    crate::shadow_stretch(*r, *radius, *blur, scale)
+                        .filter(|_| !pinned)
+                        .map(|(size, cut)| (size, cut, [*radius, *blur, *alpha]))
                 }
                 _ => None,
             };
+            #[cfg(test)]
+            let template = template.filter(|_| !reveal_one_to_one(scene, index));
             let (key, stretch) = if let Some((size, cut, shape)) = template {
                 let resized = KEYS.hash_one((size, shape.map(f32::to_bits), scale.to_bits()));
                 (resized, Some(cut))
@@ -8050,16 +8104,22 @@ mod tests {
                 slow.push((progress, open));
             }
         }
-        // The first pose builds the edge once; every later slide frame, both ways, builds no shadow.
+        // The first pose builds the edge once (B0622: its ghost band from the template); no slide
+        // frame, either way, builds a shadow.
         assert!(
-            frames[1..].iter().all(|n| *n == 0),
+            frames.iter().all(|n| *n == 0),
             "shadow rasters per frame {frames:?}"
         );
         assert!(
             slow.is_empty(),
             "poses drawing the shadow the slow way: {slow:?}"
         );
-        assert_eq!(open_shape, (None, 1590), "the revealing shadow stays 1:1");
+        // B0622: the open state is its stretched template (cut 108 at 1.5x).
+        assert_eq!(
+            open_shape,
+            (Some(108), 218),
+            "the revealing shadow's raster"
+        );
     }
     /// A revealing panel whose art reaches 32 px past the body's growing (right) edge, open-state, `parts` set.
     fn edge_art_scene() -> Scene {
@@ -8327,6 +8387,164 @@ mod tests {
             peek.panel_offset(progress, false);
             let (built, _, band, _) = show(&mut presenter, &peek);
             assert_eq!((built, band), (0, false), "the peek at {progress}");
+        }
+    }
+    /// B0622: `edge_shadow_scene` with a `w` x `h` body revealing from `edge`, open-state.
+    fn edge_shadow_sized((w, h): (f32, f32), edge: bead_core::Edge) -> Scene {
+        let mut scene = edge_shadow_scene();
+        for p in &mut scene.primitives {
+            if let Primitive::Shadow { rect, .. } | Primitive::Rounded { rect, .. } = p {
+                (rect.w, rect.h) = (rect.w - 1000. + w, rect.h - 800. + h);
+            }
+        }
+        (scene.width, scene.bounds.w, scene.bounds.h) = (w, w + 64., h + 64.);
+        scene.motion.as_mut().unwrap().edge = edge;
+        scene
+    }
+    /// B0622: `frame` painted at `scene`'s offset into a cleared `size` canvas within `damage`.
+    fn painted(
+        frame: &Frame,
+        scene: &Scene,
+        scale: f32,
+        size: (u32, u32),
+        damage: Damage,
+    ) -> Vec<u8> {
+        let mut bytes = vec![0; size.0 as usize * size.1 as usize * 4];
+        let target = ShmTarget {
+            bytes: &mut bytes,
+            width: size.0,
+            height: size.1,
+            scale,
+            format: PixelFormat::Rgba,
+        };
+        paint(frame, scene.offset, target, damage).unwrap();
+        bytes
+    }
+    /// B0622: production order for a revealing CPU panel. The worker bakes the open state (`parts`
+    /// empty) and hands off its edge templates; a fresh presenter poses it opening, then closing,
+    /// every `step`. Each frame paints (full damage and a band) the bytes of the reference that
+    /// keeps the shadow 1:1 (`REVEAL_ONE_TO_ONE`), the same poses slide an edge band, and both
+    /// build as many templates. The 120 px body takes the slow path only.
+    fn reveal_stretch_sweep(step: f32, scales: &[f32]) {
+        let bodies = [
+            ((300., 120.), bead_core::Edge::Top),
+            ((600., 300.), bead_core::Edge::Top),
+            ((400., 900.), bead_core::Edge::Left),
+        ];
+        let n = (1. / step).round() as usize;
+        let up = (1..=n).map(|i| (i as f32 * step, true));
+        let poses: Vec<_> = up
+            .chain((1..n).rev().map(|i| (i as f32 * step, false)))
+            .collect();
+        for &scale in scales {
+            for (body, edge) in bodies {
+                let px = |v: f32| ((v + 64.) * scale).ceil() as u32;
+                let size = (px(body.0), px(body.1));
+                let (x, y, w, h) = (size.0 / 5, size.1 / 3, size.0 / 2 + 1, size.1 / 4 + 1);
+                let damages = [Damage::full(size.0, size.1), Damage { x, y, w, h }];
+                let run = |one_to_one| {
+                    REVEAL_ONE_TO_ONE.set(one_to_one);
+                    EDGE_BUILDS.set(0);
+                    let mut scene = edge_shadow_sized(body, edge);
+                    let mut worker = TreeCache {
+                        hand_off_edges: true,
+                        ..Default::default()
+                    };
+                    worker.prepare(&scene, scale).unwrap();
+                    let frame = worker.frame.clone().unwrap();
+                    let stretched = frame.items[0].raster.as_ref().unwrap().stretch.is_some();
+                    scene.prepared.insert(scale.to_bits(), frame);
+                    let mut presenter = TreeCache::default();
+                    let (mut bands, mut frames) = (vec![], vec![]);
+                    for &(progress, open) in &poses {
+                        scene.panel_offset(progress, open);
+                        presenter.prepare(&scene, scale).unwrap();
+                        let frame = presenter.frame.as_ref().unwrap();
+                        bands.push(frame.items.iter().any(|item| item.id.ends_with("/edge")));
+                        frames.push(damages.map(|d| painted(frame, &scene, scale, size, d)));
+                    }
+                    REVEAL_ONE_TO_ONE.set(false);
+                    (stretched, EDGE_BUILDS.get(), bands, frames)
+                };
+                let ((stretched, built, bands, frames), (_, old_built, old_bands, old)) =
+                    (run(false), run(true));
+                let what = format!("{body:?} from {edge:?} at {scale}x");
+                assert!(stretched, "{what}: the open state is not its template");
+                assert_eq!(bands, old_bands, "{what}: the poses sliding a band");
+                assert_eq!(bands.contains(&true), body.1 > 120., "{what}: bands");
+                assert_eq!(built, old_built, "{what}: edge template builds");
+                for (pose, (a, b)) in poses.iter().zip(frames.iter().zip(&old)) {
+                    assert!(a == b, "{what}: {pose:?} differs from the 1:1 reference");
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_revealing_shadow_posed_from_its_template_paints_the_one_to_one_bytes() {
+        reveal_stretch_sweep(0.1, &[1.5]);
+    }
+    /// B0622's sweep: every 0.02 of the reveal at three scales (the checks run it optimised).
+    #[test]
+    #[ignore = "about 3600 painted frames: the B0622 checks run it optimised"]
+    fn reveal_stretch_sweep_every_fiftieth() {
+        reveal_stretch_sweep(0.02, &[1., 1.5, 2.]);
+    }
+    /// B0622: B0605's production order (six bakes of a body resizing at rest, the first and last
+    /// handing off their edge templates) at three scales. Every bake's shadow is its stretched
+    /// template and no bake rasters a shadow, the hand-off's ghost band included; the presented
+    /// rest frames and a close (0.9, 0.5, 0.1) paint the bytes of the 1:1 reference.
+    #[test]
+    fn a_revealing_shadow_resizing_at_rest_is_its_template_and_rasters_none() {
+        for scale in [1_f32, 1.25, 2.] {
+            let px = |v: f32| (v * scale).ceil() as u32;
+            let (cut, size) = (px(72.), (px(404.), px(289.)));
+            let show = |presenter: &mut TreeCache, scene: &Scene| {
+                presenter.prepare(scene, scale).unwrap();
+                let frame = presenter.frame.as_ref().unwrap();
+                painted(frame, scene, scale, size, Damage::full(size.0, size.1))
+            };
+            let run = |one_to_one| {
+                REVEAL_ONE_TO_ONE.set(one_to_one);
+                let (mut worker, mut presenter) = (TreeCache::default(), TreeCache::default());
+                let (mut baked, mut shown, mut last) = (vec![], vec![], None);
+                let hand_offs = [true, false, false, false, false, true];
+                for (step, hand_off) in hand_offs.into_iter().enumerate() {
+                    let body = (300. + 8. * step as f32, 200. + 5. * step as f32);
+                    let mut scene = edge_shadow_sized(body, bead_core::Edge::Top);
+                    worker.hand_off_edges = hand_off;
+                    let before = crate::SHADOW_RASTER_COUNT.get();
+                    worker.prepare(&scene, scale).unwrap();
+                    let frame = worker.frame.clone().unwrap();
+                    let shadow = frame.items[0].raster.as_ref().unwrap();
+                    let shape = (
+                        shadow.stretch,
+                        shadow.pixels.width(),
+                        shadow.pixels.height(),
+                    );
+                    baked.push((crate::SHADOW_RASTER_COUNT.get() - before, shape));
+                    scene.prepared.insert(scale.to_bits(), frame);
+                    shown.push(show(&mut presenter, &scene));
+                    shown.push(show(&mut presenter, &scene));
+                    last = Some(scene);
+                }
+                let mut scene = last.unwrap();
+                for progress in [0.9, 0.5, 0.1] {
+                    scene.panel_offset(progress, false);
+                    shown.push(show(&mut presenter, &scene));
+                }
+                REVEAL_ONE_TO_ONE.set(false);
+                (baked, shown)
+            };
+            let ((baked, shown), (_, old)) = (run(false), run(true));
+            let side = 2 * cut + 2;
+            let want = [(0, (Some(cut), side, side)); 6];
+            assert_eq!(baked, want, "{scale}x: shadow rasters per bake, the raster");
+            for (frame, (a, b)) in shown.iter().zip(&old).enumerate() {
+                assert!(
+                    a == b,
+                    "{scale}x frame {frame} differs from the 1:1 reference"
+                );
+            }
         }
     }
     #[test]
@@ -13266,6 +13484,25 @@ mod tests {
             Arc::ptr_eq(gl.frame.as_ref().unwrap(), &own),
             "a per-size frame is adopted"
         );
+        // B0622: nor in the poses it derives from a revealing panel's open state (the slow path).
+        let mut panel = edge_shadow_sized((300., 120.), bead_core::Edge::Top);
+        let mut worker = TreeCache::default().with_image_policy(ImagePolicy::UploadOnly);
+        worker.prepare(&panel, scale).unwrap();
+        panel
+            .prepared
+            .insert(scale.to_bits(), worker.frame.clone().unwrap());
+        for progress in [0.9, 0.5, 0.1] {
+            panel.panel_offset(progress, false);
+            gl.prepare(&panel, scale).unwrap();
+            let items = &gl.frame.as_ref().unwrap().items;
+            assert!(items.iter().any(|item| item.id.ends_with("/pose")));
+            let stretched = items.iter().filter_map(|item| item.raster.as_ref());
+            let stretched = stretched.filter(|raster| raster.stretch.is_some()).count();
+            assert_eq!(
+                stretched, 0,
+                "stretched rasters in the GL pose at {progress}"
+            );
+        }
     }
     /// B0598: a stretched raster painted first copies the texels `blend_over` gathered onto the
     /// cleared damage (`B0584_OFF` 32), byte for byte over sizes, scales and sub-pixel phases.
