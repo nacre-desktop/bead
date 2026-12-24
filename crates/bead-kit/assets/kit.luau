@@ -734,9 +734,11 @@ return function(ui, tokens)
         end
         local height=p.height or 56
         local desc=ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",font_size=tx.caption*4/3,height=lines_height(n),color="onSurfaceVariant"}
-        local labels=ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
+        -- A row with neither label nor description has no labels column (and no gap before its first control).
+        local bare=(p.label or "")=="" and (p.description or "")==""
+        local labels=not bare and ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
             ui.Text{id="label",text=ellipsize(p.label,tx.body*4/3,room),font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
-            not under and desc or nil}
+            not under and desc or nil} or nil
         out.height=height+lines_height(n)-(under and 0 or 16)
         local row=under and {id="inner",width="fill",height=height,gap=sp.md,align="center"} or {}
         row[1]=labels
@@ -753,7 +755,7 @@ return function(ui, tokens)
     end
     function kit.ToggleRow(p)
         return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=p.enabled,
-            kit.Switch{id="switch",checked=p.checked,aria_label=p.label,on_activate=maybe(p.on_activate,p.enabled)}}
+            kit.Switch{id="switch",checked=p.checked,aria_label=p.label,on_activate=maybe(p.on_activate,p.enabled~=false)}}
     end
     function kit.ChoiceRow(p)
         local on=p.enabled~=false
@@ -862,16 +864,31 @@ return function(ui, tokens)
     end
     -- Options too many for one line: label and description above, the options as wrapping chips below.
     -- `items`: `{id,label,selected,enabled}`; a click sends `on_change` with the item id.
+    -- The items split into lines: at most `per_row` each and, given a numeric `width`, no wider than it (6 px gaps);
+    -- a chip wider than `width` still gets a line of its own.
+    local function chip_lines(items,per_row,width)
+        local lines,line,used={},nil,0
+        for _,item in ipairs(items) do
+            local w=item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9
+            if not line or #line>=per_row or (width and used+6+w>width) then line={};used=-6;table.insert(lines,line) end
+            table.insert(line,item);used+=6+w
+        end
+        return lines
+    end
     function kit.ChipsRow(p)
         local per_row=p.per_row or 4
-        local lines=math.max(1,math.ceil(#p.items/per_row))
+        local width=type(p.width)=="number" and p.width-2*sp.sm or nil
+        local lines=math.max(1,#chip_lines(p.items,per_row,width))
         -- A row without label (and description) is just its chips.
         local titled=(p.label or "")~=""
-        local n=wrapped_lines(p.description or "",tx.caption*4/3,type(p.width)=="number" and p.width-2*sp.sm or nil)
-        return ui.Column{id=p.id,width=p.width or "fill",shrink=0,gap=sp.xs,padding=sp.sm,height=sp.sm*2+(titled and 36 or 0)+lines_height(n)-16+lines*38,
-            ui.Text{id="label",text=p.label,visible=titled,height=20,font_size=tx.body*4/3,color=p.enabled~=false and "onSurface" or "onSurfaceVariant"},
-            ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",height=lines_height(n),font_size=tx.caption*4/3,color="onSurfaceVariant"},
-            kit.ChipRow{id="chips",items=p.items,per_row=per_row,on_change=p.on_change}}
+        local described=(p.description or "")~=""
+        local n=wrapped_lines(p.description or "",tx.caption*4/3,width)
+        -- Only the parts present take height and a gap: the space under the last chip line is the padding.
+        return ui.Column{id=p.id,width=p.width or "fill",shrink=0,gap=sp.xs,padding=sp.sm,
+            height=sp.sm*2+(titled and 20+sp.xs or 0)+(described and lines_height(n)+sp.xs or 0)+lines*38-6,
+            titled and ui.Text{id="label",text=p.label,height=20,font_size=tx.body*4/3,color=p.enabled~=false and "onSurface" or "onSurfaceVariant"} or nil,
+            described and ui.Text{id="description",text=p.description,height=lines_height(n),font_size=tx.caption*4/3,color="onSurfaceVariant"} or nil,
+            kit.ChipRow{id="chips",items=p.items,per_row=per_row,width=width,on_change=p.on_change}}
     end
     -- A device or entity line: icon, title and detail on the left, buttons on the right, and an optional
     -- slider line below (`slider`: `{value,min,max,step,label,prefix,text,enabled}`; the new value goes to
@@ -1119,13 +1136,14 @@ return function(ui, tokens)
     end
     -- Compact toggle chips, `per_row` to a line (the kit has no wrapping row). `items`: `{id,label,selected}`.
     function kit.ChipRow(p)
-        local lines,line={},nil
-        for i,item in ipairs(p.items) do
-            if not line or #line>=(p.per_row or 4) then line={};table.insert(lines,line) end
-            table.insert(line,kit.Button{id=item.id,height=32,padding=sp.xs,radius=p.radius,padding_left=sp.md,padding_right=sp.md,shrink=0,
-                width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,selected=item.selected,
-                fill=item.selected and "primaryContainer" or "surfaceContainer",color=item.selected and "onPrimaryContainer" or "onSurface",
-                aria_label=item.label,on_activate=maybe(ui.action(p.on_change,p.change_arg and p.change_arg(item.id) or item.id),item.enabled~=false)})
+        local lines=chip_lines(p.items,p.per_row or 4,type(p.width)=="number" and p.width or nil)
+        for _,line in ipairs(lines) do
+            for j,item in ipairs(line) do
+                line[j]=kit.Button{id=item.id,height=32,padding=sp.xs,radius=p.radius,padding_left=sp.md,padding_right=sp.md,shrink=0,
+                    width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,selected=item.selected,
+                    fill=item.selected and "primaryContainer" or "surfaceContainer",color=item.selected and "onPrimaryContainer" or "onSurface",
+                    aria_label=item.label,on_activate=maybe(ui.action(p.on_change,p.change_arg and p.change_arg(item.id) or item.id),item.enabled~=false)}
+            end
         end
         local rows={}
         for i,l in ipairs(lines) do rows[i]=ui.Row(props(l,{id="line-"..i,gap=6})) end

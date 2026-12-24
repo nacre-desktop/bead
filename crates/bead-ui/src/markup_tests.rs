@@ -6890,3 +6890,167 @@ fn form_row_label_is_unchanged_when_it_fits_or_the_room_is_unknown() {
     assert_eq!(text("Chrome").0, "Chrome");
     assert_eq!(text("Chrome, ").0, long);
 }
+
+/// B0627: a FormRow with no label and no description has no labels column, so its first control starts at the row's
+/// inner left (8) and not one gap (12) after it; with a label the row lays out as before (label at 8, a 40 px control
+/// at the right end, 400-8-40 = 352, the next row at 56).
+#[test]
+fn form_row_without_label_or_description_starts_its_control_at_the_inner_left() {
+    let rect = form_rects(
+        r#"kit.FormRow{id="a",width=400,label="",ui.Text{id="c",text="CTRLA",width=40,height=20}},
+ kit.FormRow{id="b",width=400,label="Name",ui.Text{id="c",text="CTRLB",width=40,height=20}},
+ kit.SelectRow{id="s",row_width=400,label="",text="One",on_toggle=ui.action("select","s"),on_change="select",options={{id="a",label="One"}}}"#,
+    );
+    assert!(
+        (rect("CTRLA").0 - 8.).abs() < 0.01,
+        "bare {:?}",
+        rect("CTRLA")
+    );
+    assert!(
+        (rect("One").0 - 12. - 8.).abs() < 1.,
+        "select field {:?}",
+        rect("One")
+    );
+    assert!(
+        (rect("Name").0 - 8.).abs() < 0.01,
+        "label {:?}",
+        rect("Name")
+    );
+    assert!(
+        (rect("CTRLB").0 - 352.).abs() < 0.01,
+        "control {:?}",
+        rect("CTRLB")
+    );
+    assert!(
+        (rect("CTRLB").1 - rect("CTRLA").1 - 56.).abs() < 0.01,
+        "row 56"
+    );
+}
+
+/// B0627: chips wrap by width as well as by count. Chips of 62/72/82/92 px (326 px with gaps) at ChipsRow width 310
+/// (inner 294) are 3 + 1, at 214 are 2 + 2, at 400 or without a width 4; `per_row` stays the cap; the row's height
+/// follows the line count (38 per line) and no chip passes the inner width.
+#[test]
+fn chips_row_wraps_by_width_and_counts_the_same_lines() {
+    let chips = |extra: &str| {
+        let source = format!(
+            r#"kit.ChipsRow{{id="c",{extra}on_change="select",items={{{{id="t",label="Top",width=62}},{{id="l",label="Left",width=72}},{{id="r",label="Right",width=82}},{{id="b",label="Bottom",width=92}}}}}},
+ ui.Text{{id="m",text="MARK",width=40,height=20}}"#
+        );
+        let rect = form_rects(&source);
+        let mut ys: Vec<f32> = ["Top", "Left", "Right", "Bottom"]
+            .map(|n| rect(n).1)
+            .to_vec();
+        ys.dedup_by(|a, b| (*a - *b).abs() < 1.);
+        let right = ["Top", "Left", "Right", "Bottom"].map(|n| rect(n).0 + rect(n).2);
+        let split = ["Left", "Right", "Bottom"].map(|n| (rect(n).1 - rect("Top").1).abs() > 1.);
+        (
+            ys.len(),
+            rect("MARK").1,
+            right.into_iter().fold(0., f32::max),
+            split,
+        )
+    };
+    let (n400, h400, ..) = chips("width=400,");
+    assert_eq!(n400, 1, "fits");
+    assert_eq!(chips("").0, 1, "no width");
+    for (width, lines) in [(310., 2), (214., 2)] {
+        let (n, h, right, split) = chips(&format!("width={width},"));
+        assert_eq!(
+            split,
+            if width > 300. {
+                [false, false, true]
+            } else {
+                [false, true, true]
+            },
+            "split {width}"
+        );
+        assert_eq!(n, lines, "width {width}");
+        assert!(
+            (h - h400 - 38. * (lines as f32 - 1.)).abs() < 0.01,
+            "height {h} vs {h400}"
+        );
+        assert!(right <= width - 16. + 0.01, "right {right}");
+    }
+    let (_, h2, ..) = chips("per_row=2,");
+    assert!((h2 - h400 - 38.).abs() < 0.01, "per_row caps at 2: {h2}");
+}
+
+/// B0627: a ToggleRow without `enabled` is enabled like its sibling rows: clicking its switch flips the store.
+#[test]
+fn toggle_row_without_enabled_is_clickable() {
+    let f = fixture();
+    write_palette(&f);
+    let palette = f.0.join("palette.json");
+    let text = fs::read_to_string(&palette).unwrap();
+    fs::write(
+        &palette,
+        text.replace(
+            r#""primary":"#,
+            r#""secondaryContainer":"405060","primary":"#,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("ui/behavior.luau"),
+        r#"return {stores={on=false},actions={flip=function(s) s.on=not s.on end},computed={}}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("ui/main.luau"),
+        r#"local ui=require("bead.ui") local kit=require("bead.kit")
+return ui.Column{id="root",width=400,height=200,
+ kit.ToggleRow{id="t",label="Wifi",checked=ui.bind("on"),on_activate=ui.action("flip")}}"#,
+    )
+    .unwrap();
+    let mut s = session(&f);
+    assert!(
+        s.current_nodes.iter().any(|n| n.id.ends_with("switch")),
+        "the switch is a click target"
+    );
+    let (x, y) = node_center(&s, "switch");
+    let scene = s.click(x, y).unwrap().unwrap();
+    s.commit(scene);
+    assert_eq!(store(&s, "on"), Value::Bool(true));
+}
+
+/// B0627: a ChipsRow without a label loads, and with or without a description the space under its last chip line is
+/// the padding (8 px); the chips' own 32 px height and 6 px gaps are not counted twice.
+#[test]
+fn chips_row_without_label_loads_and_ends_with_the_padding() {
+    for description in ["", r#"description="Where the dock sits","#] {
+        let f = fixture();
+        write_palette(&f);
+        fs::write(
+            f.0.join("ui/main.luau"),
+            format!(
+                r#"local ui=require("bead.ui") local kit=require("bead.kit")
+return ui.Column{{id="root",width=400,height=300,gap=0,
+ kit.ChipsRow{{id="c",{description}on_change="select",items={{{{id="a",label="One"}},{{id="b",label="Two"}}}}}},
+ ui.Text{{id="m",text="MARK",width=40,height=20}}}}"#
+            ),
+        )
+        .unwrap();
+        let s = session(&f);
+        let chip = s
+            .current_nodes
+            .iter()
+            .find(|n| n.id.ends_with("line-1.a"))
+            .unwrap();
+        let chip = rect(&chip.draw);
+        let mark_y = s
+            .current
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Text { text, rect, .. } if text == "MARK" => Some(rect.y),
+                _ => None,
+            })
+            .unwrap();
+        let under = mark_y - (chip.y + chip.h);
+        assert!(
+            (under - 8.).abs() < 0.01,
+            "under {under:?} with {description:?}"
+        );
+    }
+}
