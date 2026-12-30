@@ -56,6 +56,24 @@ fn records(table: &Table, what: &str, max: usize) -> mlua::Result<Vec<Table>> {
         })
         .collect()
 }
+/// Reads `"0 5 0 8"`: pairs of 0-based node positions. A large graph has thousands of edges, and one table for each
+/// costs most of a build's allowance.
+fn packed_edges(text: &str, nodes: usize, pairs: &mut Vec<[u32; 2]>) -> mlua::Result<()> {
+    let wrong = || mlua::Error::runtime("packed graph edges must be pairs of node positions");
+    let mut ends = text.split_ascii_whitespace().map(|n| {
+        n.parse::<u32>()
+            .ok()
+            .filter(|n| (*n as usize) < nodes)
+            .ok_or_else(wrong)
+    });
+    while let Some(from) = ends.next() {
+        pairs.push([from?, ends.next().ok_or_else(wrong)??]);
+        if pairs.len() > MAX_EDGES {
+            break; // The caller reports it.
+        }
+    }
+    Ok(())
+}
 impl GraphResource {
     pub fn from_lua(nodes: &Table, edges: &Table) -> mlua::Result<Self> {
         let mut out = Self::default();
@@ -115,15 +133,30 @@ impl GraphResource {
         out.by_id = by_id;
         out.priority = priority;
         let mut pairs = Vec::new();
-        for item in records(edges, "edges", MAX_EDGES)? {
-            let end = |key: &str| -> mlua::Result<u32> {
-                id_text(&item.raw_get::<LuaValue>(key)?)?
-                    .and_then(|id| out.index(&id))
-                    .ok_or_else(|| {
-                        mlua::Error::runtime(format!("GraphCanvas edge {key} must name a node"))
-                    })
-            };
-            pairs.push([end("from")?, end("to")?]);
+        for i in 1..=edges.raw_len() {
+            match edges.raw_get::<LuaValue>(i)? {
+                LuaValue::String(packed) => {
+                    packed_edges(&packed.to_str()?, out.nodes.len(), &mut pairs)?
+                }
+                LuaValue::Table(item) => {
+                    let end = |key: &str| -> mlua::Result<u32> {
+                        id_text(&item.raw_get::<LuaValue>(key)?)?
+                            .and_then(|id| out.index(&id))
+                            .ok_or_else(|| {
+                                mlua::Error::runtime(format!(
+                                    "GraphCanvas edge {key} must name a node"
+                                ))
+                            })
+                    };
+                    pairs.push([end("from")?, end("to")?]);
+                }
+                _ => return Err(mlua::Error::runtime("graph edges must be records")),
+            }
+            if pairs.len() > MAX_EDGES {
+                return Err(mlua::Error::runtime(format!(
+                    "GraphCanvas supports at most {MAX_EDGES} edges"
+                )));
+            }
         }
         out.edges = pairs.into();
         Ok(out)
@@ -231,6 +264,22 @@ mod tests {
     }
 
     #[test]
+    fn packed_edges_match_records_and_keep_the_limit() {
+        let lua = Lua::new();
+        let nodes = r#"{{id="a"},{id="b"},{id="c"}}"#;
+        let packed = parse(&lua, &format!(r#"return {nodes}, {{"0 1 2 0","1 2"}}"#)).unwrap();
+        let records = parse(
+            &lua,
+            &format!(
+                r#"return {nodes}, {{{{from="a",to="b"}},{{from="c",to="a"}},{{from="b",to="c"}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(packed, records);
+        assert!(parse(&lua, r#"return {{id="a"}}, {string.rep("0 0 ",100001)}"#).is_err());
+    }
+
+    #[test]
     fn rejects_bad_ids_weights_and_edges() {
         let lua = Lua::new();
         for source in [
@@ -244,6 +293,11 @@ mod tests {
             // B0541: a hole in nodes or edges is an error, not a silent end of the list.
             r#"return {{id="a"},nil,{id="c"}}, {}"#,
             r#"return {{id="a"}}, {nil,{from="a",to="a"}}"#,
+            r#"return {{id="a"}}, {"0"}"#,
+            r#"return {{id="a"}}, {"0 1"}"#,
+            r#"return {{id="a"}}, {"0 -1"}"#,
+            r#"return {{id="a"}}, {"0 a"}"#,
+            r#"return {{id="a"}}, {7}"#,
         ] {
             assert!(parse(&lua, source).is_err(), "{source}");
         }
