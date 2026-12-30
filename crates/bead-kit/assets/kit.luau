@@ -124,7 +124,8 @@ return function(ui, tokens)
         local current=math.clamp(ui.preview_value(key,source),lo,hi)
         local width=p.width or 240
         local inset,height=6,30
-        local avail=width-2*inset
+        -- At least the thumb's 8 px, so a too-narrow slider still loads (B0630a).
+        local avail=math.max(8,width-2*inset)
         local fraction=(current-lo)/(hi-lo)
         local live=p.enabled~=false and p.on_change~=nil
         local opacity=live and 1 or .35
@@ -182,7 +183,7 @@ return function(ui, tokens)
                 ui.Text{id="label",text=p.label,width=main_w-2*tokens.spacing.xs,height=18,font_size=small,font_weight=500,text_align="center",color=color}}
         else
             local text_x=44
-            local text_w=main_w-text_x-tokens.spacing.sm-(kind=="link" and tile_glyph+tokens.spacing.sm or 0)
+            local text_w=math.max(0,main_w-text_x-tokens.spacing.sm-(kind=="link" and tile_glyph+tokens.spacing.sm or 0))
             local labels={ui.Text{id="label",text=p.label,width=text_w,height=18,font_size=metrics.text.body,font_weight=600,color=color}}
             if p.detail and p.detail~="" then
                 -- Network and Bluetooth names may take a second line; height follows the estimated wrap.
@@ -226,13 +227,13 @@ return function(ui, tokens)
         if local_label==nil and p.detail and p.detail~="" then
             local_label={id="../value",format={prefix="",suffix="%",precision=0}}
         end
-        local slider_props={id="level",position="absolute",left=42,top=23,width=W-90-right,
+        local slider_props={id="level",position="absolute",left=42,top=23,width=math.max(0,W-90-right),
             value=p.value,min=0,max=100,step=p.step or 5,label=p.label,enabled=armed,on_change=p.on_change,change_arg=p.change_arg,
             echo_value=p.echo_value,echo_tolerance=p.echo_tolerance,pointer_format=p.pointer_format,
             local_label=local_label}
         local control=kit.Slider(slider_props)
         local kids={
-            ui.Text{id="label",position="absolute",left=46,top=7,width=W-46-(detail and 86 or 54),height=16,font_size=metrics.text.caption,
+            ui.Text{id="label",position="absolute",left=46,top=7,width=math.max(0,W-46-(detail and 86 or 54)),height=16,font_size=metrics.text.caption,
                 color="onSurfaceVariant",text=p.caption or p.label},
             kit.IconButton{id="toggle",position="absolute",left=8,top=17,width=32,height=32,padding=0,radius=tokens.radii.full,
                 font_size=17*4/3,text=p.icon,fill="transparent",hover_fill=ui.alpha("onSurface",.08),color=armed and "primary" or "onSurfaceVariant",
@@ -303,6 +304,7 @@ return function(ui, tokens)
         for i,item in p.items do
             children[i]=kit.Button{id=item.id,text=item.label,grow=1,selected=item.id==selected,
                 fill=item.id==selected and "primaryContainer" or "surfaceContainer",
+                hover_fill=item.id==selected and hover_tint("primaryContainer") or nil,
                 on_activate=ui.action(p.on_change,item.id)}
         end
         return ui.Row(props(children,{id=p.id,gap=tokens.spacing.xs}))
@@ -458,7 +460,7 @@ return function(ui, tokens)
         local extra=compact and (icon+tokens.spacing.xs+tokens.spacing.hairline) or (icon+tokens.spacing.xs+tokens.spacing.hairline/2)
         local width=padding+text_width+(has_icon and extra or 0)
         local base=p.selected and "primaryVivid" or "surfaceContainerHigh"
-        local out=props(p,{width=width,height=math.max(34,size+tokens.spacing.md),padding=0,radius=tokens.radii.full,activate_on_release=true,focus_ring=false,
+        local out=props(p,{width=width,height=math.max(34,size+tokens.spacing.md),padding=0,radius=tokens.radii.full,activate_on_release=true,
             fill=ui.alpha(base,alpha),hover_fill=p.on_activate and hover_tint(base) or ui.alpha(base,alpha),
             pressed_fill=p.on_activate and press_tint(base) or nil,aria_label=p.label},
             {label=true,label_width=true,glyph=true,compact=true,selected=true})
@@ -518,7 +520,7 @@ return function(ui, tokens)
         return ui.Text(props(p,{position="absolute",top=-5,right=-7,height=15,radius=7.5,padding=0,
             width=math.max(15,math.ceil(ui.text_width(text,p.family or ui.default_font_family,10,600))+8),
             text=text,text_align="center",font_size=10,font_weight=600,fill=tone,
-            color=badge_ink[tone] or "surface",visible=text~="" and text~="0"},{tone=true}))
+            color=badge_ink[tone] or "surface",visible=text~="" and text~="0"},{tone=true,text=true}))
     end
     -- Filter chip (spec 0274): a 36 px pill, optional leading `icon`, `on` fills `primaryContainer`.
     function kit.Chip(p)
@@ -568,7 +570,7 @@ return function(ui, tokens)
     -- `caption` line, 600-weight `title`, one `body` line and a dismiss button (`on_dismiss`; nil disables it).
     function kit.NoticeRow(p)
         local tile,px=28,tokens.icons.medium*4/3
-        local text_w=p.width-tokens.spacing.md*2-tile*2-tokens.spacing.compact*2
+        local text_w=math.max(0,p.width-tokens.spacing.md*2-tile*2-tokens.spacing.compact*2)
         local row_id=p.id and "notice-"..p.id or "notice"
         return ui.Row{id=row_id,width=p.width,height=72,shrink=0,radius=tokens.radii.medium,fill=p.fill or "surfaceContainer",
             padding_left=tokens.spacing.md,padding_right=tokens.spacing.md,gap=tokens.spacing.compact,align="center",
@@ -735,9 +737,12 @@ return function(ui, tokens)
         end
         local height=p.height or 56
         local desc=ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",font_size=tx.caption*4/3,height=lines_height(n),color="onSurfaceVariant"}
-        local labels=ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
+        -- A row with no label and no description beside it (none, or under the controls, B0627b) has no labels column
+        -- (and no gap before its first control).
+        local bare=(p.label or "")=="" and ((p.description or "")=="" or under)
+        local labels=not bare and ui.Column{id="labels",grow=1,gap=sp.hairline,justify="center",
             ui.Text{id="label",text=ellipsize(p.label,tx.body*4/3,room),font_size=tx.body*4/3,height=20,color=on and "onSurface" or "onSurfaceVariant"},
-            not under and desc or nil}
+            not under and desc or nil} or nil
         out.height=height+lines_height(n)-(under and 0 or 16)
         local row=under and {id="inner",width="fill",height=height,gap=sp.md,align="center"} or {}
         row[1]=labels
@@ -745,6 +750,8 @@ return function(ui, tokens)
         for k,v in out do
             if type(k)=="number" then row[k+1]=v elseif not under then row[k]=v end
         end
+        -- Its controls stay at the end, where the grown labels column put them (B0627b).
+        if bare and row.justify==nil then row.justify="end" end
         if not under then return ui.Row(row) end
         local col={}
         for k,v in out do if type(k)~="number" then col[k]=v end end
@@ -753,8 +760,10 @@ return function(ui, tokens)
         return ui.Column(col)
     end
     function kit.ToggleRow(p)
+        -- The switch reads as the label and its state, in Switch's words (B0630a).
+        local state=value(p.checked,false) and "On" or "Off"
         return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=p.enabled,
-            kit.Switch{id="switch",checked=p.checked,aria_label=p.label,on_activate=maybe(p.on_activate,p.enabled)}}
+            kit.Switch{id="switch",checked=p.checked,aria_label=p.label and p.label..", "..state or state,on_activate=maybe(p.on_activate,p.enabled~=false)}}
     end
     function kit.ChoiceRow(p)
         local on=p.enabled~=false
@@ -763,7 +772,7 @@ return function(ui, tokens)
             buttons[i]=kit.Button{id="option-"..i,text=o.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,text_align="center",
                 width=sp.xxl+(utf8.len(o.label) or 4)*8,selected=o.selected,
                 fill=o.selected and "primaryContainer" or "surfaceContainer",color=o.selected and "onPrimaryContainer" or "onSurface",
-                aria_label=p.label..": "..o.label,on_activate=maybe(ui.action(p.on_change,o.id),on and o.enabled~=false)}
+                hover_fill=o.selected and hover_tint("primaryContainer") or nil,aria_label=p.label..": "..o.label,on_activate=maybe(ui.action(p.on_change,o.id),on and o.enabled~=false)}
         end
         buttons.id="options";buttons.gap=sp.xs
         return kit.FormRow{id=p.id,width=p.width,label=p.label,description=p.description,enabled=p.enabled,ui.Row(buttons)}
@@ -811,13 +820,15 @@ return function(ui, tokens)
                 local col,width,text,hint,noun,family=table.unpack(c)
                 local shown=(text or "")~=""
                 local name=label.." "..row.index.." "..noun
+                -- The fill cell also shrinks, so it ends with its row (B0630a).
                 local grow=width=="fill" and 1 or nil
                 if ed and ed.row==i and ed.column==col then
-                    cells[#cells+1]=kit.TextInput{id=col,text=p.field,width=width,grow=grow,height=34,outlined=true,autofocus=true,
+                    cells[#cells+1]=kit.TextInput{id=col,text=p.field,width=width,grow=grow,shrink=grow,height=34,outlined=true,autofocus=true,
                         on_activate=p.on_save,on_cancel=p.on_cancel,aria_label=name}
                 else
-                    cells[#cells+1]=kit.Button(props(FIELD,{id=col,text=shown and text or hint,width=width,grow=grow,height=34,
-                        padding=sp.sm,press_scale=1,family=shown and family or nil,hover_fill=hover_tint("surface"),
+                    -- 6 px above and below leave a 22 px box, so descenders show (B0630a).
+                    cells[#cells+1]=kit.Button(props(FIELD,{id=col,text=shown and text or hint,width=width,grow=grow,shrink=grow,height=34,
+                        padding=6,press_scale=1,family=shown and family or nil,hover_fill=hover_tint("surface"),
                         color=(shown and on) and "onSurface" or "onSurfaceVariant",aria_label=name,
                         on_activate=maybe(ui.action(p.on_edit,i..":"..col),on)}))
                 end
@@ -838,7 +849,7 @@ return function(ui, tokens)
                 buttons[#buttons+1]=kit.IconButton{id="down",text="arrow_downward",aria_label=item.label.." "..(p.down_label or "down"),
                     on_activate=maybe(ui.action(p.on_remove,(p.remove_prefix or "")..(item.down or "")),on and i<last)}
             end
-            buttons[#buttons+1]=kit.IconButton{id="remove",text="close",aria_label=p.remove_label.." "..item.label,on_activate=maybe(ui.action(p.on_remove,(p.remove_prefix or "")..item.id),on)}
+            buttons[#buttons+1]=kit.IconButton{id="remove",text="close",aria_label=(p.remove_label or "Remove").." "..item.label,on_activate=maybe(ui.action(p.on_remove,(p.remove_prefix or "")..item.id),on)}
             rows[i]=kit.FormRow{id="item-"..i,label=item.label,description="",height=40,enabled=on,ui.Row(buttons)}
         end
         rows.id="items";rows.width="fill";rows.gap=sp.xs;rows.shrink=0
@@ -863,16 +874,31 @@ return function(ui, tokens)
     end
     -- Options too many for one line: label and description above, the options as wrapping chips below.
     -- `items`: `{id,label,selected,enabled}`; a click sends `on_change` with the item id.
+    -- The items split into lines: at most `per_row` each and, given a numeric `width`, no wider than it (6 px gaps);
+    -- a chip wider than `width` still gets a line of its own.
+    local function chip_lines(items,per_row,width)
+        local lines,line,used={},nil,0
+        for _,item in ipairs(items) do
+            local w=item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9
+            if not line or #line>=per_row or (width and used+6+w>width) then line={};used=-6;table.insert(lines,line) end
+            table.insert(line,item);used+=6+w
+        end
+        return lines
+    end
     function kit.ChipsRow(p)
         local per_row=p.per_row or 4
-        local lines=math.max(1,math.ceil(#p.items/per_row))
+        local width=type(p.width)=="number" and p.width-2*sp.sm or nil
+        local lines=math.max(1,#chip_lines(p.items,per_row,width))
         -- A row without label (and description) is just its chips.
         local titled=(p.label or "")~=""
-        local n=wrapped_lines(p.description or "",tx.caption*4/3,type(p.width)=="number" and p.width-2*sp.sm or nil)
-        return ui.Column{id=p.id,width=p.width or "fill",shrink=0,gap=sp.xs,padding=sp.sm,height=sp.sm*2+(titled and 36 or 0)+lines_height(n)-16+lines*38,
-            ui.Text{id="label",text=p.label,visible=titled,height=20,font_size=tx.body*4/3,color=p.enabled~=false and "onSurface" or "onSurfaceVariant"},
-            ui.Text{id="description",text=p.description or "",visible=(p.description or "")~="",height=lines_height(n),font_size=tx.caption*4/3,color="onSurfaceVariant"},
-            kit.ChipRow{id="chips",items=p.items,per_row=per_row,on_change=p.on_change}}
+        local described=(p.description or "")~=""
+        local n=wrapped_lines(p.description or "",tx.caption*4/3,width)
+        -- Only the parts present take height and a gap: the space under the last chip line is the padding.
+        return ui.Column{id=p.id,width=p.width or "fill",shrink=0,gap=sp.xs,padding=sp.sm,
+            height=sp.sm*2+(titled and 20+sp.xs or 0)+(described and lines_height(n)+sp.xs or 0)+lines*38-6,
+            titled and ui.Text{id="label",text=p.label,height=20,font_size=tx.body*4/3,color=p.enabled~=false and "onSurface" or "onSurfaceVariant"} or nil,
+            described and ui.Text{id="description",text=p.description,height=lines_height(n),font_size=tx.caption*4/3,color="onSurfaceVariant"} or nil,
+            kit.ChipRow{id="chips",items=p.items,per_row=per_row,width=width,on_change=p.on_change}}
     end
     -- A device or entity line: icon, title and detail on the left, buttons on the right, and an optional
     -- slider line below (`slider`: `{value,min,max,step,label,prefix,text,enabled}`; the new value goes to
@@ -886,12 +912,13 @@ return function(ui, tokens)
             local action=maybe(ui.action(p.on_action,b.id),armed)
             if b.icon then
                 buttons[#buttons+1]=kit.IconButton{id="button-"..i,text=b.icon,selected=b.selected,aria_label=b.label,on_activate=action,
-                    fill=b.selected and "primaryContainer" or "surfaceContainer",color=b.selected and "onPrimaryContainer" or "onSurface"}
+                    fill=b.selected and "primaryContainer" or "surfaceContainer",color=b.selected and "onPrimaryContainer" or "onSurface",
+                    hover_fill=b.selected and hover_tint("primaryContainer") or nil}
             else
                 buttons[#buttons+1]=kit.Button{id="button-"..i,text=b.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,text_align="center",
                     width=sp.xxl+(utf8.len(b.label) or 4)*8,selected=b.selected,
                     fill=b.selected and "primaryContainer" or "surfaceContainer",color=b.selected and "onPrimaryContainer" or "onSurface",
-                    aria_label=p.title..": "..b.label,on_activate=action}
+                    hover_fill=b.selected and hover_tint("primaryContainer") or nil,aria_label=p.title..": "..b.label,on_activate=action}
             end
         end
         local err=(p.error or "")~=""
@@ -927,10 +954,11 @@ return function(ui, tokens)
         for i,item in ipairs(p.items) do
             rows[#rows+1]=kit.Button{id="entry-"..i,text=item.label,height=36,width="fill",text_align="left",padding_left=sp.md,
                 selected=item.selected,fill=item.selected and "primaryContainer" or "surfaceContainer",
+                hover_fill=item.selected and hover_tint("primaryContainer") or nil,
                 color=item.selected and "onPrimaryContainer" or "onSurface",aria_label=item.label,
                 on_activate=maybe(ui.action(p.on_pick,item.id),on)}
         end
-        if #p.items==0 then
+        if #p.items==0 and p.empty then
             rows[#rows+1]=ui.Text{id="empty",text=p.empty,height=20,font_size=tx.caption*4/3,color="onSurfaceVariant"}
         end
         if (p.more or "")~="" then
@@ -960,7 +988,7 @@ return function(ui, tokens)
     -- their width (`shrink=0`); the sentence takes what is left and clips.
     function kit.ApplyBar(p)
         local function button(id,label,action,primary)
-            return kit.Button{id=id,text=label,width=96,height=32,shrink=0,padding=sp.xs,radius=tokens.radii.full,
+            return kit.Button{id=id,text=label,width=96,height=32,shrink=0,padding=sp.xs,radius=tokens.radii.full,text_align="center",
                 fill=primary and "primaryVivid" or "surfaceContainerHigh",color=primary and "onPrimaryVivid" or "onSurface",
                 aria_label=label,on_activate=action}
         end
@@ -992,7 +1020,8 @@ return function(ui, tokens)
         local pop_w=searchable and math.max(width,sp.huge*11) or width
         local inner=pop_w-2*sp.sm-2
         local count=#p.options
-        local list_h=math.min(math.max(count,1)*SELECT_ROW,sp.huge*9)
+        -- Only a list with a `scroll` store is capped; without one the popup holds every option (B0630a).
+        local list_h=math.min(math.max(count,1)*SELECT_ROW,p.scroll~=nil and sp.huge*9 or math.huge)
         local rows={}
         for i,o in ipairs(p.options) do
             local picked=o.selected==true
@@ -1120,13 +1149,15 @@ return function(ui, tokens)
     end
     -- Compact toggle chips, `per_row` to a line (the kit has no wrapping row). `items`: `{id,label,selected}`.
     function kit.ChipRow(p)
-        local lines,line={},nil
-        for i,item in ipairs(p.items) do
-            if not line or #line>=(p.per_row or 4) then line={};table.insert(lines,line) end
-            table.insert(line,kit.Button{id=item.id,height=32,padding=sp.xs,radius=p.radius,padding_left=sp.md,padding_right=sp.md,shrink=0,
-                width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,text_align="center",selected=item.selected,
-                fill=item.selected and "primaryContainer" or "surfaceContainer",color=item.selected and "onPrimaryContainer" or "onSurface",
-                aria_label=item.label,on_activate=maybe(ui.action(p.on_change,p.change_arg and p.change_arg(item.id) or item.id),item.enabled~=false)})
+        local lines=chip_lines(p.items,p.per_row or 4,type(p.width)=="number" and p.width or nil)
+        for _,line in ipairs(lines) do
+            for j,item in ipairs(line) do
+                line[j]=kit.Button{id=item.id,height=32,padding=sp.xs,radius=p.radius,padding_left=sp.md,padding_right=sp.md,shrink=0,
+                    width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,text_align="center",selected=item.selected,
+                    fill=item.selected and "primaryContainer" or "surfaceContainer",color=item.selected and "onPrimaryContainer" or "onSurface",
+                    hover_fill=item.selected and hover_tint("primaryContainer") or nil,
+                    aria_label=item.label,on_activate=maybe(ui.action(p.on_change,p.change_arg and p.change_arg(item.id) or item.id),item.enabled~=false)}
+            end
         end
         local rows={}
         for i,l in ipairs(lines) do rows[i]=ui.Row(props(l,{id="line-"..i,gap=6})) end

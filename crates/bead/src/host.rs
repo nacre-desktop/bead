@@ -3432,9 +3432,18 @@ mod tests {
     fn closed_panel_gets_no_service_wakeups_and_resubscribes_on_reopen() {
         use std::sync::mpsc;
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hello-status");
+        // No desktop service: its clock thread publishes on its own and could wake the view
+        // from a notify that started before the close, so only the explicit notifies remain.
         let runtime = FolderServicesRuntime::start(FolderServices {
-            desktop: BTreeSet::from(["clock".into()]),
-            commands: BTreeMap::new(),
+            desktop: BTreeSet::new(),
+            commands: BTreeMap::from([(
+                "idle".into(),
+                CommandSpec {
+                    argv: vec!["true".into()],
+                    interval: None,
+                    timeout: Duration::from_secs(1),
+                },
+            )]),
         })
         .unwrap();
         let mut view = FolderView::load_with_runtime(

@@ -242,4 +242,7 @@ mod tests;
 mod markup_tests;
 
 #[cfg(test)]
+mod kit_audit_tests;
+
+#[cfg(test)]
 mod materialized_tests;

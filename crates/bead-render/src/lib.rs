@@ -2829,24 +2829,27 @@ fn shadow_raster(rect: Rect, radius: f32, blur: f32, alpha: f32, scale: f32) -> 
     #[cfg(test)]
     SHADOW_RASTER_COUNT.set(SHADOW_RASTER_COUNT.get() + 1);
     let (w, h) = dimensions(rect, scale);
-    // Preserve the same Gaussian corners/edges, stretching only straight sections.
-    // Bake a small template with enough room for radius + 3 sigma on either side.
-    let cut = ((radius + 6. * blur) * scale).ceil() as u32;
-    let side = cut * 2 + 2;
-    // Per axis: a span of at least `side` px is corner, straight stretch, corner from a template
-    // (`shadow_template`); with no axis past `side` the shadow is rendered at its own size.
-    let axis = |n: u32| if cut > 0 && n >= side { side } else { n };
-    let (tw, th) = (axis(w), axis(h));
-    if (tw, th) == (w, h) {
+    let Some((size, cut)) = shadow_stretch(rect, radius, blur, scale) else {
         return shadow_gaussian((rect.w, rect.h), radius, blur, alpha, (w, h))
             .map(std::sync::Arc::unwrap_or_clone);
-    }
-    let template = shadow_template((tw, th), radius, blur, alpha, scale)?;
+    };
+    let template = shadow_template(size, radius, blur, alpha, scale)?;
     #[cfg(test)]
     if NINE_DRAWS.get() {
         return nine_draws(&template, (w, h), cut);
     }
     nine_copies(&template, (w, h), cut)
+}
+/// The template size and cut a shadow is drawn stretched from, or None at its own size. Per axis,
+/// a span of at least `side` px is corner, straight stretch, corner from a template with room for
+/// radius + 3 sigma either side (B0428). B0622: a reveal's at rest, posed and in its edge band too.
+fn shadow_stretch(rect: Rect, radius: f32, blur: f32, scale: f32) -> Option<((u32, u32), u32)> {
+    let (w, h) = dimensions(rect, scale);
+    let cut = ((radius + 6. * blur) * scale).ceil() as u32;
+    let side = cut * 2 + 2;
+    let axis = |n: u32| if cut > 0 && n >= side { side } else { n };
+    let size = (axis(w), axis(h));
+    (size != (w, h)).then_some((size, cut))
 }
 /// The `tw` x `th` template a shadow with an axis past the side stretches (B0428's CPU shadow
 /// bakes the same one). B0600: a short axis of at least n_min px, where the rect keeps a straight

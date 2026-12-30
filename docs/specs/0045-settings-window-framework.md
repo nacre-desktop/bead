@@ -9,3 +9,5 @@
 - a fallback scene, a `factory` with the shape `&[serde_json::Value] -> Result<Box<dyn SceneSource>, String>`, and a `model` mapper with the shape `&[serde_json::Value] -> BTreeMap<String, bead_core::Value>` that turns arguments into a store patch for an already-open window.
 
 The framework owns window configure/resize, rendering, input routing, and close lifecycle. Keyboard, pointer, scroll, and cursor events use the same `UiEvent` model as panels. Closing retires the window's source, renderer, and buffers; a window is created only when opened. Hosts own route names, settings schemas, persistence, and process policy.
+
+A window's preferred-scale and configure handlers only mark its relayout due; the first mark queues one event-loop idle, which runs after every event of that dispatch and posts one `Relayout` at the latest size and scale, so a scale step that sends both together (sway) lays out and draws in full once instead of first drawing a stale full frame at the old size (B0631: scale-phase main-thread cycles -42 % hello-window, -48 % kit-gallery, -47 % graph-demo).
