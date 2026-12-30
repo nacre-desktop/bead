@@ -151,6 +151,11 @@ pub(super) fn panel_geom(
     .inspect(|line| println!("{line}"))
 }
 /// Logical surface size for a content-sized scene (same rule as a panel's).
+/// Where a top or bottom overlay starts across its surface. One with its own position keeps its inset: a compositor may
+/// trim the part of that surface past the output's edge, and centring in the rest moved the content off its place.
+fn centered_x(positioned: bool, surface: u32, content: f32) -> Option<f32> {
+    (!positioned).then(|| ((surface as f32 - content) / 2.).max(0.))
+}
 fn content_size(scene: &Scene) -> (u32, u32) {
     let height = scene.bounds.y + scene.bounds.h + scene.offset.1;
     (
@@ -784,12 +789,10 @@ impl App {
             animating = active;
             scene.offset = (32. + dx, 32. + dy);
 
-            if matches!(motion.edge, bead_core::Edge::Top | bead_core::Edge::Bottom) {
-                scene.offset.0 = if o.open {
-                    ((o.size.0 as f32 - scene.width) / 2.).max(0.)
-                } else {
-                    prior_x
-                };
+            if matches!(motion.edge, bead_core::Edge::Top | bead_core::Edge::Bottom)
+                && let Some(x) = centered_x(o.position.is_some(), o.size.0, scene.width)
+            {
+                scene.offset.0 = if o.open { x } else { prior_x };
             }
         }
         o.offset = scene.offset;
@@ -1076,6 +1079,14 @@ impl Overlays {
 #[cfg(test)]
 mod tests {
     use bead_core::animation::{Animations, Curve};
+
+    #[test]
+    fn a_positioned_overlay_is_not_centred_in_a_trimmed_surface() {
+        // 380 px of content in a 444 px surface, trimmed to 422 at the output's right edge.
+        assert_eq!(super::centered_x(true, 422, 380.), None);
+        assert_eq!(super::centered_x(false, 444, 380.), Some(32.));
+        assert_eq!(super::centered_x(false, 300, 380.), Some(0.));
+    }
 
     /// One display refresh at 120 Hz, the owner's laptop.
     const VBLANK: f64 = 1. / 120.;
