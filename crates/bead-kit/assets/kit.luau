@@ -29,8 +29,10 @@ return function(ui, tokens)
         assert(e=="top" or e=="bottom" or e=="left" or e=="right", "edge needs top/bottom/left/right")
         return e
     end
+    -- A plain label is centred, unless the button has parts of its own or places it with `padding_left`.
     function kit.Button(p)
-        return ui.Button(props(p,{height=40,padding=tokens.spacing.sm,radius=tokens.radii.small,press_scale=.97,
+        local plain=p.text~=nil and p.padding_left==nil and p[1]==nil
+        return ui.Button(props(p,{text_align=plain and "center" or nil,height=40,padding=tokens.spacing.sm,radius=tokens.radii.small,press_scale=.97,
             font_size=tokens.text.body*4/3,fill="surfaceContainer",color="onSurface",hover_fill="surfaceContainerHigh"}))
     end
     function kit.IconButton(p)
@@ -429,10 +431,9 @@ return function(ui, tokens)
     function kit.ActionButton(p)
         local height=p.height or 36
         local armed=p.on_activate~=nil
-        return kit.Button{id=p.id,height=height,grow=1,padding=0,padding_top=(height-24)/2,radius=tokens.radii.full,justify="center",align="center",
+        return kit.Button{id=p.id,height=height,grow=1,padding=0,radius=tokens.radii.full,
             fill=ui.alpha(p.primary and "primaryVivid" or "surfaceContainerHigh",armed and 1 or .4),aria_label=p.label,on_activate=p.on_activate,
-            ui.Text{id=p.id.."-label",text=p.label,height=24,grow=1,font_size=tokens.text.body*4/3,text_align="center",
-                color=p.primary and armed and "onPrimaryVivid" or (armed and "onSurface" or "onSurfaceVariant")}}
+            text=p.label,color=p.primary and armed and "onPrimaryVivid" or (armed and "onSurface" or "onSurfaceVariant")}
     end
     -- Row button that asks again in place: while `confirming` it shows `confirm_label` in the error
     -- colour with the same glyph and runs `on_confirm`; otherwise `label` runs `on_activate`.
@@ -768,7 +769,7 @@ return function(ui, tokens)
         local on=p.enabled~=false
         local buttons={}
         for i,o in ipairs(p.options) do
-            buttons[i]=kit.Button{id="option-"..i,text=o.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,
+            buttons[i]=kit.Button{id="option-"..i,text=o.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,text_align="center",
                 width=sp.xxl+(utf8.len(o.label) or 4)*8,selected=o.selected,
                 fill=o.selected and "primaryContainer" or "surfaceContainer",color=o.selected and "onPrimaryContainer" or "onSurface",
                 hover_fill=o.selected and hover_tint("primaryContainer") or nil,aria_label=p.label..": "..o.label,on_activate=maybe(ui.action(p.on_change,o.id),on and o.enabled~=false)}
@@ -914,7 +915,7 @@ return function(ui, tokens)
                     fill=b.selected and "primaryContainer" or "surfaceContainer",color=b.selected and "onPrimaryContainer" or "onSurface",
                     hover_fill=b.selected and hover_tint("primaryContainer") or nil}
             else
-                buttons[#buttons+1]=kit.Button{id="button-"..i,text=b.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,
+                buttons[#buttons+1]=kit.Button{id="button-"..i,text=b.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,text_align="center",
                     width=sp.xxl+(utf8.len(b.label) or 4)*8,selected=b.selected,
                     fill=b.selected and "primaryContainer" or "surfaceContainer",color=b.selected and "onPrimaryContainer" or "onSurface",
                     hover_fill=b.selected and hover_tint("primaryContainer") or nil,aria_label=p.title..": "..b.label,on_activate=action}
@@ -1152,7 +1153,7 @@ return function(ui, tokens)
         for _,line in ipairs(lines) do
             for j,item in ipairs(line) do
                 line[j]=kit.Button{id=item.id,height=32,padding=sp.xs,radius=p.radius,padding_left=sp.md,padding_right=sp.md,shrink=0,
-                    width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,selected=item.selected,
+                    width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,text_align="center",selected=item.selected,
                     fill=item.selected and "primaryContainer" or "surfaceContainer",color=item.selected and "onPrimaryContainer" or "onSurface",
                     hover_fill=item.selected and hover_tint("primaryContainer") or nil,
                     aria_label=item.label,on_activate=maybe(ui.action(p.on_change,p.change_arg and p.change_arg(item.id) or item.id),item.enabled~=false)}

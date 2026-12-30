@@ -5,7 +5,12 @@
 //! committed scene directly without re-running Luau; data, highlight and style changes arrive
 //! through ordinary materialization and are reconciled by id. Keyboard: the canvas is
 //! focusable; arrows walk a focused node, Enter activates it, Escape clears it.
-use crate::{Diagnostic, Node, Session, graph_data::GraphResource, layout::Source};
+use crate::{
+    Diagnostic, Node, Session,
+    graph_data::GraphResource,
+    graph_depth::{Depth, Star},
+    layout::Source,
+};
 use bead_core::{
     Value,
     graph::{Grid, Point, Replace, Snapshot, Worker},
@@ -41,6 +46,10 @@ pub struct GraphData {
     pub highlight: Vec<String>,
     /// Revision counter: a change re-frames the camera on all nodes (spec 0232).
     pub fit: u64,
+    /// Show the graph in 3D: a drag turns it instead of panning.
+    pub depth: bool,
+    /// Node id to select and bring to the front (3D) or the middle; each new id moves once.
+    pub look: Option<String>,
     pub on_hover: Option<String>,
     pub on_select: Option<String>,
     pub on_activate: Option<String>,
@@ -90,12 +99,23 @@ impl GraphData {
                 .map(|n| n as u64)
                 .ok_or_else(|| source.error("fit must be a revision number"))?,
         };
+        let depth = match p("depth") {
+            None | Some(Json::Null) => false,
+            Some(Json::Bool(depth)) => *depth,
+            Some(_) => return Err(source.error("depth must be true or false")),
+        };
+        let look = match p("look") {
+            None | Some(Json::Null) => None,
+            Some(v) => Some(id(v).ok_or_else(|| source.error("look must be a node id"))?),
+        };
         let name = |property: &str| Ok::<_, Diagnostic>(action(property)?.map(|(name, _)| name));
         Ok(Self {
             topology,
             style,
             highlight,
             fit,
+            depth,
+            look: look.filter(|id| !id.is_empty()),
             on_hover: name("on_hover")?,
             on_select: name("on_select")?,
             on_activate: name("on_activate")?,
@@ -178,6 +198,8 @@ struct Press {
     node: Option<u32>,
     origin: [f32; 2],
     camera: Camera,
+    /// Yaw and pitch at the press, in 3D.
+    angle: [f32; 2],
     moved: bool,
 }
 pub(crate) struct Canvas {
@@ -209,7 +231,13 @@ pub(crate) struct Canvas {
     /// Camera centre glide towards an off-screen focused node.
     pan: Option<([f32; 2], [f32; 2], Instant)>,
     press: Option<Press>,
+    /// The 3D view; `positions` then holds its projection.
+    depth: Option<Depth>,
+    /// The `look` id already shown.
+    looked: Option<String>,
 }
+/// How much closer than the whole graph a `look` brings the camera.
+const LOOK_ZOOM: f32 = 3.;
 /// Screen padding around a fitted graph, plus room right of the nodes for their labels.
 const FIT_MARGIN: f32 = 16.;
 /// The camera that frames all nodes with `FIT_MARGIN` and a label allowance on the right.
@@ -234,6 +262,15 @@ fn fit_camera(rect: Rect, positions: &[Point], radii: &[f32]) -> Camera {
         ],
         zoom,
     }
+}
+fn stars(topology: &GraphResource) -> Vec<Star<'_>> {
+    let nodes = topology.nodes.iter();
+    nodes
+        .map(|node| Star {
+            name: &node.label,
+            group: node.group,
+        })
+        .collect()
 }
 fn seed_position(i: usize, n: usize) -> Point {
     // A deterministic scatter sized to the node count, so a fresh graph starts spread out.
@@ -287,6 +324,8 @@ impl Canvas {
             last_click: None,
             pan: None,
             press: None,
+            depth: None,
+            looked: None,
         };
         canvas.reconcile(data, style);
         Ok(canvas)
@@ -294,7 +333,7 @@ impl Canvas {
     /// Apply new view data: positions, hover and selection follow ids, new nodes start near
     /// a placed neighbour and settle locally, renames and style changes never reach the worker.
     fn reconcile(&mut self, data: &Arc<GraphData>, style: GraphStyle) {
-        let (old, new) = (&self.data.topology, &data.topology);
+        let (old, new) = (&self.data.topology.clone(), &data.topology);
         let old_fit = self.data.fit;
         let same_ids = || {
             old.nodes.len() == new.nodes.len()
@@ -319,12 +358,13 @@ impl Canvas {
                 press.node = remap(press.node);
             }
             let n = new.nodes.len();
+            let placed = self.layout().clone();
             let mut positions: Vec<Point> = new
                 .nodes
                 .iter()
                 .map(|node| {
                     old.index(&node.id)
-                        .map_or([f32::NAN; 2], |i| self.positions[i as usize])
+                        .map_or([f32::NAN; 2], |i| placed[i as usize])
                 })
                 .collect();
             let mut hot: Vec<bool> = positions.iter().map(|p| !p[0].is_finite()).collect();
@@ -349,7 +389,7 @@ impl Canvas {
                     None => seed_position(i, n),
                 };
             }
-            if self.positions.len() == n && !hot.contains(&true) {
+            if placed.len() == n && !hot.contains(&true) {
                 // Only edges changed: everything may settle again, nothing is reseeded.
                 hot.fill(true);
             }
@@ -359,6 +399,27 @@ impl Canvas {
                 hot,
             });
             self.positions = positions.into();
+            if let Some(depth) = &mut self.depth {
+                depth.stop();
+                depth.replace(self.positions.clone(), &stars(new), &new.edges);
+                self.project();
+            }
+        }
+        if data.depth != self.depth.is_some() {
+            self.depth = if data.depth {
+                let still = bead_core::animation::reduced_motion();
+                Some(Depth::new(
+                    self.positions.clone(),
+                    &stars(new),
+                    &new.edges,
+                    still,
+                ))
+            } else {
+                self.positions = self.layout().clone();
+                None
+            };
+            self.project();
+            (self.fitted, self.user_moved, self.pan) = (false, false, None);
         }
         if !Arc::ptr_eq(old, new) || data.highlight != self.data.highlight {
             let mut mask = vec![false; new.nodes.len() * usize::from(!data.highlight.is_empty())];
@@ -376,6 +437,56 @@ impl Canvas {
         self.style = style;
         self.data = data.clone();
     }
+    /// The layout's positions: what the worker knows, before any projection.
+    fn layout(&self) -> &Arc<[Point]> {
+        self.depth.as_ref().map_or(&self.positions, |d| &d.flat)
+    }
+    /// Refresh everything drawn from the positions, projecting them first in 3D.
+    fn project(&mut self) {
+        if let Some(depth) = &mut self.depth {
+            self.positions = depth.project();
+        }
+        self.radii_dirty = true;
+        self.colors_dirty = true;
+        self.geometry_dirty = true;
+        self.hit_grid_dirty = true;
+    }
+    /// Select a new `look` node and move to it once it exists; call after `fit()`.
+    fn look(&mut self) {
+        if self.data.look == self.looked {
+            return;
+        }
+        let Some(id) = self.data.look.clone() else {
+            self.looked = None;
+            return;
+        };
+        let Some(i) = self.data.topology.index(&id).filter(|_| self.fitted) else {
+            return;
+        };
+        self.looked = Some(id);
+        (self.selected, self.focus) = (Some(i), Some(i));
+        let from = (self.camera.center, self.camera.zoom);
+        let whole = fit_camera(self.rect, &self.positions, &self.geometry.radii).zoom;
+        if let Some(depth) = &mut self.depth {
+            let still = bead_core::animation::reduced_motion();
+            depth.fly(i as usize, from, (whole * LOOK_ZOOM).clamp(0.05, 8.), still);
+            self.pan = None;
+        } else {
+            self.pan = Some((from.0, self.positions[i as usize], Instant::now()));
+        }
+        self.user_moved = true;
+    }
+    /// Advance the 3D turn; true when it moved.
+    fn tick_depth(&mut self, now: Instant) -> bool {
+        let Some(depth) = self.depth.as_mut().filter(|d| d.moving()) else {
+            return false;
+        };
+        if let Some((center, zoom)) = depth.tick(now) {
+            self.camera = Camera { center, zoom };
+        }
+        self.project();
+        true
+    }
     /// Consume at most one layout snapshot; true when positions changed.
     fn pull(&mut self) -> bool {
         let Some(snapshot) = self.worker.take_snapshot() else {
@@ -387,6 +498,12 @@ impl Canvas {
         if snapshot.command_revision < self.command_revision
             || snapshot.positions.len() != self.positions.len()
         {
+            return false;
+        }
+        if let Some(depth) = &mut self.depth {
+            // Kept for the way back to 2D; the cloud has its own layout.
+            depth.flat = snapshot.positions;
+            self.settled_fit |= snapshot.settled;
             return false;
         }
         self.positions = snapshot.positions;
@@ -410,24 +527,33 @@ impl Canvas {
         if self.geometry_dirty {
             let colors = if !self.colors_dirty {
                 self.geometry.colors.clone()
-            } else if self.style.group_count == 0 {
+            } else if self.style.group_count == 0 && self.depth.is_none() {
                 Arc::default()
             } else {
                 let style = &self.style;
                 // Group n takes entry (n - 1) % count, so a short list wraps.
                 let color = |group: u16| match usize::from(group) {
-                    0 => style.node,
+                    g if g == 0 || style.group_count == 0 => style.node,
                     g => style.groups[(g - 1) % usize::from(style.group_count)],
                 };
                 let nodes = &self.data.topology.nodes;
-                nodes.iter().map(|node| color(node.group)).collect()
+                let far = |(i, mut color): (usize, [u8; 4])| {
+                    if let Some(depth) = &self.depth {
+                        color[3] = (f32::from(color[3]) * depth.alpha(i)) as u8;
+                    }
+                    color
+                };
+                let colors = nodes.iter().map(|node| color(node.group));
+                colors.enumerate().map(far).collect()
             };
             let radii = if self.radii_dirty {
                 let r = self.style.node_radius;
                 let nodes = &self.data.topology.nodes;
+                let near = |i: usize| self.depth.as_ref().map_or(1., |d| d.scale[i]);
                 nodes
                     .iter()
-                    .map(|node| r * node.weight.clamp(0.25, 16.).sqrt())
+                    .enumerate()
+                    .map(|(i, node)| r * node.weight.clamp(0.25, 16.).sqrt() * near(i))
                     .collect()
             } else {
                 self.geometry.radii.clone()
@@ -458,7 +584,13 @@ impl Canvas {
         let cap =
             (usize::from(self.style.max_labels) + usize::from(self.focus.is_some())).min(remaining);
         let zoomed = self.camera.zoom >= self.style.label_zoom;
-        let by_weight = self.data.topology.priority.iter().copied();
+        // In 3D the back half keeps its labels to itself.
+        let front = |i: &u32| {
+            self.depth
+                .as_ref()
+                .is_none_or(|d| d.scale[*i as usize] >= 1.)
+        };
+        let by_weight = self.data.topology.priority.iter().copied().filter(front);
         let candidates = [self.focus, self.hover, self.selected]
             .into_iter()
             .flatten()
@@ -657,6 +789,7 @@ impl Session {
         for (id, canvas) in &mut self.graphs {
             let geometry = canvas.geometry();
             canvas.fit();
+            canvas.look();
             let Some(index) = graph_primitive(scene, id) else {
                 continue;
             };
@@ -699,7 +832,7 @@ impl Session {
     pub(crate) fn graph_deadline(&self) -> Option<Instant> {
         self.graphs
             .values()
-            .any(|c| c.pan.is_some())
+            .any(|c| c.pan.is_some() || c.depth.as_ref().is_some_and(Depth::moving))
             .then(|| Instant::now() + self.frame_interval)
     }
     /// Patch the committed scene with the newest layout, camera and interaction state.
@@ -713,6 +846,7 @@ impl Session {
         for canvas in self.graphs.values_mut() {
             snapshots |= canvas.pull();
             snapshots |= canvas.tick_pan(now);
+            snapshots |= canvas.tick_depth(now);
         }
         if !snapshots && !force {
             return Ok(None);
@@ -797,6 +931,7 @@ impl Session {
             node: canvas.hit(x, y),
             origin: [x, y],
             camera: canvas.camera,
+            angle: canvas.depth.as_ref().map_or([0.; 2], |d| d.angle),
             moved: false,
         });
         true
@@ -819,11 +954,16 @@ impl Session {
             return Ok(Some(None));
         }
         press.moved = true;
-        let start = press.camera;
-        canvas.camera.center = [
-            start.center[0] - dx / start.zoom,
-            start.center[1] - dy / start.zoom,
-        ];
+        let (start, angle) = (press.camera, press.angle);
+        if let Some(depth) = &mut canvas.depth {
+            depth.drag(angle, dx, dy);
+            canvas.project();
+        } else {
+            canvas.camera.center = [
+                start.center[0] - dx / start.zoom,
+                start.center[1] - dy / start.zoom,
+            ];
+        }
         canvas.user_moved = true;
         self.graph_frame(true).map(Some)
     }
@@ -945,6 +1085,9 @@ impl Session {
             zoom,
         };
         canvas.user_moved = true;
+        if let Some(depth) = &mut canvas.depth {
+            depth.stop();
+        }
         self.graph_frame(true).map(Some)
     }
 }
@@ -1140,6 +1283,47 @@ return ui.Column{{id="root",width=400,height=300,
         assert_eq!(s.graphs["root.canvas"].focus, Some(1));
     }
 
+    #[test]
+    fn depth_turns_on_drag_and_look_brings_a_node_to_the_front() {
+        let source =
+            |extra: &str| view("Beta").replace("highlight=", &format!("{extra},highlight="));
+        let (f, mut s) = session_with(&source("depth=true"));
+        let show = |s: &mut Session, extra: &str| {
+            fs::write(f.0.join("ui/main.luau"), source(extra)).unwrap();
+            let scene = s.reload().unwrap();
+            s.commit(scene);
+        };
+        settle(s.graphs.get_mut("root.canvas").unwrap());
+        let c = &s.graphs["root.canvas"];
+        let (angle, center) = (c.depth.as_ref().unwrap().angle, c.camera.center);
+        assert!(
+            s.graph_deadline().is_some(),
+            "the opening turn asks for frames"
+        );
+        // A drag turns the cloud; the camera stays and the turn ends.
+        let (x, y) = empty_point(&s);
+        assert!(s.graph_press(x, y));
+        s.graph_drag(x + 50., y).unwrap().unwrap().unwrap();
+        s.graph_release().unwrap();
+        let c = &s.graphs["root.canvas"];
+        assert_ne!(c.depth.as_ref().unwrap().angle, angle);
+        assert_eq!(c.camera.center, center);
+        assert!(s.graph_deadline().is_none(), "a still cloud asks for none");
+        // Look selects the node and ends with it in the middle, facing the viewer.
+        show(&mut s, r#"depth=true,look="c""#);
+        assert_eq!(s.graphs["root.canvas"].selected, Some(2));
+        let c = s.graphs.get_mut("root.canvas").unwrap();
+        assert!(c.tick_depth(Instant::now() + Duration::from_secs(5)));
+        let (px, py) = screen(&s, 2);
+        assert!((px - 200.).hypot(py - 150.) < 1., "at {px},{py}");
+        let c = s.graphs.get_mut("root.canvas").unwrap();
+        c.geometry();
+        assert_eq!(c.hit(px, py), Some(2), "picking follows the projection");
+        // Back to 2D: the layout's own positions return.
+        let flat = c.layout().clone();
+        show(&mut s, "depth=false");
+        assert_eq!(s.graphs["root.canvas"].positions, flat);
+    }
     #[test]
     fn arrows_prefer_a_linked_node_in_the_cone_and_stay_when_it_is_empty() {
         // From o: e (linked) and the nearer n lie to the right, u above; nothing left or below.

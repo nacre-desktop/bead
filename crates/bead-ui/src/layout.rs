@@ -213,6 +213,8 @@ pub const PROPERTIES: &[&str] = &[
     "style",
     "highlight",
     "fit",
+    "depth",
+    "look",
     "on_hover",
     "on_select",
 ];
@@ -2296,14 +2298,27 @@ pub fn layout(
         {
             let padding = l.padding;
             let input_empty = view.kind == Widget::TextInput && view.text.is_empty();
+            let mut rect = Rect::new(
+                r.x + padding.left,
+                r.y + padding.top,
+                (r.w - padding.left - padding.right).max(1.),
+                (r.h - padding.top - padding.bottom).max(1.),
+            );
+            // Text paints from the top of its box. A button's one-line label goes in the middle of
+            // it, unless uneven padding places it on purpose.
+            let line = view.font_size * 1.4;
+            if view.kind == Widget::Button
+                && padding.top == padding.bottom
+                && rect.h < 2. * line
+                && !view.text.contains('\n')
+            {
+                // In eighths of a pixel, so that a scrolled and a laid out label land on the same spot.
+                rect.y += ((rect.h - line) * 4.).round() / 8.;
+                rect.h = line;
+            }
             emit(
                 Primitive::Text {
-                    rect: Rect::new(
-                        r.x + padding.left,
-                        r.y + padding.top,
-                        (r.w - padding.left - padding.right).max(1.),
-                        (r.h - padding.top - padding.bottom).max(1.),
-                    ),
+                    rect,
                     text: if input_empty {
                         view.placeholder.clone()
                     } else if view.masked && view.input.is_some() {
