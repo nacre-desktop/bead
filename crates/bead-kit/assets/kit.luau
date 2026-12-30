@@ -759,7 +759,7 @@ return function(ui, tokens)
         local on=p.enabled~=false
         local buttons={}
         for i,o in ipairs(p.options) do
-            buttons[i]=kit.Button{id="option-"..i,text=o.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,
+            buttons[i]=kit.Button{id="option-"..i,text=o.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,text_align="center",
                 width=sp.xxl+(utf8.len(o.label) or 4)*8,selected=o.selected,
                 fill=o.selected and "primaryContainer" or "surfaceContainer",color=o.selected and "onPrimaryContainer" or "onSurface",
                 aria_label=p.label..": "..o.label,on_activate=maybe(ui.action(p.on_change,o.id),on and o.enabled~=false)}
@@ -887,7 +887,7 @@ return function(ui, tokens)
                 buttons[#buttons+1]=kit.IconButton{id="button-"..i,text=b.icon,selected=b.selected,aria_label=b.label,on_activate=action,
                     fill=b.selected and "primaryContainer" or "surfaceContainer",color=b.selected and "onPrimaryContainer" or "onSurface"}
             else
-                buttons[#buttons+1]=kit.Button{id="button-"..i,text=b.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,
+                buttons[#buttons+1]=kit.Button{id="button-"..i,text=b.label,height=32,padding=sp.xs,padding_left=sp.sm,padding_right=sp.sm,shrink=0,text_align="center",
                     width=sp.xxl+(utf8.len(b.label) or 4)*8,selected=b.selected,
                     fill=b.selected and "primaryContainer" or "surfaceContainer",color=b.selected and "onPrimaryContainer" or "onSurface",
                     aria_label=p.title..": "..b.label,on_activate=action}
@@ -1123,7 +1123,7 @@ return function(ui, tokens)
         for i,item in ipairs(p.items) do
             if not line or #line>=(p.per_row or 4) then line={};table.insert(lines,line) end
             table.insert(line,kit.Button{id=item.id,height=32,padding=sp.xs,radius=p.radius,padding_left=sp.md,padding_right=sp.md,shrink=0,
-                width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,selected=item.selected,
+                width=(item.width or 2*sp.md+8+(utf8.len(item.label) or 4)*9),text=item.label,text_align="center",selected=item.selected,
                 fill=item.selected and "primaryContainer" or "surfaceContainer",color=item.selected and "onPrimaryContainer" or "onSurface",
                 aria_label=item.label,on_activate=maybe(ui.action(p.on_change,p.change_arg and p.change_arg(item.id) or item.id),item.enabled~=false)})
         end

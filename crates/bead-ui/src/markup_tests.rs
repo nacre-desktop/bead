@@ -89,6 +89,31 @@ return ui.Box{{id="root",width=160,height=80,
 }
 
 #[test]
+fn a_buttons_one_line_label_sits_in_the_middle_of_its_height() {
+    let row = |props: &str| {
+        let f = markup_fixture(&format!(
+            r#"ui.Panel{{id="view",width=200,height=100,ui.Button{{id="b",position="absolute",left=0,top=0,text="Join",width=90,font_size=10,{props}}}}}"#
+        ));
+        let mut s = session(&f);
+        let scene = s.reload().unwrap();
+        let label = scene.primitives.iter().find_map(|p| match p {
+            Primitive::Text { rect, text, .. } if text == "Join" => Some(*rect),
+            _ => None,
+        });
+        label.unwrap()
+    };
+    // Even padding: centred, taller or shorter than the line. Uneven padding and more lines: from the top.
+    for (props, y, h) in [
+        ("height=32,padding=4", 9., 14.),
+        ("height=20,padding=4", 3., 14.),
+        ("height=32,padding=0,padding_top=5", 5., 27.),
+        ("height=60,padding=4", 4., 52.),
+    ] {
+        let rect = row(props);
+        assert_eq!((rect.y, rect.h), (y, h), "{props}");
+    }
+}
+#[test]
 fn transfer_capture_is_focus_independent_thresholded_and_carries_drop_payload() {
     let (_f, mut s) = transfer_fixture();
     let (x, y) = node_center(&s, "source");
