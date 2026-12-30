@@ -29,8 +29,10 @@ return function(ui, tokens)
         assert(e=="top" or e=="bottom" or e=="left" or e=="right", "edge needs top/bottom/left/right")
         return e
     end
+    -- A plain label is centred, unless the button has parts of its own or places it with `padding_left`.
     function kit.Button(p)
-        return ui.Button(props(p,{height=40,padding=tokens.spacing.sm,radius=tokens.radii.small,press_scale=.97,
+        local plain=p.text~=nil and p.padding_left==nil and p[1]==nil
+        return ui.Button(props(p,{text_align=plain and "center" or nil,height=40,padding=tokens.spacing.sm,radius=tokens.radii.small,press_scale=.97,
             font_size=tokens.text.body*4/3,fill="surfaceContainer",color="onSurface",hover_fill="surfaceContainerHigh"}))
     end
     function kit.IconButton(p)
