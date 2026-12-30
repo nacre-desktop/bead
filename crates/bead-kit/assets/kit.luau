@@ -429,10 +429,9 @@ return function(ui, tokens)
     function kit.ActionButton(p)
         local height=p.height or 36
         local armed=p.on_activate~=nil
-        return kit.Button{id=p.id,height=height,grow=1,padding=0,padding_top=(height-24)/2,radius=tokens.radii.full,justify="center",align="center",
+        return kit.Button{id=p.id,height=height,grow=1,padding=0,radius=tokens.radii.full,
             fill=ui.alpha(p.primary and "primaryVivid" or "surfaceContainerHigh",armed and 1 or .4),aria_label=p.label,on_activate=p.on_activate,
-            ui.Text{id=p.id.."-label",text=p.label,height=24,grow=1,font_size=tokens.text.body*4/3,text_align="center",
-                color=p.primary and armed and "onPrimaryVivid" or (armed and "onSurface" or "onSurfaceVariant")}}
+            text=p.label,color=p.primary and armed and "onPrimaryVivid" or (armed and "onSurface" or "onSurfaceVariant")}
     end
     -- Row button that asks again in place: while `confirming` it shows `confirm_label` in the error
     -- colour with the same glyph and runs `on_confirm`; otherwise `label` runs `on_activate`.
