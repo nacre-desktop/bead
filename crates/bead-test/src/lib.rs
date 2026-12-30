@@ -228,6 +228,13 @@ impl Harness {
         }
         Ok(())
     }
+    /// Simulates a host wakeup without new values: a due animation, or a graph's layout.
+    pub fn wake(&mut self) -> Result<()> {
+        if let Some(scene) = self.session.update_model(BTreeMap::new())? {
+            self.commit(scene)?;
+        }
+        Ok(())
+    }
     pub fn script(&mut self, inputs: impl IntoIterator<Item = Input>) -> Result<()> {
         for input in inputs {
             let scene = match input {

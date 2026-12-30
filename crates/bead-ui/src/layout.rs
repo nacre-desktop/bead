@@ -213,6 +213,8 @@ pub const PROPERTIES: &[&str] = &[
     "style",
     "highlight",
     "fit",
+    "depth",
+    "look",
     "on_hover",
     "on_select",
 ];

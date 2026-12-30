@@ -5,6 +5,7 @@ pub mod frontend;
 mod generation;
 mod graph;
 mod graph_data;
+mod graph_depth;
 pub mod i18n;
 pub mod input;
 mod interaction;
