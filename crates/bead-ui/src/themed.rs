@@ -2,6 +2,7 @@
 //! Palette-templated SVG images (B0056). A file named `*.themed.svg` carries `@role@` tokens (a palette
 //! role) or `@role+@` (the role lifted to readable contrast on the surface); the live palette fills them
 //! when a scene is materialized, so an icon follows the wallpaper palette like any palette fill.
+//! `@a|b|t@` mixes two colours, and `@fold|a|b|t|light|shade@` paints one face of a folded sheet (see `fold`).
 use bead_render::Palette;
 use std::path::{Path, PathBuf};
 
@@ -30,8 +31,68 @@ fn token_color(token: &str, palette: &Palette) -> Result<[u8; 4], String> {
                 (f64::from(a[i]) * (1. - amount) + f64::from(b[i]) * amount).round() as u8
             }))
         }
+        ["fold", a, b, t, light, shade] | ["fold", a, b, t, light, shade, "open"] => {
+            let number = |text: &str, range: std::ops::RangeInclusive<f64>| {
+                text.parse::<f64>()
+                    .ok()
+                    .filter(|v| range.contains(v))
+                    .ok_or("SVG fold needs t in 0..1 and light in -1..1")
+            };
+            Ok(fold(
+                mix(color(a)?, color(b)?, number(t, 0. ..=1.)?),
+                number(light, -1. ..=1.)?,
+                mix(color(shade)?, [12, 10, 16, 255], 0.72),
+                luminance(palette.get("surface").map_err(|e| e.to_string())?) > 0.5,
+                parts.len() == 7,
+            ))
+        }
         _ => Err("SVG mix needs base|overlay|amount".into()),
     }
+}
+
+fn mix(a: [u8; 4], b: [u8; 4], t: f64) -> [u8; 4] {
+    std::array::from_fn(|i| {
+        (f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t).round() as u8
+    })
+}
+/// Darker in its own hue, never grey.
+fn deepen(color: [u8; 4], amount: f64) -> [u8; 4] {
+    std::array::from_fn(|i| {
+        if i == 3 {
+            return color[3];
+        }
+        (255. * (f64::from(color[i]) / 255.).powf(1. + 2.1 * amount)).round() as u8
+    })
+}
+/// One face of a folded sheet. `light` above 0 turns it toward white (half as far on a light surface), below 0
+/// deepens it and pulls it toward `shade`. A luminance ceiling then keeps lit and shaded faces apart on any
+/// palette; `open` leaves it off, for a highlight.
+fn fold(face: [u8; 4], light: f64, shade: [u8; 4], on_light: bool, open: bool) -> [u8; 4] {
+    let color = if light < 0. {
+        mix(deepen(face, -light), shade, -light * 0.62)
+    } else {
+        mix(face, [255; 4], if on_light { light / 2. } else { light })
+    };
+    let ceiling = match (light < 0., on_light) {
+        (true, true) => 0.11,
+        (true, false) => 0.21,
+        (false, true) => 0.38,
+        (false, false) => 1.,
+    };
+    if open || luminance(color) <= ceiling {
+        return color;
+    }
+    let deep = deepen(color, 1.);
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..12 {
+        let middle = (low + high) / 2.;
+        if luminance(mix(color, deep, middle)) <= ceiling {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    mix(color, deep, high)
 }
 
 fn luminance([r, g, b, _]: [u8; 4]) -> f64 {
@@ -231,5 +292,65 @@ mod tests {
         );
         assert!(token_color("primary|#ffffff|NaN", &p).is_err());
         assert!(token_color("primary|#ffffff|1.1", &p).is_err());
+    }
+
+    #[test]
+    fn fold_faces_stay_apart_on_dark_light_pale_and_grey_palettes() {
+        for surface in [[20, 18, 21, 255], [248, 245, 246, 255]] {
+            for hue in [
+                [236, 102, 49, 255],
+                [172, 228, 190, 255],
+                [255, 187, 242, 255],
+                [134, 136, 137, 255],
+                [0, 100, 195, 255],
+            ] {
+                let p = palette(&[("surface", surface), ("primary", hue)]);
+                let face = |light: &str| {
+                    luminance(
+                        token_color(&format!("fold|primary|primary|0.5|{light}|primary"), &p)
+                            .unwrap(),
+                    )
+                };
+                let (lit, shaded) = (face("0.42"), face("-0.22"));
+                assert!(
+                    (lit + 0.05) / (shaded + 0.05) > 1.5,
+                    "{surface:?} {hue:?}: {lit} {shaded}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn fold_lights_shades_and_validates() {
+        let p = palette(&[
+            ("surface", [20, 18, 21, 255]),
+            ("primary", [255, 158, 123, 255]),
+            ("vivid", [236, 102, 49, 255]),
+        ]);
+        let paint = |token: &str| token_color(token, &p);
+        assert_eq!(
+            paint("fold|primary|vivid|0|0|vivid").unwrap(),
+            [255, 158, 123, 255]
+        );
+        assert_eq!(
+            paint("fold|primary|vivid|0.5|0.42|vivid").unwrap(),
+            [250, 183, 157, 255]
+        );
+        assert_eq!(
+            paint("fold|primary|vivid|0.5|-0.22|vivid").unwrap(),
+            [216, 83, 46, 255]
+        );
+        // `open` keeps a highlight on a light surface from being held down.
+        let light = palette(&[("surface", [255; 4]), ("primary", [190, 200, 210, 255])]);
+        let held = token_color("fold|primary|primary|0|0.8|primary", &light).unwrap();
+        let open = token_color("fold|primary|primary|0|0.8|primary|open", &light).unwrap();
+        assert!(luminance(held) < 0.385 && luminance(open) > 0.6);
+        for bad in [
+            "fold|primary|vivid|2|0|vivid",
+            "fold|primary|vivid|0|-2|vivid",
+            "fold|primary|vivid|0|0|nope",
+            "fold|primary|vivid|0|0|vivid|shut",
+        ] {
+            assert!(paint(bad).is_err(), "{bad}");
+        }
     }
 }

@@ -35,3 +35,7 @@ Pixel and cache tests in `bead-render` (`lib.rs`), layout and tint-resolution te
 ## Host changes
 
 Hosts that construct `Primitive::Image` literals add `tint: None`. The Nacre bar replaces its stand-in badge with `kit.Badge` and passes `tint = "secondary"` on the title icon.
+
+## Folded sheets
+
+A `*.themed.svg` can paint artwork that looks folded: `@fold|a|b|t|light|shade@` is one face, `a` toward `b` by `t` (0..1). `light` (-1..1) above 0 turns the face toward white, half as far on a light surface; below 0 it deepens the face in its own hue and pulls it toward a near-black `shade`. A luminance ceiling picked by the surface (shaded faces 0.21 on dark and 0.11 on light surfaces, lit faces 0.38 on light surfaces) keeps the two sides of a fold apart on every palette. A seventh part, `open`, leaves the ceiling off for a highlight. `a`, `b` and `shade` are palette roles or `#rrggbb`. An icon drawn with one `fold` per face follows the wallpaper without any code in the host.
