@@ -5,7 +5,7 @@
 ```sh
 cargo build --release --locked -p bead-cli
 cargo build --release --locked -p bead-wayland --example private-pointer
-tools/tour/capture.sh /tmp/tour   # writes /tmp/tour/<name>.png and <name>.webp
+tools/tour/capture.sh /tmp/tour ~/Pictures/Wallpapers   # writes /tmp/tour/<name>.png and <name>.webp
 ```
 
 Run it in a throwaway container or VM, never inside your desktop session. It needs sway, swaybg, grim, dbus-run-session, curl, and python3 with Pillow (WebP) and fontTools. `SWAY` can name another sway binary, for example a copy without file capabilities where the container cannot grant them.
@@ -18,11 +18,14 @@ The examples name their faces and fall back to the system font without them. The
 
 No image comes from anywhere but this list.
 
-- Procedural, from [`art.py`](art.py) with fixed seeds: `topo.jpg` (terminal bar), `bauhaus.png` (launcher), `synthwave.jpg` (now playing), `pastel.jpg` (control centre), and the album art in `examples/tour-now-playing/view/art.jpg`.
-- Photos from Wikimedia Commons, all CC0 (public domain dedication), cropped to 16:9 and resized to 2560x1440:
-  - [`wallpapers/jellyfish.jpg`](wallpapers/jellyfish.jpg) (hero, system monitor): ["Celestial Jellyfish - photomotage"](https://commons.wikimedia.org/wiki/File:Celestial_Jellyfish_-_photomotage.jpg) by W.carter.
-  - [`wallpapers/coast.jpg`](wallpapers/coast.jpg) (dock): ["Still and clear sea"](https://commons.wikimedia.org/wiki/File:Still_and_clear_sea.jpg) by Jdszekeres.
-  - [`wallpapers/canyon.jpg`](wallpapers/canyon.jpg) (notification centre): ["Grand Canyon South Rim at Sunset"](https://commons.wikimedia.org/wiki/File:Grand_Canyon_South_Rim_at_Sunset.jpg) by Mgimelfarb.
-  - `examples/tour-lock/view/aurora.jpg` (the lock screen's own background): ["Aurora in Fairbanks"](https://commons.wikimedia.org/wiki/File:Aurora_in_Fairbanks.jpg) by Karthik Sridharan.
+- Procedural, from [`art.py`](art.py) with fixed seeds: `topo.jpg` (terminal bar), `bauhaus.png` (launcher), `synthwave.jpg` (now playing), and the album art in `examples/tour-now-playing/view/art.jpg`.
+- Wallpapers, which belong to their artists. They are not in this repository: put your own copies in the folder you give to `capture.sh`, under these names.
+  - `Lantern Sky` (hero): [Y_Y](https://www.pixiv.net/artworks/73634202)
+  - `Fisheye Rooftop` (dock): [Tanaka Hirotaka](https://x.com/tanakahirotaka)
+  - `Autumn Gate` (notification centre): [Shuu Illust](https://twitter.com/shuu_Illust/status/1876965799279366201)
+  - `Kronii` (system monitor): [Yog](https://www.pixiv.net/en/artworks/135508854)
+  - `Aquarium Room` (lock screen): [Lifeline](https://www.pixiv.net/en/artworks/80440526)
+  - `Pastel Bloom` (control centre): [防人](https://www.pixiv.net/artworks/97312103)
+- `examples/tour-lock/view/aurora.jpg`, the background that the lock screen example ships with (the picture uses a wallpaper instead): ["Aurora in Fairbanks"](https://commons.wikimedia.org/wiki/File:Aurora_in_Fairbanks.jpg) by Karthik Sridharan, CC0.
 
 Names, messages, tracks and readings in every tour app are made up.

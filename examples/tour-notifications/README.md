@@ -1,6 +1,6 @@
 # Tour: notification centre
 
-![A warm editorial notification centre: espresso cards with serif names, terracotta small caps and hairline rules, grouped by app, over a canyon at sunset.](../../docs/images/tour/notifications.webp)
+![A warm editorial notification centre: espresso cards with serif names, terracotta small caps and hairline rules, grouped by app, over an autumn tree in a round window.](../../docs/images/tour/notifications.webp)
 
 A notification centre in a warm editorial style. Closed, it is one toast with a "Show all" link; open, it is a dated page with the notifications grouped by app, a Quiet switch and Clear all.
 
@@ -13,4 +13,4 @@ bead run examples/tour-notifications
 - The layer sits on the right edge, reserves no space and takes input only on its cards.
 - The date comes from the `clock` desktop service; the notifications are **demo data** with made-up names.
 - Style: espresso, cream and terracotta from `palette.json`; names and headlines in Fraunces, text in Inter (both OFL).
-- Art: the photo is "Grand Canyon South Rim at Sunset" by Mgimelfarb, [CC0 on Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Grand_Canyon_South_Rim_at_Sunset.jpg). How the picture was taken: [`tools/tour`](../../tools/tour/README.md).
+- Art: the wallpaper in the picture is Autumn Gate Sun by [Shuu Illust](https://twitter.com/shuu_Illust/status/1876965799279366201). It belongs to its artist and is not part of Bead. How the picture was taken: [`tools/tour`](../../tools/tour/README.md).
