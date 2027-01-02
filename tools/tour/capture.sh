@@ -4,7 +4,10 @@
 # scale 2 (2560x1440) over its wallpaper; the hero runs five of them at once, re-themed by one palette.
 # Writes OUT_DIR/<name>.png (full frames) and OUT_DIR/<name>.webp (the pictures in docs/images/tour).
 #
-#   tools/tour/capture.sh OUT_DIR
+#   tools/tour/capture.sh OUT_DIR WALLPAPER_DIR
+#
+# WALLPAPER_DIR holds the wallpapers named below. They belong to their artists and are not in this repository:
+# tools/tour/README.md says where each one comes from. ONLY="dock lock" retakes just those pictures.
 #
 # Run it in a throwaway container or VM, never from a desktop session: it starts its own sway. It needs sway,
 # swaybg, grim, dbus-run-session, curl, python3 with Pillow and fontTools, and release builds of the
@@ -13,7 +16,8 @@
 #   cargo build --release --locked -p bead-wayland --example private-pointer
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OUT=$(realpath -m "${1:?usage: tools/tour/capture.sh OUT_DIR}")
+OUT=$(realpath -m "${1:?usage: tools/tour/capture.sh OUT_DIR WALLPAPER_DIR}")
+WALLS=$(realpath "${2:?usage: tools/tour/capture.sh OUT_DIR WALLPAPER_DIR}")
 BIN=${CARGO_TARGET_DIR:-$ROOT/target}/release
 WORK=$OUT/work
 TOUR=$ROOT/tools/tour
@@ -45,6 +49,7 @@ PY
 # the bar's cursor), then take one frame with grim. Every process lives inside that sway session and ends with it.
 shot() {
 	local name=$1 wall=$2 steps=$3 app
+	[[ -z ${ONLY:-} || " $ONLY " == *" $name "* ]] || return 0
 	shift 3
 	local dir=$WORK/$name
 	rm -rf "$dir" && mkdir -p "$dir" || return 1
@@ -71,16 +76,35 @@ shot() {
 
 fonts || { echo "fonts failed" >&2; exit 1; }
 python3 "$TOUR/art.py" "$WORK/art" || exit 1
-W=$TOUR/wallpapers A=$WORK/art E=examples
+A=$WORK/art E=examples
 rc=0
+# wall NAME: the wallpaper as a 2560x1440 picture without spaces in its path, filled and centred.
+wall() {
+	python3 - "$WALLS" "$1" "$A" <<'PY'
+import sys
+from pathlib import Path
+from PIL import Image, ImageOps
+found = sorted(Path(sys.argv[1]).glob(sys.argv[2] + ".*"))
+if not found:
+    sys.exit(f"no wallpaper named {sys.argv[2]} in {sys.argv[1]}")
+target = Path(sys.argv[3]) / (sys.argv[2].lower().replace(" ", "-") + ".png")
+ImageOps.fit(Image.open(found[0]).convert("RGB"), (2560, 1440), Image.LANCZOS).save(target, compress_level=1)
+PY
+}
+for name in "Fisheye Rooftop" "Autumn Gate" "Kronii" "Aquarium Room" "Pastel Bloom" "Lantern Sky"; do wall "$name" || exit 1; done
 shot bar "$A/topo.jpg" "p move 1237 17; p click; sleep 1; p move 640 420; even" $E/tour-bar || rc=1
-shot dock "$W/coast.jpg" "p move 534 668" $E/tour-dock || rc=1
+shot dock "$A/fisheye-rooftop.png" "p move 534 668" $E/tour-dock || rc=1
 shot launcher "$A/bauhaus.png" "p move 640 34; p click; sleep 1; p move 1000 650" $E/tour-launcher || rc=1
-shot notifications "$W/canyon.jpg" "p move 1210 154; p click; sleep 1; p move 300 420" $E/tour-notifications || rc=1
+shot notifications "$A/autumn-gate.png" "p move 1210 154; p click; sleep 1; p move 300 420" $E/tour-notifications || rc=1
 shot now-playing "$A/synthwave.jpg" "" $E/tour-now-playing || rc=1
-shot monitor "$W/jellyfish.jpg" "" $E/tour-monitor || rc=1
-shot lock "$A/topo.jpg" "" $E/tour-lock || rc=1
-shot control-centre "$A/pastel.jpg" "p move 1186 27; p click; sleep 1; p move 300 420" $E/tour-control-centre || rc=1
+shot monitor "$A/kronii.png" "" $E/tour-monitor || rc=1
+# The lock screen draws its own background: a copy of the app gets the wallpaper in place of its photo,
+# small enough for the 1 MiB limit on a package's files.
+rm -rf "$WORK/lock-app" && mkdir -p "$WORK/lock-app" && cp -r "$E/tour-lock" "$WORK/lock-app/" &&
+	python3 -c 'import sys; from PIL import Image; Image.open(sys.argv[1]).resize((1920, 1080), Image.LANCZOS).save(sys.argv[2], quality=85)' \
+		"$A/aquarium-room.png" "$WORK/lock-app/tour-lock/view/aurora.jpg" || rc=1
+shot lock "$A/topo.jpg" "" "$WORK/lock-app/tour-lock" || rc=1
+shot control-centre "$A/pastel-bloom.png" "p move 1186 27; p click; sleep 1; p move 300 420" $E/tour-control-centre || rc=1
 # The hero: five apps at once, each a copy with the hero palette in place of its own.
 mkdir -p "$WORK/hero-apps"
 for app in monitor now-playing notifications dock bar; do
@@ -88,7 +112,7 @@ for app in monitor now-playing notifications dock bar; do
 		cp "$TOUR/hero-palette.json" "$WORK/hero-apps/tour-$app/palette.json" || rc=1
 done
 H=$WORK/hero-apps
-shot hero "$W/jellyfish.jpg" "even" $H/tour-monitor $H/tour-now-playing $H/tour-notifications $H/tour-dock $H/tour-bar || rc=1
+shot hero "$A/lantern-sky.png" "even" $H/tour-monitor $H/tour-now-playing $H/tour-notifications $H/tour-dock $H/tour-bar || rc=1
 
 # WebP: the hero at 1920x1080, each tour picture cropped to its piece (16:9 boxes in physical px) at 1280x720.
 # The launcher's box starts below its strip, so the picture shows the panel without the strip's search button.

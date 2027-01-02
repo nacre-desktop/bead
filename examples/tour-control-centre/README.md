@@ -12,4 +12,4 @@ bead run examples/tour-control-centre
 - Toggles take a pastel container colour when on; the sliders are `kit.SliderTile` and the mode switch is `kit.Segment`. The focused workspace dot widens with `ui.animated`.
 - The clock comes from the `clock` desktop service. Every toggle, level and track is **demo data**; a real centre would bind the `network_devices`, `bluetooth_devices`, `audio` and `power` services ([services](../../docs/reference/services.md)).
 - Style: lavender, mint and rose on near-white from `palette.json`; the face is Nunito (OFL).
-- Art: the wallpaper in the picture is `pastel.jpg` from [`tools/tour/art.py`](../../tools/tour/art.py) (procedural, fixed seed). How the picture was taken: [`tools/tour`](../../tools/tour/README.md).
+- Art: the wallpaper in the picture is Pastel Bloom Tree by [防人](https://www.pixiv.net/artworks/97312103). It belongs to its artist and is not part of Bead. How the picture was taken: [`tools/tour`](../../tools/tour/README.md).

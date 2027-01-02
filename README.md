@@ -9,29 +9,29 @@ Bead draws it, animates it and reloads it live while you edit. Written in Rust, 
 
 <p align="center"><a href="#tour">Tour</a> · <a href="#quick-start">Quick start</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="#documentation">Documentation</a> · <a href="LICENSE">MIT licence</a></p>
 
-![A desktop at output scale 2: a terminal-style top bar, a system monitor with graphs on the left, a notification and a now-playing card on the right and a glass dock at the bottom, all in one amber and navy palette, over a night photo of a lake with a glowing jellyfish in the sky.](docs/images/tour/hero.webp)
-<sub>Five of the tour apps below running together, re-themed by one shared palette ([`tools/tour/hero-palette.json`](tools/tour/hero-palette.json)) in place of their own. Headless sway at output scale 2; everything but the clock is demo data. Photo: "Celestial Jellyfish - photomotage" by W.carter, [CC0](https://commons.wikimedia.org/wiki/File:Celestial_Jellyfish_-_photomotage.jpg).</sub>
+![A desktop at output scale 2: a terminal-style top bar, a system monitor with graphs on the left, a notification and a now-playing card on the right and a glass dock at the bottom, all in one amber and navy palette, over a dusk sky full of glass lanterns.](docs/images/tour/hero.webp)
+<sub>Five of the tour apps below running together, re-themed by one shared palette ([`tools/tour/hero-palette.json`](tools/tour/hero-palette.json)) in place of their own. Headless sway at output scale 2; everything but the clock is demo data. Wallpaper: [Lantern Sky by Y_Y](https://www.pixiv.net/artworks/73634202).</sub>
 
 ## Tour
 
-Eight small apps, one folder each, each in its own style. Every picture is a real `bead run` in a private headless Wayland session at output scale 2, with made-up data and generated or CC0 art ([how they were made](tools/tour/README.md)). Click one for its code.
+Eight small apps, one folder each, each in its own style. Every picture is a real `bead run` in a private headless Wayland session at output scale 2, with made-up data, over generated art or wallpapers by [credited artists](tools/tour/README.md#art). Click one for its code.
 
 <table>
 <tr>
 <td width="50%"><a href="examples/tour-bar/"><img src="docs/images/tour/bar.webp" width="400" alt="A terminal-style bar and its cal dropdown over green contour lines."></a><br><b><a href="examples/tour-bar/">Terminal bar</a></b>: one monospace face, an inverse-block workspace and a <code>cal</code> dropdown.</td>
-<td width="50%"><a href="examples/tour-dock/"><img src="docs/images/tour/dock.webp" width="400" alt="A translucent glass dock over a clear sea."></a><br><b><a href="examples/tour-dock/">Floating dock</a></b>: a glass shelf, app tiles that press in and name tags on hover.</td>
+<td width="50%"><a href="examples/tour-dock/"><img src="docs/images/tour/dock.webp" width="400" alt="A translucent glass dock over a teal and yellow rooftop."></a><br><b><a href="examples/tour-dock/">Floating dock</a></b>: a glass shelf, app tiles that press in and name tags on hover.</td>
 </tr>
 <tr>
 <td><a href="examples/tour-launcher/"><img src="docs/images/tour/launcher.webp" width="400" alt="A flat, bold launcher with ink borders and hard shadows over a Bauhaus pattern."></a><br><b><a href="examples/tour-launcher/">Launcher</a></b>: flat and bold, with results that filter as you type.</td>
-<td><a href="examples/tour-notifications/"><img src="docs/images/tour/notifications.webp" width="400" alt="An editorial notification centre in espresso and terracotta over a canyon at sunset."></a><br><b><a href="examples/tour-notifications/">Notification centre</a></b>: warm editorial, from one toast to a page grouped by app.</td>
+<td><a href="examples/tour-notifications/"><img src="docs/images/tour/notifications.webp" width="400" alt="An editorial notification centre in espresso and terracotta over an autumn tree in a round window."></a><br><b><a href="examples/tour-notifications/">Notification centre</a></b>: warm editorial, from one toast to a page grouped by app.</td>
 </tr>
 <tr>
 <td><a href="examples/tour-now-playing/"><img src="docs/images/tour/now-playing.webp" width="400" alt="A neon media card over a synthwave sunset."></a><br><b><a href="examples/tour-now-playing/">Now playing</a></b>: dark neon, blurred album art and a pulsing equalizer.</td>
-<td><a href="examples/tour-monitor/"><img src="docs/images/tour/monitor.webp" width="400" alt="A graphite system monitor with charts over a night lake."></a><br><b><a href="examples/tour-monitor/">System monitor</a></b>: an instrument panel of charts, rings, meters and processes.</td>
+<td><a href="examples/tour-monitor/"><img src="docs/images/tour/monitor.webp" width="400" alt="A graphite system monitor with charts beside an illustration in blue."></a><br><b><a href="examples/tour-monitor/">System monitor</a></b>: an instrument panel of charts, rings, meters and processes.</td>
 </tr>
 <tr>
-<td><a href="examples/tour-lock/"><img src="docs/images/tour/lock.webp" width="400" alt="A lock screen with a large clock over the northern lights."></a><br><b><a href="examples/tour-lock/">Lock screen</a></b>: smoked glass, an oversized clock and a masked password field.</td>
-<td><a href="examples/tour-control-centre/"><img src="docs/images/tour/control-centre.webp" width="400" alt="A pastel control centre with rounded toggles and sliders."></a><br><b><a href="examples/tour-control-centre/">Control centre</a></b>: soft pastels, big toggles, sliders and a mini player.</td>
+<td><a href="examples/tour-lock/"><img src="docs/images/tour/lock.webp" width="400" alt="A lock screen with a large clock over a dark room with a forest outside."></a><br><b><a href="examples/tour-lock/">Lock screen</a></b>: smoked glass, an oversized clock and a masked password field.</td>
+<td><a href="examples/tour-control-centre/"><img src="docs/images/tour/control-centre.webp" width="400" alt="A pastel control centre with rounded toggles and sliders over a pink blossom tree."></a><br><b><a href="examples/tour-control-centre/">Control centre</a></b>: soft pastels, big toggles, sliders and a mini player.</td>
 </tr>
 </table>
 

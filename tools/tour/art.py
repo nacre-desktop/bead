@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Procedural art for the tour: four 2560x1440 wallpapers and the now-playing album art.
+"""Procedural art for the tour: three 2560x1440 wallpapers and the now-playing album art.
 
-python3 tools/tour/art.py OUT_DIR   (needs Pillow) writes topo.jpg, bauhaus.png, synthwave.jpg, pastel.jpg and
-album.jpg. Every image is drawn from fixed seeds: no photo or third-party image is used.
+python3 tools/tour/art.py OUT_DIR   (needs Pillow) writes topo.jpg, bauhaus.png, synthwave.jpg and album.jpg. Every image is drawn from fixed seeds: no photo or third-party image is used.
 """
 import math
 import random
@@ -139,21 +138,6 @@ def synthwave(out):
     img.save(out / "synthwave.jpg", quality=88, optimize=True)
 
 
-def pastel(out):
-    """Soft blurred colour fields on a pale ground: the light control centre's backdrop."""
-    rng = random.Random(9)
-    s = 8
-    small = vertical((W // s, H // s), [(0, (246, 240, 252)), (1, (252, 244, 238))])
-    d = ImageDraw.Draw(small)
-    for colour in [(204, 186, 255), (255, 196, 176), (178, 232, 214), (255, 232, 164), (190, 214, 255), (250, 190, 220)]:
-        for _ in range(2):
-            r = rng.uniform(.12, .22) * W / s
-            x, y = rng.uniform(0, W / s), rng.uniform(0, H / s)
-            d.ellipse((x - r, y - r, x + r, y + r), fill=colour)
-    small = small.filter(ImageFilter.GaussianBlur(26))
-    small.resize((W, H), Image.BICUBIC).save(out / "pastel.jpg", quality=90, optimize=True)
-
-
 def album(out):
     """Neon rings on violet, 512 px: the now-playing card's album art."""
     n = 512
@@ -174,5 +158,5 @@ def album(out):
 if __name__ == "__main__":
     target = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     target.mkdir(parents=True, exist_ok=True)
-    for make in (topo, bauhaus, synthwave, pastel, album):
+    for make in (topo, bauhaus, synthwave, album):
         make(target)
