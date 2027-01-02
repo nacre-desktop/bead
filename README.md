@@ -1,6 +1,13 @@
-# Bead
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/bead-dark.svg"><img src="docs/images/bead-light.svg" width="180" alt="Bead icon"></picture></p>
 
-**Build your own Wayland shell.** Bars, docks, launchers, notification centres, lock screens: in Bead each one is a folder with a `bead.toml` and a few Luau files. Bead draws it, animates it and reloads it live while you edit. MIT licensed, written in Rust, no Rust needed to use it.
+<h1 align="center">Bead</h1>
+
+<h3 align="center">Build your own Wayland shell.</h3>
+
+<p align="center">Bars, docks, launchers, notification centres, lock screens: in Bead each one is a folder with a <code>bead.toml</code> and a few Luau files.<br>
+Bead draws it, animates it and reloads it live while you edit. Written in Rust, no Rust needed to use it.</p>
+
+<p align="center"><a href="#tour">Tour</a> · <a href="#quick-start">Quick start</a> · <a href="#features">Features</a> · <a href="#performance">Performance</a> · <a href="#documentation">Documentation</a> · <a href="LICENSE">MIT licence</a></p>
 
 ![A desktop at output scale 2: a terminal-style top bar, a system monitor with graphs on the left, a notification and a now-playing card on the right and a glass dock at the bottom, all in one amber and navy palette, over a night photo of a lake with a glowing jellyfish in the sky.](docs/images/tour/hero.webp)
 <sub>Five of the tour apps below running together, re-themed by one shared palette ([`tools/tour/hero-palette.json`](tools/tour/hero-palette.json)) in place of their own. Headless sway at output scale 2; everything but the clock is demo data. Photo: "Celestial Jellyfish - photomotage" by W.carter, [CC0](https://commons.wikimedia.org/wiki/File:Celestial_Jellyfish_-_photomotage.jpg).</sub>
@@ -116,6 +123,18 @@ Measured on 7 Dec 2026 in two sessions on one machine, with the framework at `66
 - [Framework crates](crates/README.md).
 
 **Status:** actively developed. The crates are not published to crates.io; applications pin a reviewed Git revision, and APIs may change between revisions.
+
+## The family
+
+<table>
+<tr>
+<td align="center" width="20%"><a href="https://github.com/nacre-desktop/nacre"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/nacre-dark.svg"><img src="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/nacre-light.svg" width="56" alt="Nacre icon"></picture><br><b>Nacre</b></a><br><sub>the desktop: bar, launcher, panels, settings</sub></td>
+<td align="center" width="20%"><a href="https://github.com/nacre-desktop/lamella"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/lamella-dark.svg"><img src="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/lamella-light.svg" width="56" alt="Lamella icon"></picture><br><b>Lamella</b></a><br><sub>the compositor: windows, workspaces, stacks</sub></td>
+<td align="center" width="20%"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/bead-dark.svg"><img src="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/bead-light.svg" width="56" alt="Bead icon"></picture><br><b>Bead</b><br><sub>the framework its interface is built with</sub></td>
+<td align="center" width="20%"><a href="https://github.com/nacre-desktop/orient"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/orient-dark.svg"><img src="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/orient-light.svg" width="56" alt="Orient icon"></picture><br><b>Orient</b></a><br><sub>the engine that turns a wallpaper into a palette</sub></td>
+<td align="center" width="20%"><a href="https://github.com/nacre-desktop/clasp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/clasp-dark.svg"><img src="https://raw.githubusercontent.com/nacre-desktop/nacre/main/assets/branding/clasp-light.svg" width="56" alt="Clasp icon"></picture><br><b>Clasp</b></a><br><sub>the lock and login screen</sub></td>
+</tr>
+</table>
 
 ## Contributing and licence
 
